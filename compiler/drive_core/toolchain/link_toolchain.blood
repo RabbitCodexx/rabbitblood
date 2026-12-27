@@ -236,14 +236,24 @@ priv fn cc_override_program() -> Option<str> needs { std.os.Libc } {
     .Some(cc_resolve_override(ov))
 }
 
+/// Look only in the dedicated SDK subdirectory beside the running image.
+/// Do not search the project or interpret an unresolved relative image path.
+priv fn bundled_windows_clang() -> Option<str> needs { std.os.Libc } {
+    let exe = self_image_path() ?? return .None
+    if !std.path.is_fully_qualified_win(exe) { return .None }
+    let .Ok(bin) = (try std.path.parent_in(.Windows, exe)) else { return .None }
+    link_first_in_dirs_style([path_join_sep(bin, "rabbit-toolchain")], "clang", .Windows)
+}
+
 /// The C compiler's name: `BLOOD_CC` when set (bare names resolved on Windows via `PATH` then
-/// standard LLVM directories); on Windows when unset, `clang.exe` on `PATH` or standard LLVM
+/// standard LLVM directories); on Windows when unset, bundled Clang, then `clang.exe` on `PATH` or standard LLVM
 /// locations; on Linux, prefer host Clang over GPU SDKs; else `clang` on `PATH`, or
 /// `/usr/bin/clang` on POSIX when `PATH` is empty.
 pub fn cc_program() -> str needs { std.os.Libc } {
     if cc_override_program() is .Some(value) { return value }
     let path = env_text("PATH")
     if std.os.target() is .Windows {
+        if bundled_windows_clang() is .Some(value) { return value }
         if link_on_path_style(path, "clang", PathStyle.Windows) is .Some(value) { return value }
         if newest_versioned_clang_for(path, PathStyle.Windows) is .Some(value) { return value }
         if link_first_in_dirs_style(windows_llvm_dirs(), "clang", PathStyle.Windows) is .Some(value) { return value }
