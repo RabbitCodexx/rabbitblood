@@ -73,18 +73,18 @@ priv fn unroll_def_flat_in(ops: Vec<BirOp>, start: buf<u64>, f: BirFunction, bod
     .None
 }
 
-/// `src` is `load(slot) + k` for a constant `k` the loop counts up by: directly, or through one
+/// `src` steps `load(slot)` by the requested constant stride: directly, or through one
 /// slot written once in the block the header enters the loop by, the shape a real `for` lowers to
 /// (llvm_defer's steps_counter, mirrored).
 pub fn unroll_steps_by(ops: Vec<BirOp>, start: buf<u64>, f: BirFunction, body: buf<bool>, slot: u32, entry: u32, src: u32, stride: LoopStride) -> bool {
-    if unroll_increment_of(ops, start, f, body, slot, def_in(ops, start, f, body, src), stride) { return true }
+    if unroll_step_of(ops, start, f, body, slot, def_in(ops, start, f, body, src), stride) { return true }
     match whole_load(def_in(ops, start, f, body, src)) {
         .Some(via) => {
             let writes = slot_writes(ops, start, f, body, via)
             if !(writes.len() == 1 && in_block(start, f, entry.to_u64(), writes[0])) { return false }
             let BirOp.StorePlace { place, src: inner } = ops[writes[0]] else { return false }
-            if place.projections.len() != 0 || !unroll_increment_of(ops, start, f, body, slot, def_in(ops, start, f, body, inner), stride) { return false }
-            if !(stride is .Unit) { return true }
+            if place.projections.len() != 0 || !unroll_step_of(ops, start, f, body, slot, def_in(ops, start, f, body, inner), stride) { return false }
+            if stride is .CheckedPositive { return true }
             let vu = via.to_u64()
             if via == slot || vu >= f.slots.len() || !plain_scalar_slots(f, ops).get(vu) { return false }
             let eb = entry.to_u64()
@@ -102,18 +102,19 @@ pub fn unroll_steps_by(ops: Vec<BirOp>, start: buf<u64>, f: BirFunction, body: b
     }
 }
 
-/// `load(slot) + k` for a positive constant `k`.
-pub fn unroll_increment_of(ops: Vec<BirOp>, start: buf<u64>, f: BirFunction, body: buf<bool>, slot: u32, def: Option<BirOp>, stride: LoopStride) -> bool {
+/// Match the direction and magnitude of the counter update.
+pub fn unroll_step_of(ops: Vec<BirOp>, start: buf<u64>, f: BirFunction, body: buf<bool>, slot: u32, def: Option<BirOp>, stride: LoopStride) -> bool {
     if def is .Some(value) && value is BirOp.Binary { op: bin, lhs, rhs, .. } {
         loads_slot(ops, start, f, body, lhs, slot) && match stride {
             .CheckedPositive => bin is .IntAddChecked && positive_const(def_in(ops, start, f, body, rhs))
             .Unit => (bin is .IntAddChecked | .IntAddNoWrap | .IntAddWrap) && unroll_const(def_in(ops, start, f, body, rhs)) is .Some(1)
+            .UnitDown => (bin is .IntSubChecked | .IntSubNoWrap | .IntSubWrap) && unroll_const(def_in(ops, start, f, body, rhs)) is .Some(1)
         }
     } else { false }
 }
 
 /// Every latch steps the counter by a constant and nothing else in the loop writes it.
-pub fn unroll_counts_up(ops: Vec<BirOp>, start: buf<u64>, f: BirFunction, body: buf<bool>, latches: Vec<u32>, slot: u32, entry: u32, stride: LoopStride) -> bool {
+pub fn unroll_counts_by(ops: Vec<BirOp>, start: buf<u64>, f: BirFunction, body: buf<bool>, latches: Vec<u32>, slot: u32, entry: u32, stride: LoopStride) -> bool {
     let writes = slot_writes(ops, start, f, body, slot)
     let every_latch: bool = for l in latches { if !writes_in(start, f, l.to_u64(), writes) { break false } } else { true }
     every_latch && for w in writes {
@@ -185,9 +186,9 @@ pub fn unroll_trips(f: BirFunction, m: BirModule, ops: Vec<BirOp>, start: buf<u6
                             (.Some(cs), .Some(ss)) => bit_width(cs) == bit_width(ss)
                             _ => false
                         }
-                        let counts_up: bool = unroll_counts_up(ops, start, f, body, latches, slot, then_bb, .CheckedPositive)
+                        let counts_up: bool = unroll_counts_by(ops, start, f, body, latches, slot, then_bb, .CheckedPositive)
                             || (same_bw && unroll_unit_step_safe(ops, start, f, body, header, cond, latches, slot)
-                                && unroll_counts_up(ops, start, f, body, latches, slot, then_bb, .Unit))
+                                && unroll_counts_by(ops, start, f, body, latches, slot, then_bb, .Unit))
                         if counts_up { unroll_bound_value(ops, start, f, body, rhs) } else { .None }
                     } else { .None }
                     .None => .None
