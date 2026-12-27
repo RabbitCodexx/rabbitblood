@@ -25,8 +25,8 @@ pub const INLINE_ALWAYS_MAX_BLOCKS: u64 = 8u64
 pub const INLINE_MAX_SLOTS: u64 = 96u64
 /// Maximum cumulative callee instructions inlined into one caller across all waves.
 pub const INLINE_MAX_GROWTH: u64 = 96u64
-/// Maximum nested inlining waves per caller.
-pub const INLINE_MAX_DEPTH: u64 = 2u64
+/// Stop at the same depth as the linker's transitive leaf selection.
+pub const INLINE_MAX_DEPTH: u64 = blood.link.DIRECT_LEAF_MAX_DEPTH
 /// Maximum caller block count permitted for inlining (entry and post-wave).
 pub const INLINE_MAX_CALLER_BLOCKS: u64 = 512u64
 
@@ -45,6 +45,7 @@ priv struct IlLeafIndex {
 }
 priv struct IlLeafInfo {
     priv total_insts: u64
+    priv has_calls: bool
     priv needs_res_slot: bool
     priv is_inout_slot: Vec<bool>
 }
@@ -53,8 +54,7 @@ priv struct IlSitePlan {
     priv witness: InlineWitness
     priv call_dst: u32
     priv is_inout_slot: Vec<bool>
-    priv slot_map: Vec<u32>
-    priv reg_map: Vec<u32>
+    priv maps: compiler.BirIdMap
     priv arg_regs: Vec<u32>
     priv arg_slots: Vec<u32>
     priv st_at_call: Vec<compiler.SlotState>
@@ -331,6 +331,7 @@ priv fn il_leaf_eligible(
     let ext: Vec<compiler.OpOperand> = []
     let succs: Vec<u32> = []
     let total_insts: u64 = 0u64
+    let has_calls = false
     let total_rets: u64 = 0u64
     for cbi in 0..cnb {
         let blk = callee.blocks[cbi]
@@ -357,6 +358,7 @@ priv fn il_leaf_eligible(
                 if is_inout_slot[ch.slot.to_u64()] { return .None }
             }
             let inst = blk.insts[cii]
+            if inst.op is .Call { has_calls = true }
             cbr_clear_locals(mut loc)
             compiler.BirIds.push_locals(inst.op, mut loc)
             if !il_ids_under(loc.defs, cnr) || !il_ids_under(loc.reads, cnr)
@@ -389,7 +391,7 @@ priv fn il_leaf_eligible(
     }
     if reach_rets == 0u64 { return .None }
     let needs_res_slot = total_rets != 1u64 || !il_is_simple_ret_ty(m.types, callee.return_type)
-    .Some(IlLeafInfo { total_insts, needs_res_slot, is_inout_slot })
+    .Some(IlLeafInfo { total_insts, has_calls, needs_res_slot, is_inout_slot })
 }
 
 /// Borrowed caller, call-site coordinates, and selected leaf callee for `il_build_site_plan`.
@@ -427,7 +429,7 @@ priv fn il_build_site_plan(
     let cns = site.callee.slots.len()
     let cnr = site.callee.reg_types.len()
     let cnb = site.callee.blocks.len()
-    let inout_target: Vec<u32> = Vec.filled(cns, std.u32.MAX)
+    let slot_map: Vec<u32> = Vec.filled(cns, std.u32.MAX)
     let seen_caller_slots: Vec<u32> = []
     for pi in 0..args.len() {
         let param = site.callee.params[pi]
@@ -458,17 +460,14 @@ priv fn il_build_site_plan(
                     return .None
                 }
                 seen_caller_slots.push(place.root)
-                inout_target[param.slot.to_u64()] = place.root
+                slot_map[param.slot.to_u64()] = place.root
             }
         }
     }
 
-    let slot_map: Vec<u32> = Vec.filled(cns, 0u32)
     let next_ns = cur_ns
     for si in 0..cns {
-        if site.info.is_inout_slot[si] {
-            slot_map[si] = inout_target[si]
-        } else {
+        if !site.info.is_inout_slot[si] {
             slot_map[si] = next_ns.to_u32()
             next_ns += 1u64
         }
@@ -507,8 +506,7 @@ priv fn il_build_site_plan(
             witness,
             call_dst: dst,
             is_inout_slot: site.info.is_inout_slot.clone(),
-            slot_map,
-            reg_map,
+            maps: compiler.BirIdMap { regs: reg_map, slots: slot_map, types: [], defs: [] },
             arg_regs,
             arg_slots,
             st_at_call,
@@ -547,7 +545,10 @@ priv fn il_plan_wave(
         if !reached[bi] { continue }
         let blk = f.blocks[bi]
         let bob = bo.blocks[bi]
-        let st = bob.entry.clone()
+        // Only an eligible site needs a slot snapshot. Replay changes up to
+        // that site once, leaving the rest of a call-free block untouched.
+        let st: Vec<compiler.SlotState> = []
+        let next_change: u64 = 0
         for ii in 0..blk.insts.len() {
             if il_budget_exhausted(idx, added, remaining_growth, cur_nb) { break }
             let inst = blk.insts[ii]
@@ -559,6 +560,11 @@ priv fn il_plan_wave(
                         if il_get_leaf_info(mut idx, m, mut vm, f.def, f.target_mask, li, callee, mut loc) is .Some(info) {
                             let cost = il_leaf_cost(info.total_insts)
                             if added + cost <= remaining_growth {
+                                if st.len() == 0 && bob.entry.len() > 0 { st = bob.entry.clone() }
+                                while next_change < ii {
+                                    il_apply_caller_changes(bob.insts, next_change, mut st)
+                                    next_change += 1
+                                }
                                 let site = IlSiteTarget { caller: f, bo, bi, ii, li, callee, info }
                                 if il_build_site_plan(mut vm, site, move st.clone(), cur_ns, cur_nr, cur_nb) is .Some((plan, nns, nnr, nnb)) {
                                     plans.push(plan)
@@ -572,7 +578,6 @@ priv fn il_plan_wave(
                     }
                 }
             }
-            il_apply_caller_changes(bob.insts, ii, mut st)
         }
     }
     IlWaveLayout { plans, end_ns: cur_ns, end_nr: cur_nr, end_nb: cur_nb, added }
@@ -613,6 +618,9 @@ priv fn quick_opt_inline_vm_with_idx(
     let all_witnesses: Vec<RewriteWitness> = []
     let total_added: u64 = 0u64
     let min_block: u64 = 0u64
+    // Independent of the planner. The caller identity, target, and leaf
+    // catalog are fixed for this loop. Never reuse across caller units.
+    let verified: Option<IlLeafIndex> = .None
 
     for _ in 0..INLINE_MAX_DEPTH {
         let cur_nb = f.blocks.len()
@@ -623,11 +631,17 @@ priv fn quick_opt_inline_vm_with_idx(
         let wave_added = layout.added
         let wave_witnesses: Vec<RewriteWitness> = [.Inline(p.witness) for p in layout.plans]
         let .Some(cand) = il_apply_wave(f, bo, layout, leaves) else { break }
-        if check_bir_rewrite_with_leaves_vm(m, mut vm, f, cand, wave_witnesses, callees, leaves) is .Some {
+        if check_bir_rewrite_with_leaves_vm(m, mut vm, f, cand, wave_witnesses, callees, leaves, mut verified) is .Some {
             break
         }
         f = cand
-        for w in wave_witnesses { all_witnesses.push(w.clone()) }
+        for w in move wave_witnesses { all_witnesses.push(move w) }
+        // Continuations contain only previously considered calls. With no
+        // nested direct call the next wave cannot discover another site.
+        let nested = for plan in layout.plans {
+            if idx.info[plan.witness.leaf_idx.to_u64()] is .Some(info) && info.has_calls { break true }
+        } else { false }
+        if !nested { break }
         total_added += wave_added
         min_block = cur_nb
     }

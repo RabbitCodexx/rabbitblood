@@ -786,6 +786,7 @@ priv fn check_bir_rewrite_in_vm(
     callees: Vec<compiler.UnitCallee>,
     leaves: Vec<compiler.UnitLeaf>,
     has_leaves: bool,
+    mut verified: Option<IlLeafIndex>,
 ) -> Option<RewriteRefusal> {
     let sc = CbrPackScratch {}
     let kind = match cbr_check_rewrite_prefix(before, after, witnesses, has_leaves, mut sc) {
@@ -796,7 +797,12 @@ priv fn check_bir_rewrite_in_vm(
         .Mixed => return .Some(.InvalidWitness)
         .JumpToMatch => return cbr_check_jump_to_match_vm(m, mut vm, before, after, witnesses, mut sc)
         .ByteLoadMerge => return cbr_check_byte_load_merge_vm(m, mut vm, before, after, witnesses, mut sc)
-        .Inline => return cbr_check_inline_vm(m, mut vm, before, after, witnesses, callees, leaves, mut sc)
+        .Inline => {
+            let idx = std.mem.take(mut verified) ?? il_build_leaf_index(callees, leaves)
+            let refusal = cbr_check_inline_vm(m, mut vm, before, after, witnesses, mut idx, leaves, mut sc)
+            verified = .Some(idx)
+            return refusal
+        }
         .Sroa => ()
     }
     if cbr_check_all_terms_eq(before, after, mut sc) is .Some(refusal) { return .Some(refusal) }
@@ -820,11 +826,12 @@ priv fn check_bir_rewrite_vm(
     after: compiler.BirFunction,
     witnesses: Vec<RewriteWitness>,
 ) -> Option<RewriteRefusal> {
-    check_bir_rewrite_in_vm(m, mut vm, before, after, witnesses, [], [], false)
+    check_bir_rewrite_in_vm(m, mut vm, before, after, witnesses, [], [], false, mut Option<IlLeafIndex>.None)
 }
 
 /// Same as [[check_bir_rewrite_vm]], additionally supplying `callees` and `leaves` so
 /// [[RewriteWitness.Inline]] witnesses can be verified against their source leaf bodies.
+/// Scope `verified` to one caller's waves over the same immutable leaf catalog.
 priv fn check_bir_rewrite_with_leaves_vm(
     m: compiler.BirModule,
     mut vm: blood.prove.VerifiedModule,
@@ -833,8 +840,9 @@ priv fn check_bir_rewrite_with_leaves_vm(
     witnesses: Vec<RewriteWitness>,
     callees: Vec<compiler.UnitCallee>,
     leaves: Vec<compiler.UnitLeaf>,
+    mut verified: Option<IlLeafIndex>,
 ) -> Option<RewriteRefusal> {
-    check_bir_rewrite_in_vm(m, mut vm, before, after, witnesses, callees, leaves, true)
+    check_bir_rewrite_in_vm(m, mut vm, before, after, witnesses, callees, leaves, true, mut verified)
 }
 
 priv fn cbr_check_sroa_vm(

@@ -222,7 +222,7 @@ priv fn il_build_wave_slots_and_regs(
             if plan.is_inout_slot[si] { continue }
             let csl = callee.slots[si]
             slots.push(compiler.BirSlot {
-                id: plan.slot_map[si],
+                id: plan.maps.slots[si],
                 name: "",
                 ty: csl.ty,
                 kind: il_remap_slot_kind(csl.kind),
@@ -251,17 +251,20 @@ priv fn il_build_wave_slots_and_regs(
     (slots, reg_types, own_slots, own_regs)
 }
 
-/// Pre-size wave blocks and pad each old block's entry slot state with `new_count` entries.
+/// Seed each block once. A split block only keeps its prefix here. Its
+/// remaining instructions move into continuations during the splice.
 priv fn il_seed_padded_blocks(
     before: compiler.BirFunction,
     bo: compiler.FnOwnership,
-    new_nb: u64,
+    layout: IlWaveLayout,
     new_count: u64,
 ) -> (Vec<compiler.BirBlock>, Vec<compiler.BlockOwnership>, Vec<bool>) {
+    let new_nb = layout.end_nb
     let old_nb = before.blocks.len()
     let blocks: Vec<compiler.BirBlock> = Vec.with_capacity(new_nb)
     let own_blocks: Vec<compiler.BlockOwnership> = Vec.with_capacity(new_nb)
     let trap_fillers: Vec<bool> = Vec.filled(new_nb, false)
+    let pi: u64 = 0
     for bi in 0..old_nb {
         let bblk = before.blocks[bi]
         let bob = bo.blocks[bi]
@@ -271,12 +274,30 @@ priv fn il_seed_padded_blocks(
         ent.reserve(new_count)
         let pad: compiler.SlotState = if tf { .Maybe } else { .Uninit }
         for _ in 0..new_count { ent.push(pad) }
-        blocks.push(bblk.clone())
-        own_blocks.push(compiler.BlockOwnership {
-            dead_on_entry: bob.dead_on_entry.clone(),
-            entry: ent,
-            insts: bob.insts.clone(),
-        })
+        if pi < layout.plans.len() && layout.plans[pi].witness.call_block.to_u64() == bi {
+            let first = layout.plans[pi]
+            let end = first.witness.call_inst.to_u64()
+            let size = end + first.arg_regs.len()
+            let insts: Vec<compiler.BirInst> = Vec.with_capacity(size)
+            let ios: Vec<compiler.InstOwnership> = Vec.with_capacity(size)
+            for ii in 0..end {
+                insts.push(bblk.insts[ii].clone())
+                ios.push(bob.insts[ii].clone())
+            }
+            for ai in 0..first.arg_regs.len() {
+                insts.push(il_arg_store_inst(first.arg_slots[ai], first.arg_regs[ai], bblk.insts[end]))
+                ios.push(qo_empty_io())
+            }
+            blocks.push(compiler.BirBlock {
+                id: bblk.id, label: bblk.label.clone(), insts,
+                term: .Jump { target: first.witness.entry_block }, loop_origin: bblk.loop_origin,
+            })
+            own_blocks.push(compiler.BlockOwnership { dead_on_entry: bob.dead_on_entry.clone(), entry: ent, insts: ios })
+            while pi < layout.plans.len() && layout.plans[pi].witness.call_block.to_u64() == bi { pi += 1 }
+        } else {
+            blocks.push(bblk.clone())
+            own_blocks.push(compiler.BlockOwnership { dead_on_entry: bob.dead_on_entry.clone(), entry: ent, insts: bob.insts.clone() })
+        }
     }
 
     (blocks, own_blocks, trap_fillers)
@@ -290,11 +311,10 @@ priv fn il_apply_wave(
 ) -> Option<compiler.BirFunction> {
     let old_ns = before.slots.len()
     let new_ns = layout.end_ns
-    let new_nb = layout.end_nb
     let new_count = new_ns - old_ns
 
     let (slots, reg_types, own_slots, own_regs) = il_build_wave_slots_and_regs(before, bo, layout, leaves)
-    let (blocks, own_blocks, trap_fillers) = il_seed_padded_blocks(before, bo, new_nb, new_count)
+    let (blocks, own_blocks, trap_fillers) = il_seed_padded_blocks(before, bo, layout, new_count)
 
     let np = layout.plans.len()
     let pi: u64 = 0u64
@@ -305,36 +325,13 @@ priv fn il_apply_wave(
         let bblk = before.blocks[bi]
         let bob = bo.blocks[bi]
 
-        // Rewrite `before.blocks[bi]` prefix up to the first witnessed call in `bi`.
-        let p0 = layout.plans[pi]
-        let ci0 = p0.witness.call_inst.to_u64()
-        let head_insts: Vec<compiler.BirInst> = Vec.with_capacity(ci0 + p0.arg_regs.len())
-        let head_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(ci0 + p0.arg_regs.len())
-        for ii in 0..ci0 {
-            head_insts.push(bblk.insts[ii].clone())
-            head_ios.push(bob.insts[ii].clone())
-        }
-        let call0 = bblk.insts[ci0]
-        for ai in 0..p0.arg_regs.len() {
-            head_insts.push(il_arg_store_inst(p0.arg_slots[ai], p0.arg_regs[ai], call0))
-            head_ios.push(qo_empty_io())
-        }
-        blocks[bi] = compiler.BirBlock {
-            id: bblk.id,
-            label: bblk.label.clone(),
-            insts: head_insts,
-            term: .Jump { target: p0.witness.entry_block },
-            loop_origin: bblk.loop_origin,
-        }
-        own_blocks[bi].insts = head_ios
-
         for j in pi..pe {
             let plan = layout.plans[j]
             let w = plan.witness
             let call_inst = bblk.insts[w.call_inst.to_u64()]
             let callee = leaves[w.leaf_idx.to_u64()].function
             let .Some(cown) = callee.counted else { return .None }
-            let maps = compiler.BirIdMap { regs: plan.reg_map.clone(), slots: plan.slot_map.clone(), types: [], defs: [] }
+            let maps = plan.maps
             let cnb = callee.blocks.len()
             for cbi in 0..cnb {
                 let cblk = callee.blocks[cbi]
@@ -355,11 +352,11 @@ priv fn il_apply_wave(
                         body_start: ci_inst.body_start,
                         body_len: ci_inst.body_len,
                     })
-                    out_ios.push(il_remap_callee_io(cob.insts[cii], plan.reg_map))
+                    out_ios.push(il_remap_callee_io(cob.insts[cii], plan.maps.regs))
                 }
                 let out_term = match cblk.term {
                     .Return { value, .. } => {
-                        let mv = plan.reg_map[value.to_u64()]
+                        let mv = plan.maps.regs[value.to_u64()]
                         out_insts.push(il_ret_inst(plan, mv, call_inst))
                         out_ios.push(qo_empty_io())
                         compiler.BirTerminator.Jump { target: w.cont_block }
@@ -374,7 +371,7 @@ priv fn il_apply_wave(
                     for _ in 0..new_count { e.push(.Uninit) }
                     e
                 }
-                let doe: Vec<u32> = [plan.reg_map[r.to_u64()] for r in cob.dead_on_entry]
+                let doe: Vec<u32> = [plan.maps.regs[r.to_u64()] for r in cob.dead_on_entry]
                 blocks.push(compiler.BirBlock { id: dst_id, label: "", insts: out_insts, term: out_term, loop_origin: .None })
                 own_blocks.push(compiler.BlockOwnership { dead_on_entry: doe, entry: ent, insts: out_ios })
             }

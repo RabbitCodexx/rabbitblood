@@ -290,30 +290,30 @@ priv fn dev_pick_leaf_idxs(self_id: blood.link.UnitId, f: compiler.BirFunction, 
     let out: Vec<u64> = []
     if pool.cands.len() == 0u64 { return out }
     let seen = Set.new<u64>()
-    let frontier: Vec<u64> = []
     for cid in blood.link.direct_fn_call_targets(f, refs) {
         if cid == self_id { continue }
         if pool.by_id.get_cloned(cid) is .Some(li) && seen.insert(li) {
             out.push(li)
-            frontier.push(li)
             if out.len() >= DEV_LEAF_MAX_PER_CALLER { return out }
         }
     }
-    let depth: u64 = 1u64
-    while depth < INLINE_MAX_DEPTH && frontier.len() > 0u64 {
-        let next: Vec<u64> = []
-        for li in frontier {
+    // The selected indices are already in breadth-first order. Snapshot the
+    // end of each level so newly appended children wait for the next level.
+    let start: u64 = 0
+    for _ in 1..INLINE_MAX_DEPTH {
+        let end = out.len()
+        if start == end { break }
+        for i in start..end {
+            let li = out[i]
             for sub in pool.calls[li] {
                 if sub == self_id { continue }
                 if pool.by_id.get_cloned(sub) is .Some(si) && seen.insert(si) {
                     out.push(si)
-                    next.push(si)
                     if out.len() >= DEV_LEAF_MAX_PER_CALLER { return out }
                 }
             }
         }
-        frontier = move next
-        depth += 1u64
+        start = end
     }
     out
 }

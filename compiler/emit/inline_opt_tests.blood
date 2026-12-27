@@ -11,7 +11,7 @@ priv fn check_bir_rewrite_with_leaves(
     leaves: Vec<compiler.UnitLeaf>,
 ) -> Option<RewriteRefusal> {
     let .Some(vm) = cbr_open_vm(m) else { return .Some(.VerifierFailed) }
-    check_bir_rewrite_with_leaves_vm(m, mut vm, before, after, witnesses, callees, leaves)
+    check_bir_rewrite_with_leaves_vm(m, mut vm, before, after, witnesses, callees, leaves, mut Option<IlLeafIndex>.None)
 }
 
 priv const IL_T_UNIT: u32 = 0u32
@@ -588,7 +588,7 @@ test "inline_opt: multi-block multi-return clamp and aggregate return via res_sl
     assert check_bir_rewrite_with_leaves(m, before, f, res.witnesses, callees, leaves) is .None
 }
 
-test "inline_opt: depth-2 nested inline and depth-3 stops at depth 2" {
+test "inline_opt: nested calls with two sites in the third wave" {
     let m = il_t_module()
     let add = il_t_add_fn(1u32)
     let dadd = il_t_fn(
@@ -660,7 +660,7 @@ test "inline_opt: depth-2 nested inline and depth-3 stops at depth 2" {
     })
     assert check_bir_rewrite_with_leaves(m, b2, f2_bad, r2.witnesses, callees, leaves) == .Some(.SideEffectMismatch)
 
-    // Depth 3: caller -> wrap -> dadd -> (add, add stay un-inlined)
+    // Depth 3: caller -> wrap -> dadd -> (add, add).
     let f3 = il_t_fn(
         0u32,
         [],
@@ -677,9 +677,37 @@ test "inline_opt: depth-2 nested inline and depth-3 stops at depth 2" {
     let b3 = f3.clone()
     let r3 = quick_opt_inline(m, mut f3, callees, leaves)
     assert r3.changed
-    assert r3.witnesses.len() == 2u64
-    assert il_t_count_calls(f3) == 2u64
+    assert r3.witnesses.len() == 4u64
+    assert il_t_count_calls(f3) == 0u64
     assert check_bir_rewrite_with_leaves(m, b3, f3, r3.witnesses, callees, leaves) is .None
+}
+
+test "inline_opt: direct leaf depth limit and independent replay of the last wave" {
+    let m = il_t_module()
+    for depth in [INLINE_MAX_DEPTH, INLINE_MAX_DEPTH + 1] {
+        let leaves: Vec<compiler.UnitLeaf> = []
+        let callees: Vec<compiler.UnitCallee> = []
+        for i in 1..(depth + 1) {
+            let leaf = if i == depth {
+                il_t_n_inst_fn(i.to_u32(), 2, false)
+            } else {
+                il_t_call0_caller(i.to_u32(), (i + 1).to_u32(), 1)
+            }
+            let (uc, ul) = il_t_callee_for(leaf)?
+            callees.push(uc)
+            leaves.push(ul)
+        }
+        let before = il_t_call0_caller(0, 1, 1)
+        let after = before.clone()
+        let result = quick_opt_inline(m, mut after, callees, leaves)
+        assert result.witnesses.len() == INLINE_MAX_DEPTH
+        assert il_t_count_calls(after) == depth - INLINE_MAX_DEPTH
+        assert check_bir_rewrite_with_leaves(m, before, after, result.witnesses, callees, leaves) is .None
+        let last = INLINE_MAX_DEPTH - 1
+        let .Inline(w) = result.witnesses[last] else { assert false; return }
+        result.witnesses[last] = .Inline(InlineWitness { reg_base: w.reg_base + 1, ..w })
+        assert check_bir_rewrite_with_leaves(m, before, after, result.witnesses, callees, leaves) == .Some(.InvalidWitness)
+    }
 }
 
 test "inline_opt: ParamInout aliasing (inc, swap, and owning buf<u64> bump)" {
@@ -1842,11 +1870,15 @@ fn identity_always(x: u64) -> u64 ensures { r => r == 1u64 } { x }
 @inline
 fn chain_b(x: u64) -> u64 { identity(x) }
 fn chain_a(x: u64) -> u64 { chain_b(x) }
+fn chain_c(x: u64) -> u64 { chain_a(x) }
+fn chain_d(x: u64) -> u64 { chain_c(x) }
+fn chain_e(x: u64) -> u64 { chain_d(x) }
+fn outer(x: u64) -> u64 { chain_e(x) }
 fn direct_callers(x: u64) -> u64 {
     identity(x) + identity_hint(x) + identity_always(x)
 }
 fn main() -> u8 {
-    let r = direct_callers(1u64) + chain_a(1u64)
+    let r = direct_callers(1u64) + outer(1u64)
     if r == 4u64 { 0u8 } else { 1u8 }
 }
 """
@@ -1890,8 +1922,20 @@ fn main() -> u8 {
 
             let seen_direct = false
             let seen_chain = false
+            let seen_outer = false
             for u in inp.fn_units.values_view() {
                 let owner = labels.owner.get(u.id) ?? ""
+                if owner == "app:il_ens.outer" {
+                    // Exercise the real dev leaf queue and retain the contract boundary.
+                    let (unit, _, owners) = dev_unit_input_with_leaves(ctx, u, pool)?
+                    assert owners.len() == 5
+                    assert owners[0] == "app:il_ens.chain_e" && owners[4] == "app:il_ens.chain_b"
+                    let result = run_quick_opt_unit(mut unit)
+                    assert result.changed && il_t_count_calls(unit.function) == 1
+                    blood.prove.check_direct_unit(unit)?
+                    seen_outer = true
+                    continue
+                }
                 let is_direct = owner == "app:il_ens.direct_callers"
                 let is_chain = owner == "app:il_ens.chain_a"
                 if !is_direct && !is_chain { continue }
@@ -1929,7 +1973,7 @@ fn main() -> u8 {
                 let img = dev_unit_image(mut uin)?
                 assert img.text.len() > 0u64
             }
-            assert seen_direct && seen_chain
+            assert seen_direct && seen_chain && seen_outer
         }
     }
 }
