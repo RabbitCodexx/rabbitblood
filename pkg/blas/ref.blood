@@ -662,3 +662,59 @@ pub layer Ref: Blas {
         }
     }
 }
+
+/// Symmetric INT8 inference. Each packed weight row is dotted with x, then
+/// multiplied by the combined activation/weight scale and offset by bias.
+/// Validate the entire layer before writing. Even (-128)*(-128) repeated
+/// 131071 times fits a signed i32, including every partial sum.
+pub fn q8_matvec(
+    rows: u64, cols: u64, weights: [i8], x: [i8], scales: [f32], bias: [f32], mut out: [f32],
+) fails { Error } {
+    if cols > 131071 { fail Error.DimensionOverflow }
+    validate_matrix(rows, cols, std.num.max(cols, 1), weights.len())?
+    validate_vec(cols, 1, x.len())?
+    validate_vec(rows, 1, scales.len())?
+    validate_vec(rows, 1, bias.len())?
+    validate_vec(rows, 1, out.len())?
+    for r in 0..rows {
+        let base = r * cols
+        let sum = q8_row(weights[base..(base + cols)], x)
+        out[r] = sum.to_f32() * scales[r] + bias[r]
+    }
+}
+
+// Retain an isolated reduction so the AVX2 backend can pick the profitable
+// width and other CPUs can choose their own legal vectorization and tails.
+@inline(never)
+@overflow(wrap)
+priv fn q8_row(w: [i8], x: [i8]) -> i32 {
+    let n = std.num.min(w.len(), x.len())
+    let sum: i32 = 0
+    for i in 0..n { sum += w[i].to_i32() * x[i].to_i32() }
+    sum
+}
+
+/// Packed row-major C = beta*C + alpha*A*B. Workers own disjoint output
+/// rows and visit k in the serial order. Small products stay on the caller.
+pub fn sgemm_parallel(
+    m: u64, n: u64, k: u64, alpha: f32, a: [f32], b: [f32], beta: f32, mut c: [f32],
+) needs { std.tasks.Tasks } fails { Error } {
+    let ld = std.num.max(n, 1)
+    validate_gemm(.NoTrans, .NoTrans, m, n, k, std.num.max(k, 1), a.len(), ld, b.len(), ld, c.len())?
+    if m == 0 || n == 0 { return }
+    if k == 0 || alpha == 0.0f32 {
+        scale_or_zero_matrix_f32(m, n, beta, mut c, n)?
+        return
+    }
+    let workers = if m < 8 || m * n <= 131072 / k { 1u64 } else { std.tasks.Tasks.width() }
+    if workers <= 1 {
+        product_rows(m, n, k, alpha, a, k, 1, b, n, beta, mut c, n)
+        return
+    }
+    let rows = ((m - 1) / workers / 4 + 1) * 4
+    std.tasks.par_for_chunks_mut(mut c[0..(m * n)], rows * n, |idx: u64, mut chunk: [f32]| -> () {
+        let first = idx * rows
+        let count = chunk.len() / n
+        product_rows(count, n, k, alpha, a[(first * k)..((first + count) * k)], k, 1, b, n, beta, mut chunk, n)
+    })
+}

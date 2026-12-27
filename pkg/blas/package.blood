@@ -8,4 +8,5 @@
 Package {
     name: "blas"
     caps: []
+    test_caps: [.Scheduler]
 }

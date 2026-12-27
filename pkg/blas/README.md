@@ -109,3 +109,22 @@ provide { blas.Ref } {
     blas.Blas.dgemm(.NoTrans, .NoTrans, 2, 2, 2, 1.0, a, 2, b, 2, 0.0, mut c, 2)?
 }
 ```
+
+## Packed inference and parallel matrix products
+
+`blas.q8_matvec(rows, cols, weights, x, scales, bias, mut out)` evaluates a
+symmetric signed INT8 layer with zero point zero. Store each weight row
+contiguously. Supply one combined input and weight scale and one bias per
+row. The result is `f32(dot_i32(weights[row], x)) * scales[row] + bias[row]`.
+The maximum supported width is 131071, which keeps every possible partial
+sum representable as `i32`. A larger width fails with `DimensionOverflow`.
+The function validates all slices before writing and requires no workspace.
+
+`blas.sgemm_parallel(m, n, k, alpha, a, b, beta, mut c)` computes the
+non-transposed product with packed row strides of k, n and n. Supply
+`std.tasks.Tasks` at the call site. For example, a native application can
+provide `std.tasks.PoolTasks`. The package itself acquires no scheduler
+capability. One worker, fewer than eight rows, or at most 131072 scalar
+products selects the serial path. Larger jobs divide the output into
+disjoint groups of rows, preserving the serial accumulation order.
+Use `Blas.sgemm` for arbitrary strides or transpose flags.
