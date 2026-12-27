@@ -930,6 +930,7 @@ priv fn run_rewrite_with(
     fmt: blood.diag.RenderFormat,
     opts: RewriteOptions,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
+    if opts.target is .ParallelStdin { return parallel_stdin(fmt) }
     if opts.target is .List { return render_rewrite_list(fmt) }
     if !(edit_io_mode(disk) is .DirFd) {
         return rewrite_error(
@@ -941,6 +942,7 @@ priv fn run_rewrite_with(
     let loaded: Option<LoadedMigration> = .None
     let passes: Vec<blood.rewrite.Pass> = []
     match opts.target {
+        .ParallelStdin => return parallel_stdin(fmt)
         .List => return render_rewrite_list(fmt)
         .Pass(pass) => {
             pass_label = .Some(pass.name())
@@ -1318,4 +1320,26 @@ priv fn exec_rewrite(
         db_from_flag: inv.db_from_flag,
         slot: inv.slot.clone(),
     })
+}
+
+/// A bounded source filter. This path never opens or writes project files.
+priv fn parallel_stdin(fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    if fmt is .Json { return rewrite_error("usage", "parallel-stdin emits source text", fmt, 2) }
+    let data = std.bytes.Bytes.with_capacity(16384)
+    let part = std.buf.filled<u8>(16384, 0)
+    loop {
+        let got = match (try std.sys.read_raw(0, mut part.view_of_mut())) {
+            .Ok(n) => n
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return rewrite_error("io", "cannot read source from stdin", fmt, 1)
+            }
+        }
+        if got == 0 { break }
+        if data.len() + got > 4194304 { return rewrite_error("usage", "source exceeds 4 MiB", fmt, 2) }
+        data.push_bytes(part.slice(0, got))
+    }
+    let text = data.to_str() ?? return rewrite_error("syntax", "expected UTF-8 source", fmt, 1)
+    let out = blood.rewrite.parallel_loops(text) ?? return rewrite_error("syntax", "invalid Blood source", fmt, 1)
+    blood.diag.Rendered { text: move out, code: 0 }
 }

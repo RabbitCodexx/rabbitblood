@@ -127,3 +127,30 @@ test "apply_span_edits sorts, rejects invalid or overlapping spans, and splices 
     let mid_utf8 = splice("é", [SpanEdit { lo: 1, hi: 1, after: "x" }])
     assert mid_utf8 is .Err(Error { kind: .InvalidSpan, .. })
 }
+
+test "pointwise loops preserve the serial path and are idempotent" {
+    let src = "namespace v\npub fn mix(mut x: [f32], y: [f32], a: f32) needs { std.tasks.Tasks } {\n    if y.len() != x.len() { return }\n    for i in 0..x.len() { x[i] = (x[i] * a) + y[i] }\n}\n"
+    let out = parallel_loops(src) ?? ""
+    assert out.contains("par_for_chunks_mut")
+    assert out.contains("if y.len() != x.len() { return }")
+    assert out.contains("for i in 0..x.len() { x[i] = (x[i] * a) + y[i] }")
+    assert out.contains("y[rb_lane_base + rb_lane_j]")
+    assert (parallel_loops(out) ?? "") == out
+    let mask = "pub fn mask(mut x: [u32], m: u32) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] ^ m } }"
+    assert (parallel_loops(mask) ?? "").contains("par_for_chunks_mut")
+}
+
+test "leave dependent, potentially aliased, effectful and unchecked loops alone" {
+    for body in ["x[i] = x[i - 1] + a", "x[i] = sample(x[i]) + a", "x[i] = x[i] + a; x[0] = a", "a = a + x[i]", "x[i] = x[i] / a"] {
+        let src = "pub fn f(mut x: [f64], a: f64) needs { std.tasks.Tasks } { for i in 0..x.len() { $body } }"
+        assert (parallel_loops(src) ?? "") == src
+    }
+    for src in [
+        "pub fn f(mut x: [f32], y: [f32]) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] + y[i] } }",
+        "pub fn f(mut x: [u32], mut y: [u32]) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] ^ y[i] } }",
+        "pub fn f(mut x: [u32]) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] + 1 } }",
+        "pub fn f(mut x: [f32]) { for i in 0..x.len() { x[i] = x[i] + 1.0 } }",
+    ] {
+        assert (parallel_loops(src) ?? "") == src
+    }
+}

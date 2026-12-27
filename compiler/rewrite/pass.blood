@@ -298,3 +298,156 @@ priv fn strip_namespace_semicolons(text: str, tree: blood.Surface) -> Vec<SpanEd
     }
     edits
 }
+
+/// Restricted pointwise kernel grammar. Use parsed top-level function boundaries
+/// and the compiler lexer. Unsupported constructs fall back to the exact input.
+priv fn lane_take(ts: [blood.LexToken], mut at: u64, word: str) -> bool {
+    if at >= ts.len() || ts[at].text != word { return false }
+    at += 1
+    true
+}
+
+priv fn lane_name(ts: [blood.LexToken], mut at: u64) -> Option<str> {
+    if at >= ts.len() || !(ts[at].kind is .Word) { return .None }
+    let name = ts[at].text.clone()
+    if name.starts_with("rb_lane_") || name == "std" || name == "_" { return .None }
+    at += 1
+    .Some(name)
+}
+
+priv fn lane_index(ts: [blood.LexToken], mut at: u64, idx: str) -> bool {
+    lane_take(ts, mut at, "[") && lane_take(ts, mut at, idx) && lane_take(ts, mut at, "]")
+}
+
+priv fn lane_len(ts: [blood.LexToken], mut at: u64, name: str) -> bool {
+    lane_take(ts, mut at, name) && lane_take(ts, mut at, ".") && lane_take(ts, mut at, "len")
+        && lane_take(ts, mut at, "(") && lane_take(ts, mut at, ")")
+}
+
+/// A single assignment. Every memory access must use the loop index verbatim.
+/// Calls, conversions, reductions, integer arithmetic and index offsets fail closed.
+priv fn lane_rhs(
+    ts: [blood.LexToken], mut at: u64, idx: str, dst: str, ty: str, inputs: Vec<str>, scalars: Vec<str>,
+) -> Option<str> {
+    let rhs = ""
+    let depth: u64 = 0
+    let operand = true
+    let ops: u64 = 0
+    while at < ts.len() && ts[at].text != "}" && ts[at].text != ";" {
+        if operand {
+            if lane_take(ts, mut at, "(") { depth += 1; rhs.push("("); continue }
+            if ts[at].kind is .Number {
+                rhs.push(ts[at].text)
+                at += 1
+            } else {
+                let name = lane_name(ts, mut at) ?? return .None
+                if name == dst || inputs.contains(name) {
+                    if !lane_index(ts, mut at, idx) { return .None }
+                    if name == dst { rhs.push("rb_lane_chunk[rb_lane_j]") }
+                    else { rhs.push("${name}[rb_lane_base + rb_lane_j]") }
+                } else if scalars.contains(name) { rhs.push(name) }
+                else { return .None }
+            }
+            operand = false
+        } else if lane_take(ts, mut at, ")") {
+            if depth == 0 { return .None }
+            depth -= 1
+            rhs.push(")")
+        } else {
+            let op = ts[at].text
+            if ty == "f32" || ty == "f64" {
+                if op != "+" && op != "-" && op != "*" { return .None }
+            } else if op != "&" && op != "|" && op != "^" { return .None }
+            rhs.push(" $op ")
+            ops += 1
+            at += 1
+            operand = true
+        }
+    }
+    if operand || depth != 0 || ops == 0 { return .None }
+    .Some(move rhs)
+}
+
+priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken]) -> Option<SpanEdit> {
+    let at: u64 = 0
+    if !lane_take(ts, mut at, "pub") { let _ = lane_take(ts, mut at, "priv") }
+    if !lane_take(ts, mut at, "fn") { return .None }
+    let _ = lane_name(ts, mut at) ?? return .None
+    if !lane_take(ts, mut at, "(") { return .None }
+    let dst = ""
+    let ty = ""
+    let inputs: Vec<str> = []
+    let scalars: Vec<str> = []
+    while !lane_take(ts, mut at, ")") {
+        let writable = lane_take(ts, mut at, "mut")
+        let name = lane_name(ts, mut at) ?? return .None
+        if name == dst || scalars.contains(name) || inputs.contains(name) || !lane_take(ts, mut at, ":") { return .None }
+        let slice = lane_take(ts, mut at, "[")
+        if at >= ts.len() { return .None }
+        if ty == "" { ty = ts[at].text.clone() }
+        if ty != "f32" && ty != "f64" && ty != "u32" && ty != "u64" { return .None }
+        if !lane_take(ts, mut at, ty) || (slice && !lane_take(ts, mut at, "]")) { return .None }
+        if writable {
+            if !slice || dst != "" { return .None }
+            dst = name
+        } else if slice { inputs.push(name) }
+        else { scalars.push(name) }
+        if !lane_take(ts, mut at, ",") {
+            if !lane_take(ts, mut at, ")") { return .None }
+            break
+        }
+    }
+    if dst == "" { return .None }
+    for token in ["needs", "{", "std", ".", "tasks", ".", "Tasks", "}", "{"] {
+        if !lane_take(ts, mut at, token) { return .None }
+    }
+    // Retain the guards in the caller. Every read-only input covers the
+    // entire output before a worker can be launched.
+    for name in inputs {
+        if !lane_take(ts, mut at, "if") || !lane_len(ts, mut at, name) { return .None }
+        if !lane_take(ts, mut at, "!=") && !lane_take(ts, mut at, "<") { return .None }
+        if !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{")
+            || !lane_take(ts, mut at, "return") || !lane_take(ts, mut at, "}") { return .None }
+    }
+    let begin = at
+    if !lane_take(ts, mut at, "for") { return .None }
+    let idx = lane_name(ts, mut at) ?? return .None
+    if idx == dst || inputs.contains(idx) || scalars.contains(idx) { return .None }
+    if !lane_take(ts, mut at, "in") || !lane_take(ts, mut at, "0") || !lane_take(ts, mut at, "..")
+        || !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{") || !lane_take(ts, mut at, dst)
+        || !lane_index(ts, mut at, idx) || !lane_take(ts, mut at, "=") { return .None }
+    let rhs = lane_rhs(ts, mut at, idx, dst, ty, inputs, scalars) ?? return .None
+    let _ = lane_take(ts, mut at, ";")
+    if !lane_take(ts, mut at, "}") { return .None }
+    let lo = ts[begin].span.lo.to_u64()
+    let hi = ts[at - 1].span.hi.to_u64()
+    if !lane_take(ts, mut at, "}") || at != ts.len() { return .None }
+    let old = src[lo..hi]
+    let out = "if ${dst}.len() < 131072 || std.tasks.Tasks.width() <= 1 {\n        $old\n    } else {\n"
+    out.push("        std.tasks.par_for_chunks_mut(mut $dst, 32768, |rb_lane_part: u64, mut rb_lane_chunk: [$ty]| -> () {\n")
+    if inputs.len() > 0 { out.push("            let rb_lane_base = rb_lane_part * 32768\n") }
+    out.push("            for rb_lane_j in 0..rb_lane_chunk.len() {\n                rb_lane_chunk[rb_lane_j] = $rhs\n            }\n        })\n    }")
+    .Some(SpanEdit { lo: offset + lo, hi: offset + hi, after: move out })
+}
+
+/// Opt-in source optimization for independent pointwise kernels that already
+/// request Tasks. No additional capability is granted. Reparse before returning.
+pub fn parallel_loops(text: str) -> str fails { Error } {
+    let tree = parse_surface(text)?
+    let edits: Vec<SpanEdit> = []
+    for item in tree.items {
+        if !(item.kind is .Fn) || item.attrs.len() != 0 || item.contracts.len() != 0 { continue }
+        let lo = item.head.to_u64()
+        let hi = item.span.hi.to_u64()
+        if lo >= hi || hi > text.len() || hi - lo > 16384 { continue }
+        let src = text[lo..hi]
+        // Match exact operator spellings. The parser-only lexer elides punctuation text.
+        let toks = try { blood.parse_lex(src)? } catch { blood.Rejected { .. } => fail syntax_error() }
+        let n = non_end_len(toks.view_of())
+        if lane_edit(src, lo, toks.view_of()[0..n]) is .Some(edit) { edits.push(edit) }
+    }
+    if edits.len() == 0 { return text.clone() }
+    let out = apply_span_edits(text, move edits)?
+    let _ = parse_surface(out)?
+    out
+}

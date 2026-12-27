@@ -102,8 +102,8 @@ pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec {
         kind: .Rewrite,
         verb: "rewrite",
-        args_help: "(--to VERSION [--from VERSION] | --pass NAME | RULES.blood [--from VERSION]) [--apply] [--allow-dirty] [--in DIR]... | --list",
-        flags: "--to= --from= --pass= --list --apply --allow-dirty --in=+",
+        args_help: "(--to VERSION [--from VERSION] | --pass NAME | RULES.blood [--from VERSION]) [--apply] [--allow-dirty] [--in DIR]... | --list | --parallel-stdin",
+        flags: "--to= --from= --pass= --list --parallel-stdin --apply --allow-dirty --in=+",
         store_policy: .NoStore,
         stage: .Check,
         identity: false,
@@ -124,6 +124,7 @@ pub enum DirtyPolicy { RequireClean, AllowDirty }
 /// migrations up to `--to VERSION`, or `--list`.
 @derive(Eq)
 pub enum RewriteTarget {
+    ParallelStdin
     Pass(blood.rewrite.Pass)
     File { path: str, from: Option<str> = .None }
     To { version: str, from: Option<str> = .None }
@@ -1108,6 +1109,13 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
             let to_opt = split.values.lookup("--to")
             let from_opt = split.values.lookup("--from")
             let pass_opt = split.values.lookup("--pass")
+            if split.switches.contains("--parallel-stdin") {
+                expect_done(mut pos, verb)?
+                if to_opt is .Some || from_opt is .Some || pass_opt is .Some || has_apply || has_dirty || in_dirs.len() > 0 || split.switches.contains("--list") {
+                    fail .BadOperand { verb: verb.clone(), arg: "--parallel-stdin", want: "use --parallel-stdin alone", refusal: true }
+                }
+                return .Rewrite { target: .ParallelStdin, apply: .DryRun, dirty: .RequireClean, in_dirs: [] }
+            }
             if split.switches.contains("--list") {
                 expect_done(mut pos, verb)?
                 if to_opt is .Some || from_opt is .Some || pass_opt is .Some || has_apply || has_dirty || in_dirs.len() > 0 {
