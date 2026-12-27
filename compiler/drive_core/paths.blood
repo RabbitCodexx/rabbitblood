@@ -1074,7 +1074,7 @@ priv fn workspace_origin_matches(stored: WorkspaceOrigin, current: WorkspaceOrig
 
 priv const WORKSPACE_ORIGIN_MAX_PARENT_HOPS: u64 = 256
 
-priv fn workspace_origin_path_usable(path: str, flavor: std.path.PathFlavor) -> bool {
+priv fn host_path_is_qualified(path: str, flavor: std.path.PathFlavor) -> bool {
     if path == "" || std.path.OsPath.from_str(path).has_nul() { return false }
     if !cache_path_is_abs(flavor, path) { return false }
     if flavor is .Windows && (std.path.parse_win_prefix(path).kind is .Device) {
@@ -1145,7 +1145,7 @@ pub fn WorkspaceStore.probe_origin_at(
         return .Unknown
     }
     let flavor = std.path.host_flavor()
-    if !workspace_origin_path_usable(stored.physical_path, flavor) { return .Unknown }
+    if !host_path_is_qualified(stored.physical_path, flavor) { return .Unknown }
     match (try std.os.lstat(stored.physical_path)) {
         .Ok(st) => {
             let meta = std.sys.stat_meta(st)
