@@ -244,7 +244,7 @@ priv fn emit_reciprocal_setup(mut out: str, fe: FnEmitter, x: BinOperands, n: u6
 /// corrects both results. Only the speculative r-d may wrap.
 /// Keep setup after the original zero trap: LICM may share and move the
 /// reciprocal, but must preserve the zero-trip path and earlier effects.
-priv fn emit_reciprocal(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quotient: bool, dst: str, setup: ReciprocalSetup) {
+priv fn emit_unsigned_reciprocal(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quotient: bool, dst: str, setup: ReciprocalSetup) {
     let ty = x.ty
     emit_reciprocal_setup(mut out, fe, x, n, setup)
     emit_mul_high(mut out, fe, ty, bit_width(x.sc), x.l, "%rec_m_$n", "%rec_q_$n", n)
@@ -256,11 +256,31 @@ priv fn emit_reciprocal(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quo
     }
 }
 
+/// Apply the unsigned multiply-high correction to magnitudes. The plain
+/// subtractions deliberately wrap for MIN, whose magnitude fits unsigned.
+/// Checked zero and MIN/-1 traps have already run at the original site.
+/// Only a quotient takes the divisor's sign into account.
+priv fn emit_reciprocal(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quotient: bool, dst: str, setup: ReciprocalSetup) {
+    if !is_signed_int(x.sc) {
+        emit_unsigned_reciprocal(mut out, fe, x, n, quotient, dst, setup)
+        return
+    }
+    emit_ir2(mut out, fe, "  %rec_ln_~n = icmp slt ~0 ~1, 0\n  %rec_lneg_~n = sub ~0 0, ~1\n  %rec_l_~n = select i1 %rec_ln_~n, ~0 %rec_lneg_~n, ~0 ~1\n", n, x.ty, x.l)
+    emit_ir2(mut out, fe, "  %rec_rn_~n = icmp slt ~0 ~1, 0\n  %rec_rneg_~n = sub ~0 0, ~1\n  %rec_d_~n = select i1 %rec_rn_~n, ~0 %rec_rneg_~n, ~0 ~1\n", n, x.ty, x.r)
+    let mag = BinOperands { ty: x.ty.clone(), sc: x.sc, l: "%rec_l_$n", r: "%rec_d_$n", d: "%rec_abs_$n" }
+    emit_unsigned_reciprocal(mut out, fe, mag, n, quotient, mag.d, setup)
+    let neg = if quotient {
+        emit_ir0(mut out, fe, "  %rec_sign_~n = xor i1 %rec_ln_~n, %rec_rn_~n\n", n)
+        "%rec_sign_$n"
+    } else { "%rec_ln_$n" }
+    emit_ir3(mut out, fe, "  %rec_neg_~n = sub ~0 0, %rec_abs_~n\n  ~1 = select i1 ~2, ~0 %rec_neg_~n, ~0 %rec_abs_~n\n", n, x.ty, dst, neg)
+}
+
 priv fn emit_division(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quotient: bool) {
     let inst = if quotient { "div" } else { "rem" }
+    let prefix = if is_signed_int(x.sc) { "s" } else { "u" }
     match x.division {
         .Native => {
-            let prefix = if is_signed_int(x.sc) { "s" } else { "u" }
             emit_ir3(mut out, fe, "  ~0 = ~1~2", 0, x.d, prefix, inst)
             emit_ir3(mut out, fe, " ~0 ~1, ~2\n", 0, x.ty, x.l, x.r)
         }
@@ -268,7 +288,7 @@ priv fn emit_division(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quoti
         .Guarded { begin, bound, scalar, setup } => {
             emit_ir3(mut out, fe, "  %rec_span_~n = sub ~0 ~1, ~2\n", n, llvm_scalar(scalar), reg_ssa(fe, bound), reg_ssa(fe, begin))
             emit_ir2(mut out, fe, "  %rec_short_~n = icmp ult ~0 %rec_span_~n, ~1\n  br i1 %rec_short_~n, label %rec_small_~n, label %rec_long_~n\nrec_small_~n:~r", n, llvm_scalar(scalar), "$RECIPROCAL_MIN_TRIPS")
-            emit_ir4(mut out, fe, "  %rec_native_~n = u~0 ~1 ~2, ~3\n  br label %rec_join_~n\nrec_long_~n:~r", n, inst, x.ty, x.l, x.r)
+            emit_ir4(mut out, fe, "  %rec_native_~n = ~0 ~1 ~2, ~3\n  br label %rec_join_~n\nrec_long_~n:~r", n, "$prefix$inst", x.ty, x.l, x.r)
             emit_reciprocal(mut out, fe, x, n, quotient, "%rec_fast_$n", setup)
             let from = if setup is .FirstUse { "ready" } else { "long" }
             emit_ir3(mut out, fe, "  br label %rec_join_~n\nrec_join_~n:~r  ~0 = phi ~1 [ %rec_native_~n, %rec_small_~n ], [ %rec_fast_~n, %rec_~2_~n ]\n", n, x.d, x.ty, from)
