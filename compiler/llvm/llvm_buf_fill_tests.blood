@@ -374,6 +374,33 @@ priv fn bf_check_excluded_struct(target: str, move fields: Vec<BirField>, repr: 
     bf_assert_plain_only(target, move m)?
 }
 
+test "Windows zero SIMD fill clears exactly the checked payload and keeps the nonzero loop" {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(.U64), .Simd { lane: .U32, width: 4 }, ty_buf(2)]
+    m.refs = bf_agg_refs([])
+    let w = bf_agg_fill_wire("x86_64-pc-windows-msvc", move m)
+    let ir = emit_fn_unit(ir_probe_unit(w, bf_agg_rt_names())?)?
+    assert ir.contains(" = mul nuw i64 ") && ir.contains(", 16\n")
+    assert ir.contains("call void @llvm.memset.p0.i64(ptr nonnull align 1 %b1hz_")
+    assert ir.contains("i8 0, i64 %bfbytes_") && ir.contains("bfloop_")
+}
+
+test "dense SIMD buffer fills inspect all lane bits and preserve the nonzero path" {
+    for lane in [BirScalar.U32, BirScalar.F32] {
+        let m = empty_module()
+        m.types = [.Unit, ty_scalar(.U64), .Simd { lane, width: 4 }, ty_buf(2)]
+        m.refs = bf_agg_refs([])
+        let w = bf_agg_fill_wire("x86_64-unknown-linux-gnu", move m)
+        let memo = emit_memo(w.module)
+        let esa = type_size_align(w.module, mut memo.abi, 2)
+        let (zero, _) = buf_rt_symbol(w.module, memo, "std.rt.buf_alloc_zeroed_buf", esa.size, esa.align)?
+        let ir = emit_fn_unit(ir_probe_unit(w, bf_agg_rt_names())?)?
+        assert ir.contains("call fastcc i64 ${zero}(")
+        assert ir.contains("getelementptr inbounds i8, ptr %areg_1, i64 8")
+        assert ir.contains("bfloop_") && !ir.contains("fcmp")
+    }
+}
+
 test "padded Copy aggregate zero check reads only value fields, never padding, on 64-bit and 32-bit targets" {
     for (target, tag, idx_ty) in [("x86_64-unknown-linux-gnu", "64", "i64"), ("wasm32-unknown-unknown", "32", "i32")] {
         let m = empty_module()

@@ -476,7 +476,7 @@ priv fn scalar_zero_leaf(scalar: BirScalar) -> ZeroLeafKind {
 
 /// Collects the scalar value leaves of `ty` into `out` at `base_off` bytes from its start,
 /// refusing with `false` any layout that is not a plain non-union, non-linear aggregate of scalars,
-/// bools, fieldless enums, tuples, arrays and structs within the size, leaf, depth and visit
+/// bools, dense SIMD vectors, fieldless enums, tuples, arrays and structs within the size, leaf, depth and visit
 /// limits (`visits` caps traversal across shared zero-sized type DAGs). Padding bytes are never
 /// leaves; a missing definition row or a layout that fails to plan is refused rather than treated
 /// as zero-sized.
@@ -496,6 +496,19 @@ priv fn collect_agg_zero_leaves(m: BirModule, mut abi: AbiMemo, ty: u32, base_of
             if sa.size != zero_leaf_bytes(kind) || sa.size > ZERO_AGG_MAX_BYTES || base_off > ZERO_AGG_MAX_BYTES - sa.size { return false }
             if out.len() >= ZERO_AGG_MAX_LEAVES { return false }
             out.push(ZeroLeaf { off: base_off, align: sa.align, kind })
+            true
+        }
+        BirTypeNode.Simd { lane, width } => {
+            // Only inspect a dense vector with no tail padding. Raw words
+            // preserve negative zero and NaN payloads, including the last lane.
+            let sa = type_size_align(m, mut abi, ty)
+            if sa.size == 0 || sa.size > ZERO_AGG_MAX_BYTES || base_off > ZERO_AGG_MAX_BYTES - sa.size { return false }
+            if sa.size != width.to_u64() * scalar_layout(lane).size || sa.size % 8 != 0 { return false }
+            let words = sa.size / 8
+            if out.len() + words > ZERO_AGG_MAX_LEAVES { return false }
+            for i in 0..words {
+                out.push(ZeroLeaf { off: base_off + 8 * i, align: 8, kind: .Int64 })
+            }
             true
         }
         BirTypeNode.Struct { def } => {
@@ -678,7 +691,16 @@ priv fn push_buf_filled(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
         push_ir_cond_br(mut out, fe, bfzt, bfzal, bfpal)
         push_ir_label(mut out, bfzal)
         let zhdr = ir_id("%b1hz_", n)
-        buf_filled_alloc(mut out, fe, BufFilledAllocSpec { h: zhdr, sym: zsym, wide: zwide, count, size, site })
+        if target_is_windows(fe.target) && m.types[elem_ty.to_u64()] is .Simd {
+            // Windows uses an explicit zero loop. Let LLVM bulk-clear the
+            // dense payload after the exact allocator checks count * size.
+            buf_filled_alloc(mut out, fe, BufFilledAllocSpec { h: zhdr, sym: psym, wide: pwide, count, size, site })
+            let bytes = ir_id("%bfbytes_", n)
+            inst_ir3(mut out, fe, "  ~0 = mul nuw i64 ~1, ~2", bytes, count, size)
+            inst_ir2(mut out, fe, "  call void @llvm.memset.p0.i64(ptr nonnull align 1 ~0, i8 0, i64 ~1, i1 false)", zhdr, bytes)
+        } else {
+            buf_filled_alloc(mut out, fe, BufFilledAllocSpec { h: zhdr, sym: zsym, wide: zwide, count, size, site })
+        }
         push_ir_br(mut out, fe, bfstore)
         push_ir_label(mut out, bfpal)
         let phdr = ir_id("%b1hp_", n)
