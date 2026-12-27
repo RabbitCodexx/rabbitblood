@@ -88,6 +88,26 @@ test "reciprocal recognizes invariant locals, parameters, SSA, and rejects chang
     }
 }
 
+test "reciprocal promotion accepts proved buffer reads and avoids narrow cache probes" {
+    let x = div_fixture(.U64, .IntDivChecked)
+    x.m.types.push(.Buf { elem: 1 })
+    x.f.params[0].ty = 3
+    x.f.slots[0].ty = 3
+    let place = BirPlace { root: 0, projections: [] }
+    x.ops[8] = .BufGet { dst: 5, source: .Place { place: place.clone() }, index: 2, bounds: .Proved, take: false }
+    assert div_choice(x) is .Guarded { setup: .Promote, .. }
+    x.ops[8] = .BufGet { dst: 5, source: .Place { place: place.clone() }, index: 2, bounds: .Checked, take: false }
+    assert div_choice(x) is .Guarded { setup: .FirstUse { .. }, .. }
+    x.ops[8] = .BufGet { dst: 5, source: .Place { place }, index: 2, bounds: .Proved, take: true }
+    assert div_choice(x) is .Guarded { setup: .FirstUse { .. }, .. }
+
+    for sc in [BirScalar.U8, BirScalar.U16] {
+        let small = div_fixture(sc, .IntRemChecked)
+        small.ops[16] = .Binary { dst: 12, operand_ty: 1, op: .IntAddChecked, lhs: 2, rhs: 11 }
+        assert div_choice(small) is .Native
+    }
+}
+
 test "reciprocal prices descending ranges by initial minus limit and checks the step" {
     let x = div_fixture(.U64, .IntDivChecked)
     x.ops[2] = load_reg(1, 2)
