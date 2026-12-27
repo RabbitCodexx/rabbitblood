@@ -469,9 +469,12 @@ priv fn unescape_str_body_with(
         }
         return json_raw_str(raw)
     }
-    if n <= 23 {
+    // Escaped text can be longer than the inline string it decodes to.
+    // A short prefix can still fit after decoding up to sixteen Unicode
+    // escapes. Avoid a temporary heap buffer in that case.
+    if n <= 96 && first_esc < 23 {
         check_unescape_prefix(raw, base_off, ascii_ok, first_esc, true)?
-        let scratch: [u8; 24] = [0u8; 24]
+        let scratch: [u8; 96] = [0u8; 96]
         let out_at: u64 = unescape_into(raw, mut scratch, base_off, first_esc, true, surrogates)?
         return json_raw_str(scratch[0..out_at])
     }

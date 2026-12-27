@@ -346,10 +346,9 @@ priv fn push_elem_slow(bytes: [u8], start: u64, depth: u64, mut out: buf<std.jso
 }
 
 /// Stack-only wire template for consecutive homogeneous objects inside a JSON array.
-/// Caches up to 8 validated plain-ASCII keys (`len <= 5`, so `"<key>":` fits in one LE `u64`).
+/// Caches up to eight validated ASCII keys including the surrounding quotes and colon.
 priv struct KeyTmpl {
-    priv words: [u64; 8],
-    priv masks: [u64; 8],
+    priv wire: [simd<u8, 16>; 8],
     priv steps: [u8; 8],
     priv keys: [str; 8],
     priv count: u8,
@@ -358,8 +357,7 @@ priv struct KeyTmpl {
 
 priv fn key_tmpl_empty() -> KeyTmpl {
     KeyTmpl {
-        words: [0; 8],
-        masks: [0; 8],
+        wire: [std.simd.u8x16.splat(0); 8],
         steps: [0; 8],
         keys: ["", "", "", "", "", "", "", ""],
         count: 0,
@@ -367,22 +365,17 @@ priv fn key_tmpl_empty() -> KeyTmpl {
     }
 }
 
-/// Encodes `k` into LE `"<k>":` if `k.len <= 5` and every byte is unescaped plain ASCII.
-@overflow(wrap)
-priv fn encode_key_wire(k: str) -> (u64, u64, u8) {
-    let len: u64 = k.len
-    if len > 5 { return (0, 0, 0) }
-    let w: u64 = 0x22
-    for i in 0..len {
-        let b: u8 = k.byte(i)
-        if needs_json_escape(b) || b >= 128 { return (0, 0, 0) }
-        w |= b.to_u64() << ((i + 1) << 3)
+/// Compare only the significant prefix of a complete vector load. A
+/// short tail compares only available bytes to keep the same capacity hints.
+@inline(always) @overflow(wrap)
+priv fn key_wire_matches(bytes: [u8], at: u64, wire: simd<u8, 16>, step: u64) -> bool {
+    if at > bytes.len || bytes.len - at < step { return false }
+    if bytes.len - at < 16 {
+        for i in 0..step { if bytes[at + i] != wire.lane(i) { return false } }
+        return true
     }
-    w |= 0x22u64 << ((len + 1) << 3)
-    w |= 0x3au64 << ((len + 2) << 3)
-    let step: u64 = len + 3
-    let mask: u64 = if step == 8 { 0xffff_ffff_ffff_ffff } else { (1u64 << (step << 3)) - 1 }
-    (w, mask, step.to_u8())
+    let diff = (std.simd.u8x16.load(bytes, at) != wire).bitmask()
+    (diff & ((1u32 << step.to_u32()) - 1)) == 0
 }
 
 /// Populates `tmpl` once from the first object in an array (returns early on non-eligible schemas).
@@ -393,13 +386,23 @@ priv fn learn_key_tmpl(v: std.json.Value, mut tmpl: KeyTmpl) {
         .Object { keys, .. } => {
             let cnt: u64 = keys.len()
             if cnt == 0 || cnt > 8 { return }
+            // Reuse one scratch vector for every key. Bytes beyond the
+            // current step are masked off by key_wire_matches.
+            let wire: [u8; 16] = [0u8; 16]
+            wire[0] = '"'
             for i in 0..cnt {
                 let k: str = keys.get(i)
-                let (w, mask, step): (u64, u64, u8) = encode_key_wire(k)
-                if step == 0 { return }
-                tmpl.words[i] = w
-                tmpl.masks[i] = mask
-                tmpl.steps[i] = step
+                let len = k.len
+                if len > 13 { return }
+                for j in 0..len {
+                    let b = k.byte(j)
+                    if needs_json_escape(b) || b >= 128 { return }
+                    wire[j + 1] = b
+                }
+                wire[len + 1] = '"'
+                wire[len + 2] = ':'
+                tmpl.wire[i] = std.simd.u8x16.from_array(wire)
+                tmpl.steps[i] = (len + 3).to_u8()
                 tmpl.keys[i] = k.clone()
             }
             tmpl.count = cnt.to_u8()
@@ -556,18 +559,15 @@ priv fn push_objects_tmpl_run(
     mut stop: TmplStop,
 ) -> u64 {
     let n: u64 = bytes.len
-    if n < 8 { return push_object_raw(bytes, first_start, depth, 0u64, mut out, mut err) }
-    let n8: u64 = n - 8
     let raw_cnt: u64 = tmpl.count.to_u64()
     let cnt: u64 = if raw_cnt <= 8 { raw_cnt } else { 8 }
     let child_depth: u64 = depth + 1
-    let w0: u64 = tmpl.words[0]
-    let m0: u64 = tmpl.masks[0]
+    let w0 = tmpl.wire[0]
     let s0: u64 = tmpl.steps[0].to_u64()
     let start: u64 = first_start
     loop {
         let ks0: u64 = start + 1
-        if ks0 > n8 || (std.bytes.load_u64_le(bytes, ks0) & m0) != w0 {
+        if !key_wire_matches(bytes, ks0, w0, s0) {
             return push_object_raw(bytes, start, depth, sibling_keys_hint(out), mut out, mut err)
         }
         let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -577,11 +577,16 @@ priv fn push_objects_tmpl_run(
         let obj_end: u64 = 0
         loop {
             let d: u8 = 0
-            let ln: u64 = try_push_leaf_inline(bytes, vpos, '}', mut values, mut d)
+            let ln: u64 = if vpos < n && bytes[vpos] == '[' {
+                let next = push_list_raw(bytes, vpos, child_depth, mut values, mut err)
+                if next == 0 { return 0 }
+                if next < n { d = bytes[next] }
+                next
+            } else { try_push_leaf_inline(bytes, vpos, '}', mut values, mut d) }
             m += 1
             if d == ',' {
                 let ks: u64 = ln + 1
-                if m < cnt && ks <= n8 && (std.bytes.load_u64_le(bytes, ks) & tmpl.masks[m]) == tmpl.words[m] {
+                if m < cnt && key_wire_matches(bytes, ks, tmpl.wire[m], tmpl.steps[m].to_u64()) {
                     vpos = ks + tmpl.steps[m].to_u64()
                     continue
                 }
@@ -667,7 +672,7 @@ priv fn push_object_raw(bytes: [u8], start: u64, depth: u64, hint: u64, mut out:
 }
 
 /// Continues parsing a JSON array of objects (after element 0 is already in `items` and
-/// `start_pos` points at the second `{`) with a `KeyTmpl` cache, keeping the 336 B `KeyTmpl` off
+/// `start_pos` points at the second `{`) with a `KeyTmpl` cache, keeping the `KeyTmpl` off
 /// the stack for single-element and non-object arrays.
 @overflow(wrap)
 priv fn finish_object_list_into(

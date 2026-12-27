@@ -975,3 +975,34 @@ test "object array template survives spaced commas and pre-sizes mismatches" {
     let v89 = std.json.Value.parse_bytes("[${obj8},${obj9}]")?
     assert v89.at(1)?.len() == 9 && v89.at(1)?.get("k8")?.as_i64() == .Some(8)
 }
+
+test "cached object keys compare all sixteen wire bytes and tolerate short tails" {
+    let row = "{\"station_names\":[1,2],\"active\":true}"
+    let other = "{\"station_nameZ\":[3],\"active\":false}"
+    let raw = "[$row,$row,$other,$row,$row]"
+    assert std.json.Value.parse_bytes(raw)?.encode() == raw
+    let mixed = "[$row,{\"station_names\":[3] , \"active\":false},$row]"
+    let compact = "[$row,{\"station_names\":[3],\"active\":false},$row]"
+    assert std.json.Value.parse_bytes(mixed)?.encode() == compact
+    let escaped = "[$row,{\"station_name\\u0073\":[1,2],\"active\":true}]"
+    assert std.json.Value.parse_bytes(escaped)?.encode() == "[$row,$row]"
+    let tail = "[$row,{\"station_names\":[3],\"active"
+    let (_, _, bad) = measure_parse_bad(tail)
+    assert bad is .Some
+    let nested = "[$row,{\"station_names\":[1,],\"active\":true}]"
+    let (_, _, inner) = measure_parse_bad(nested)
+    assert inner is .Some
+}
+
+test "sixteen escaped characters decode inline without temporary heap storage" {
+    let four = "\\u0041\\u0042\\u0043\\u0044"
+    let raw = "[\"$four$four$four$four\"]"
+    let (plain_allocs, _) = measure_parse_array("[\"ABCDABCDABCDABCD\"]")?
+    let (escaped_allocs, _) = measure_parse_array(raw)?
+    assert escaped_allocs == plain_allocs
+    assert std.json.Value.parse_bytes(raw)?.encode() == "[\"ABCDABCDABCDABCD\"]"
+    let longer = "[\"$four$four$four$four!\"]"
+    assert std.json.Value.parse_bytes(longer)?.encode() == "[\"ABCDABCDABCDABCD!\"]"
+    let (_, _, bad) = measure_parse_bad("[\"$four$four\\u0Z00\"]")
+    assert bad is .Some
+}
