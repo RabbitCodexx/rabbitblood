@@ -108,6 +108,27 @@ test "reciprocal promotion accepts proved buffer reads and avoids narrow cache p
     }
 }
 
+test "signed reciprocal preserves short-loop semantics, zero guards and overflow traps" {
+    for sc in [BirScalar.I8, BirScalar.I16, BirScalar.I32, BirScalar.I64] {
+        for op in [BirBinOp.IntDivChecked, BirBinOp.IntRemChecked] {
+            let fe = plain_frame()
+            fe.frame.regs = ["0", "%n"]
+            let plan = DivisionPlan.Guarded { begin: 0, bound: 1, scalar: .U64, setup: .Promote }
+            let ir = ""
+            let ty = llvm_scalar(sc)
+            emit_binary(mut ir, mut fe, op, BinOperands { ty: ty.clone(), sc, d: "%dst", l: "%x", r: "%d", division: plan })
+            assert ir.contains("@__blood_trap_division_by_zero")
+            assert ir.contains("@__blood_trap_integer_overflow")
+            assert ir.contains("udiv $ty -1, %rec_d_")
+            assert ir.contains("sub $ty 0, %x")
+            assert ir.contains("sub $ty 0, %d")
+            assert ir.contains(" = xor i1 %rec_ln_") == (op is .IntDivChecked)
+            let small = if op is .IntDivChecked { "sdiv" } else { "srem" }
+            assert ir.contains(" = $small $ty %x, %d")
+        }
+    }
+}
+
 test "reciprocal prices descending ranges by initial minus limit and checks the step" {
     let x = div_fixture(.U64, .IntDivChecked)
     x.ops[2] = load_reg(1, 2)

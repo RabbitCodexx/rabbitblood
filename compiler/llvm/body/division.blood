@@ -198,7 +198,7 @@ priv fn div_build_parked(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs:
             let stored: Option<u64> = if ops[flat] is BirOp.StorePlace { place, src } && place.projections.len() == 0 && src.to_u64() < defs.len() {
                 match defs[src.to_u64()] {
                     .Some(d) => match ops[d.flat] {
-                        BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } if unroll_unsigned_scalar(scalar) => .Some(bits)
+                        BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } if !is_float(scalar) => .Some(bits)
                         _ => .None
                     }
                     .None => .None
@@ -266,7 +266,7 @@ pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec
             let op = ops[flat + j]
             if op is .Binary { dst, operand_ty, op: bin, rhs, .. }
                 && (bin is .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero)
-                && m.types[operand_ty.to_u64()] is .Scalar { scalar } && unroll_unsigned_scalar(scalar) {
+                && m.types[operand_ty.to_u64()] is .Scalar { scalar } && !is_float(scalar) {
                 candidates.push(DivCandidate { block: b, dst, rhs, scalar })
             }
         }
@@ -308,9 +308,9 @@ pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec
                 if promote is .Unknown {
                     promote = if div_loop_can_promote(f, ops, start, facts.body, h) { PromoteState.Promote } else { PromoteState.FirstUse }
                 }
-                // On narrow lanes the per-iteration cache probe can cost more
+                // On narrow or signed lanes the per-iteration cache probe can cost more
                 // than a hardware divide and prevent vectorization.
-                if promote is .FirstUse && (candidates[i].scalar is .U8 | .U16) { continue }
+                if promote is .FirstUse && !(candidates[i].scalar is .U32 | .U64) { continue }
                 let setup = match promote {
                     PromoteState.Promote => ReciprocalSetup.Promote
                     PromoteState.FirstUse | PromoteState.Unknown => ReciprocalSetup.FirstUse { id: candidates[i].dst }
