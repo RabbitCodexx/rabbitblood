@@ -33,7 +33,7 @@ generation examples. Keep this packaging project on the independent
 windows/native-kit branch. The companion compiler branch is windows/native-sdk.
 
 Use the matching compiler with portable object tracing enabled by BLOOD_KEEP_STAGE.
-During Build.ps1, seed.py creates independent minimal and standard I/O probes
+During Build.ps1, seed.py creates independent minimal, standard I/O and worker pool probes
 in fresh workspaces. It only packages release objects with matching portable
 keys and identical bytes in both builds of each pair. A separate program must
 then compile with backing hits and run successfully. Keep the installation

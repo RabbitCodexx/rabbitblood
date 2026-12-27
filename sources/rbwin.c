@@ -16,6 +16,10 @@ static int clicked;
 typedef struct { HWND child; int column,span,y,height,anchor; } Cell;
 static Cell cells[128];
 static int count,columns;
+static int control_is(HWND child,const WCHAR *name) {
+    WCHAR klass[64];
+    return child && GetClassNameW(child,klass,64) && !lstrcmpiW(klass,name);
+}
 static void layout(HWND w) {
     RECT r;
     if(!columns || !GetClientRect(w,&r) || r.right<480 || r.bottom<322) return;
@@ -37,6 +41,11 @@ static LRESULT CALLBACK handle(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if(msg==WM_SIZE && wp!=SIZE_MINIMIZED) layout(w);
+    if(msg==WM_HSCROLL && lp && GetParent((HWND)lp)==w &&
+       control_is((HWND)lp,TRACKBAR_CLASSW) && LOWORD(wp)!=TB_ENDTRACK) {
+        clicked=GetDlgCtrlID((HWND)lp);
+        return 0;
+    }
     if (msg == WM_COMMAND && (HWND)lp == button && LOWORD(wp)==101 &&
             HIWORD(wp)==BN_CLICKED) {
         clicked=1;
@@ -111,7 +120,7 @@ void rb_close(void) {
 
 // Controls live until the parent window closes. IDs 200..65534 are user events.
 int rb_panel(const char *title,int hidden) {
-    INITCOMMONCONTROLSEX controls={sizeof controls,ICC_PROGRESS_CLASS};
+    INITCOMMONCONTROLSEX controls={sizeof controls,ICC_PROGRESS_CLASS|ICC_BAR_CLASSES};
     if(!InitCommonControlsEx(&controls) || !rb_open(title,1)) return 0;
     DestroyWindow(button);
     DestroyWindow(label);
@@ -139,6 +148,8 @@ int rb_widget(int kind,int id,int x,int y,int width,int height,const char *capti
         case 4: klass=L"EDIT";style|=WS_TABSTOP|ES_NUMBER|ES_AUTOHSCROLL;ex=WS_EX_CLIENTEDGE;break;
         case 5: klass=L"COMBOBOX";style|=WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL;break;
         case 6: klass=PROGRESS_CLASSW;style|=PBS_SMOOTH;break;
+        case 7: klass=TRACKBAR_CLASSW;style|=WS_TABSTOP|TBS_HORZ|TBS_NOTICKS;break;
+        case 8: klass=L"LISTBOX";style|=WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT;ex=WS_EX_CLIENTEDGE;break;
         default: return 0;
     }
     HWND h=CreateWindowExW(ex,klass,value,style,x,y,width,height,main_window,
@@ -146,6 +157,7 @@ int rb_widget(int kind,int id,int x,int y,int width,int height,const char *capti
     if(!h) return 0;
     SendMessageW(h,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
     if(kind==4) SendMessageW(h,EM_SETLIMITTEXT,6,0);
+    if(kind==7) SendMessageW(h,TBM_SETRANGE,TRUE,MAKELPARAM(0,100));
     return 1;
 }
 int rb_grid(int n) {
@@ -182,8 +194,10 @@ int rb_option(int id,const char *caption) {
     WCHAR value[256];
     HWND h=item(id);
     if(!h || !text(caption,value,256)) return 0;
-    LRESULT idx=SendMessageW(h,CB_ADDSTRING,0,(LPARAM)value);
-    if(idx==0) SendMessageW(h,CB_SETCURSEL,0,0);
+    int list=control_is(h,L"LISTBOX");
+    if(!list && !control_is(h,L"COMBOBOX")) return 0;
+    LRESULT idx=SendMessageW(h,list ? LB_ADDSTRING : CB_ADDSTRING,0,(LPARAM)value);
+    if(idx==0) SendMessageW(h,list ? LB_SETCURSEL : CB_SETCURSEL,0,0);
     return idx>=0;
 }
 int rb_text(int id,const char *caption) {
@@ -200,6 +214,8 @@ int rb_value(int id) {
     if(!GetClassNameW(h,klass,64)) return -1;
     if(!lstrcmpiW(klass,L"BUTTON")) return (int)SendMessageW(h,BM_GETCHECK,0,0);
     if(!lstrcmpiW(klass,L"COMBOBOX")) return (int)SendMessageW(h,CB_GETCURSEL,0,0);
+    if(!lstrcmpiW(klass,L"LISTBOX")) return (int)SendMessageW(h,LB_GETCURSEL,0,0);
+    if(!lstrcmpiW(klass,TRACKBAR_CLASSW)) return (int)SendMessageW(h,TBM_GETPOS,0,0);
     if(!lstrcmpiW(klass,PROGRESS_CLASSW)) return (int)SendMessageW(h,PBM_GETPOS,0,0);
     if(!lstrcmpiW(klass,L"EDIT")) {
         BOOL valid=FALSE;
@@ -208,13 +224,34 @@ int rb_value(int id) {
     }
     return -1;
 }
+// Programmatic updates are silent. Only user events enter the message loop.
+int rb_set_value(int id,int value) {
+    HWND h=item(id);
+    if(!h || value<0) return 0;
+    if(control_is(h,TRACKBAR_CLASSW)) {
+        if(value>100) return 0;
+        SendMessageW(h,TBM_SETPOS,TRUE,value);
+    } else {
+        int list=control_is(h,L"LISTBOX");
+        if(!list && !control_is(h,L"COMBOBOX")) return 0;
+        if(value>=SendMessageW(h,list ? LB_GETCOUNT : CB_GETCOUNT,0,0)) return 0;
+        SendMessageW(h,list ? LB_SETCURSEL : CB_SETCURSEL,value,0);
+    }
+    return rb_value(id)==value;
+}
+int rb_enable(int id,int enabled) {
+    HWND h=item(id);
+    if(!h || (enabled!=0 && enabled!=1)) return 0;
+    EnableWindow(h,enabled);
+    return !!IsWindowEnabled(h)==enabled;
+}
 int rb_progress(int id,int percent) {
     HWND h=item(id);
-    if(!h || percent<0 || percent>100) return 0;
+    if(!control_is(h,PROGRESS_CLASSW) || percent<0 || percent>100) return 0;
     SendMessageW(h,PBM_SETPOS,percent,0);
     return rb_value(id)==percent;
 }
 int rb_press(int id) {
     HWND h=item(id);
-    return h && PostMessageW(h,BM_CLICK,0,0);
+    return control_is(h,L"BUTTON") && IsWindowEnabled(h) && PostMessageW(h,BM_CLICK,0,0);
 }

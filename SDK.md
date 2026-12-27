@@ -88,6 +88,14 @@ Unsupported syntax falls through unchanged. The compiler uses transformed
 bytes for its cache key and leaves the source file alone. The regular build
 command does not apply this experiment.
 
+For a pure function with one mutable slice, RabbitDM can generate 128-bit
+SIMD loads, arithmetic and stores without adding a task dependency. This
+path supports f32, f64 and u32 expressions using parameter operands. It
+leaves numeric literals and unknown operations alone. A scalar loop handles
+the tail. Task-enabled float kernels can also parallelize simple operations
+such as scaling. The SDK includes verified common worker pool objects for
+new release projects. Use the ordinary serial build for comparison.
+
 ## Win32 widgets
 
 From the SDK folder run the following in PowerShell.
@@ -100,9 +108,9 @@ Push-Location .\examples\widgets
 Pop-Location
 ```
 
-The tracker uses a Unicode label, button, checkbox, numeric edit, combo box
-and progress bar. The Blood example declares the Win32 adapter as an extern
-service. Control kinds 1–6 follow the order above. Use distinct IDs 200–65534
+The tracker uses a Unicode label, button, checkbox, numeric edit, combo box,
+progress bar, slider and list box. The Blood example declares the Win32 adapter
+as an extern service. Control kinds 1–8 follow the order above. Use distinct IDs 200–65534
 and call the API from the thread that opened the panel. The event loop returns
 a control ID on activation, zero on close or a negative value on error.
 The adapter supports one panel at a time. Call rb_grid with 1–8 columns, then
@@ -111,6 +119,12 @@ and caption after the kind and ID. Cells divide the available width equally.
 The anchor sets how much of the extra height moves the control down. The
 minimum client area is 480 × 322 pixels. The grid holds up to 128 controls.
 The caller chooses rows and avoids overlap.
+
+Use rb_option to append items to a list or combo box. rb_value reads a
+zero-based selection or the slider percentage (0–100). rb_set_value updates
+them silently. User changes return the control ID through rb_next. rb_enable
+turns a control on or off with 1 or 0. The tracker demonstrates these calls
+by keeping a slider, progress bar and reset button in sync.
 
 ## Generate a native Python module
 

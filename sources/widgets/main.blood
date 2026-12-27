@@ -9,6 +9,8 @@ priv extern service Form {
     fn option(id: i32, title: std.ffi.CStr) -> i32 = "rb_option";
     fn text(id: i32, title: std.ffi.CStr) -> i32 = "rb_text";
     fn value(id: i32) -> i32 = "rb_value";
+    fn set_value(id: i32, n: i32) -> i32 = "rb_set_value";
+    fn enable(id: i32, enabled: i32) -> i32 = "rb_enable";
     fn progress(id: i32, percent: i32) -> i32 = "rb_progress";
     fn press(id: i32) -> i32 = "rb_press";
     fn next() -> i32 = "rb_next";
@@ -33,9 +35,15 @@ priv fn controls() -> bool needs { Form, std.mem.Arena } {
     for label in ["One", "Five", "Ten"] {
         if Form.option(204, std.ffi.CStr.from_str(label) ?? return false) == 0 { return false }
     }
-    add(3, 205, 0, 2, 95, 25, 0, "Double each step")
-        && add(1, 202, 0, 2, 149, 23, 50, "Ready · 0 of 50")
-        && add(6, 206, 0, 2, 178, 18, 50, "")
+    if !add(8, 210, 1, 1, 98, 73, 50, "") { return false }
+    for label in ["Steps", "Pages", "Minutes"] {
+        if Form.option(210, std.ffi.CStr.from_str(label) ?? return false) == 0 { return false }
+    }
+    add(3, 205, 0, 1, 92, 24, 50, "Double each step")
+        && add(1, 211, 0, 1, 121, 18, 50, "Set percentage")
+        && add(7, 209, 0, 1, 141, 30, 50, "")
+        && add(1, 202, 0, 2, 177, 22, 50, "Steps · 0 of 50")
+        && add(6, 206, 0, 2, 202, 18, 50, "")
         && add(2, 207, 0, 1, 239, 42, 100, "Add progress")
         && add(2, 208, 1, 1, 239, 42, 100, "Reset")
 }
@@ -50,7 +58,11 @@ pub fn main() -> u8 {
         if smoke {
             if Form.width(206) != 424 || Form.resize(800, 480) == 0 || Form.width(206) != 744 || Form.width(207) != 364 { return 11 }
             if Form.resize(480, 322) == 0 || Form.width(206) != 424 || Form.resize(479, 322) != 0 { return 12 }
-            if add(1, 209, 1, 2, 10, 10, 0, "overflow") || add(1, 209, 0, 1, 10, 10, 101, "anchor") { return 13 }
+            if add(1, 212, 1, 2, 10, 10, 0, "overflow") || add(1, 212, 0, 1, 10, 10, 101, "anchor") { return 13 }
+            if Form.set_value(210, 2) == 0 || Form.set_value(210, 3) != 0 || Form.value(210) != 2 { return 14 }
+            if Form.set_value(209, 100) == 0 || Form.set_value(209, 101) != 0 || Form.value(209) != 100 { return 15 }
+            if Form.set_value(209, 0) == 0 || Form.set_value(206, 1) != 0 || Form.press(210) != 0 { return 16 }
+            if Form.enable(207, 0) == 0 || Form.press(207) != 0 || Form.enable(207, 1) == 0 { return 17 }
             if Form.value(203) != 50 || Form.value(204) != 0 || Form.value(205) != 0 { return 4 }
             if Form.value(999) != -1 || Form.progress(206, 101) != 0 || add(2, 207, 1, 1, 1, 1, 0, "duplicate") { return 5 }
             if Form.press(205) == 0 { return 6 }
@@ -69,11 +81,15 @@ pub fn main() -> u8 {
             if Form.value(205) == 1 { step *= 2 }
             if event == 207 { done += step }
             if event == 208 { done = 0 }
+            if event == 209 { done = goal * Form.value(209) / 100 }
             if done > goal { done = goal }
-            if !status("Progress · $done of $goal") || Form.progress(206, done * 100 / goal) == 0 { return 9 }
+            let unit = if Form.value(210) == 2 { "Minutes" } else if Form.value(210) == 1 { "Pages" } else { "Steps" }
+            if !status("$unit · $done of $goal") || Form.progress(206, done * 100 / goal) == 0 { return 9 }
+            if event != 209 && Form.set_value(209, done * 100 / goal) == 0 { return 18 }
+            if Form.enable(208, if done > 0 { 1 } else { 0 }) == 0 { return 19 }
             if smoke {
                 if event == 205 && step == 2 && Form.press(207) == 1 { continue }
-                if event == 207 && done == 2 && Form.value(206) == 4 && Form.press(208) == 1 { continue }
+                if event == 207 && done == 2 && Form.value(206) == 4 && Form.value(209) == 4 && Form.press(208) == 1 { continue }
                 if event == 208 && Form.value(206) == 0 { return 0 }
                 return 10
             }
