@@ -1118,6 +1118,25 @@ pub fn QuerySession.binding(mut cs: QuerySession, id: blood_core.DefId) -> Optio
     (try decode_answer<blood_core.DefName>(bytes)).ok()
 }
 
+/// Admit missing binding pages together for a closed program. This only
+/// warms the pinned reader. The caller still resolves each name via binding,
+/// including after partial admission, a stale pin or an unavailable page.
+pub fn QuerySession.prefetch_bindings(mut cs: QuerySession, ids: [blood_core.DefId]) needs { std.sys.Fs } {
+    if ids.len() < 8 || cs.released is .Some(_) { return }
+    let fence = cs.result.evaluated.fence
+    if cs.reader.owner.view().fence() != fence || cs.reader.cache.pin != cs.result.evaluated { return }
+    wave_sync_admitted_fence(mut cs.reader.wave, fence)
+    let keys: Vec<blood_core.InputKey> = Vec.new()
+    for id in ids {
+        if cs.reader.wave.memo.bindings.contains(id) { continue }
+        let key = blood.store_v2.member(id, .Binding)
+        if !cs.reader.wave.memo.inputs.contains(key) { keys.push(key) }
+    }
+    if keys.len() < 2 { return }
+    let admitted: Option<()> = try cs.reader.owner.admit_inputs(keys.view_of())
+    if admitted is .Some(_) { cs.reader.owner.prepare_routing() }
+}
+
 /// Resolve the validated resident memo slot `(at, i)` for `product` without cloning the `Memo` or
 /// opening answer blobs. Non-workspace uncomputed slots are verified with `memo_slot_holds`
 /// unless this pinned wave already certified `product` in `wave.trusted_roots` (avoiding
