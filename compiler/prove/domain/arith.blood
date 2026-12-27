@@ -260,6 +260,18 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
     let (.Some(la), .Some(ra)) = (la_o, ra_o) else { vb_fresh_reg(types, f, mut pool, mut env, dst); return }
     let dt = vb_ty_span(types, f.reg_types[dst.to_u64()])
     let ls = FlowFacts.aff_span(env.facts, la); let rs = FlowFacts.aff_span(env.facts, ra)
+    // Neither OR nor XOR can introduce a bit above the highest possible
+    // input bit. Nonnegative inputs keep the sign bit clear, so the bound
+    // survives a subsequent widening cast to a buffer index.
+    if (op is compiler.BirBinOp.BitOr | compiler.BirBinOp.BitXor)
+        && dt is .Some(Span.Signed { bits, .. })
+        && ls is .Some(Span.Signed { bits: ba, lo: ll, hi: lh }) && ba == bits && ll >= 0
+        && rs is .Some(Span.Signed { bits: bb, lo: rl, hi: rh }) && bb == bits && rl >= 0 {
+        let hi = vb_u_bit_ceil_mask((if lh > rh { lh } else { rh }).to_u64()).to_i64()
+        let lo = if op is compiler.BirBinOp.BitXor { 0i64 } else if ll > rl { ll } else { rl }
+        vb_bind_span(types, f, mut pool, mut env, dst, .Some(Span.Signed { bits, lo, hi }))
+        return
+    }
     match op {
         compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddNoWrap => {
             let kl_o = match ls { .Some(value) => span_point(value), .None => Option<i64>.None }
