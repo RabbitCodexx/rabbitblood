@@ -167,3 +167,19 @@ test "calibrated grain changes only after pointwise safety checks" {
     let bad = "pub fn mix(mut x: [f64], y: [f64], a: f64) needs { std.tasks.Tasks } { if y.len() != x.len() { return }\nfor i in 0..x.len() { x[i] = x[i - 1] * a + y[i] } }"
     assert (rabbitdm_loops(bad) ?? "") == bad
 }
+
+test "calibrated loops check missing lengths before dispatch and preserve compound assignment order" {
+    let src = "pub fn mix(mut x: [f32], y: [f32], z: [f32], a: f32) needs { std.tasks.Tasks } {\nfor i in 0..x.len() { x[i] -= y[i] * a + z[i] }\n}"
+    let out = rabbitdm_loops(src) ?? ""
+    assert out.contains("y.len() < x.len() || z.len() < x.len() || std.tasks.Tasks.width()")
+    assert out.contains("rb_lane_chunk[rb_lane_j] - (y[rb_lane_base + rb_lane_j] * a + z[rb_lane_base + rb_lane_j])")
+    assert out.contains("for i in 0..x.len() { x[i] -= y[i] * a + z[i] }")
+    assert (rabbitdm_loops(out) ?? "") == out
+    assert (parallel_loops(src) ?? "") == src
+    let unary = "pub fn scale(mut x: [f64], a: f64) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] * a + a } }"
+    assert (rabbitdm_loops(unary) ?? "").contains("mut x, 8192,")
+    for body in ["x[i] += y[i - 1] * a", "x[i] *= f(y[i]) + a", "x[i] += y[i] * a; x[i] = a"] {
+        let bad = "pub fn mix(mut x: [f32], y: [f32], a: f32) needs { std.tasks.Tasks } { for i in 0..x.len() { $body } }"
+        assert (rabbitdm_loops(bad) ?? "") == bad
+    }
+}

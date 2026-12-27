@@ -410,7 +410,14 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
     }
     // Retain the guards in the caller. Every read-only input covers the
     // entire output before a worker can be launched.
+    let short_input = ""
     for name in inputs {
+        // A missing guard is safe only with a runtime length check. On a
+        // short input execute the original body, including its first fault.
+        if tuned && at < ts.len() && ts[at].text == "for" {
+            short_input.push("${name}.len() < ${dst}.len() || ")
+            continue
+        }
         if !lane_take(ts, mut at, "if") || !lane_len(ts, mut at, name) { return .None }
         if !lane_take(ts, mut at, "!=") && !lane_take(ts, mut at, "<") { return .None }
         if !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{")
@@ -422,9 +429,23 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
     if idx == dst || inputs.contains(idx) || scalars.contains(idx) { return .None }
     if !lane_take(ts, mut at, "in") || !lane_take(ts, mut at, "0") || !lane_take(ts, mut at, "..")
         || !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{") || !lane_take(ts, mut at, dst)
-        || !lane_index(ts, mut at, idx) || !lane_take(ts, mut at, "=") { return .None }
+        || !lane_index(ts, mut at, idx) { return .None }
+    let combine = ""
+    if !lane_take(ts, mut at, "=") {
+        if !tuned { return .None }
+        // The lexer emits the arithmetic token and '=' separately.
+        if lane_take(ts, mut at, "+") { combine = "+" }
+        else if lane_take(ts, mut at, "-") { combine = "-" }
+        else if lane_take(ts, mut at, "*") { combine = "*" }
+        else { return .None }
+        if !lane_take(ts, mut at, "=") { return .None }
+    }
     let (rhs, ops) = lane_rhs(ts, mut at, idx, dst, ty, inputs, scalars) ?? return .None
-    if tuned && ((ty != "f32" && ty != "f64") || inputs.len() != 1 || ops < 2) { return .None }
+    if combine != "" {
+        rhs = "rb_lane_chunk[rb_lane_j] $combine ($rhs)"
+        ops += 1
+    }
+    if tuned && ((ty != "f32" && ty != "f64") || ops < 2) { return .None }
     let grain = if tuned { lane_grain(ty, ops) } else { 32768u64 }
     let _ = lane_take(ts, mut at, ";")
     if !lane_take(ts, mut at, "}") { return .None }
@@ -432,7 +453,7 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
     let hi = ts[at - 1].span.hi.to_u64()
     if !lane_take(ts, mut at, "}") || at != ts.len() { return .None }
     let old = src[lo..hi]
-    let out = "if ${dst}.len() < 131072 || std.tasks.Tasks.width() <= 1 {\n        $old\n    } else {\n"
+    let out = "if ${dst}.len() < 131072 || ${short_input}std.tasks.Tasks.width() <= 1 {\n        $old\n    } else {\n"
     out.push("        std.tasks.par_for_chunks_mut(mut $dst, $grain, |rb_lane_part: u64, mut rb_lane_chunk: [$ty]| -> () {\n")
     if inputs.len() > 0 { out.push("            let rb_lane_base = rb_lane_part * $grain\n") }
     out.push("            for rb_lane_j in 0..rb_lane_chunk.len() {\n                rb_lane_chunk[rb_lane_j] = $rhs\n            }\n        })\n    }")
