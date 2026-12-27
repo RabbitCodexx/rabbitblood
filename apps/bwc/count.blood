@@ -377,6 +377,56 @@ pub fn scan(mut c: Counts, d: [u8], w: Wants) {
     scan_max_line(mut c, d, counted)
 }
 
+/// RabbitDM calibration on Windows. Only UTF-8 display-width scans with
+/// non-ASCII input paid for worker dispatch. Sampling affects cost only.
+priv const UTF8_COLUMN_WORKERS: u64 = 8
+
+priv fn sample_non_ascii(data: [u8]) -> bool {
+    for i in 0..std.num.min(256u64, data.len()) {
+        if data[i] >= 128u8 { return true }
+    }
+    false
+}
+
+/// Partition a Windows streaming read only at LF. A newline closes a word,
+/// resets the display column, and cannot continue a pending UTF-8 sequence.
+/// Only the first segment inherits stream state. Only the last can leave
+/// unfinished state for the next read. Keep all I/O on the caller.
+priv fn scan_buffer(mut c: Counts, data: [u8], w: Wants) needs { std.tasks.Tasks } {
+    if !(std.os.target() is .Windows) || !w.max_line || !(c.enc is .Utf8)
+        || data.len() < 65536 || !sample_non_ascii(data) {
+        scan(mut c, data, w)
+        return
+    }
+    let width = std.num.min(std.tasks.Tasks.width(), std.num.min(UTF8_COLUMN_WORKERS, data.len() / 32768))
+    if width < 2 { scan(mut c, data, w); return }
+    scan_partitioned(mut c, data, w, width)
+}
+
+priv fn scan_partitioned(mut c: Counts, data: [u8], w: Wants, width: u64) needs { std.tasks.Tasks } {
+    if width < 2 || width > MAX_STRIPES || data.len() < width { scan(mut c, data, w); return }
+    let cuts = [0u64; 9]
+    let stride = data.len() / width
+    for i in 1..width {
+        let at = stride * i
+        let end = at + stride / 2
+        let .Some(delta) = std.bytes.rfind_byte(data[at..end], 10u8) else {
+            scan(mut c, data, w)
+            return
+        }
+        cuts[i] = at + delta + 1
+    }
+    cuts[width] = data.len()
+    let parts = [Counts.new(c.enc); 8]
+    parts[0] = c
+    std.tasks.par_for_chunks_mut(mut parts[0..width], 1, |i: u64, mut slot: [Counts]| -> () {
+        scan(mut slot[0], data[cuts[i]..cuts[i + 1]], w)
+    })
+    let merged = parts[width - 1]
+    for i in 0..(width - 1) { add(mut merged, parts[i]) }
+    c = merged
+}
+
 /// A stream's last line counts even without a trailing newline, and a UTF-8 scalar the input ends
 /// inside is one encoding error: `-w` words it, as GNU `wc` does, and `-m` never counted it.
 pub fn finish(mut c: Counts, w: Wants) -> Counts {
@@ -1071,7 +1121,7 @@ priv fn count_opened_fd(
         buf.clear()
         let got: u64 = std.sys.Fs.read_some(fd, mut buf)?
         if got == 0 { break }
-        scan(mut c, buf.view_of(), w)
+        scan_buffer(mut c, buf.view_of(), w)
     }
     finish(mut c, w)
 }
@@ -1257,7 +1307,7 @@ pub fn count_source_buf(src: Source, w: Wants, enc: Encoding, known: Sized, know
                 buf.clear()
                 let got: u64 = std.sys.Stdio.read_in(mut buf)?
                 if got == 0 { break }
-                scan(mut c, buf.view_of(), w)
+                scan_buffer(mut c, buf.view_of(), w)
             }
             finish(mut c, w)
         },

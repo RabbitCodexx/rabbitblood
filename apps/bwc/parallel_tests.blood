@@ -835,3 +835,36 @@ priv layer BreakPipeAfterStdio(allow: u64, state: std.sync.Shared<std.sync.Mutex
     fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
     fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
 }
+
+test "partitioned scanning preserves UTF-8 and line state through boundaries and fallback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let all = Wants { lines: true, chars: true, words: true, bytes: true, max_line: true }
+        let bytes = std.bytes.Bytes.with_capacity(8192)
+        for i in 0..200 {
+            bytes.push_bytes(b"a\tb\x00\xc2\xa0x\x80\xef\xbf\xbd\xff\n")
+        }
+        bytes.push_bytes(b"pending\xe2\x82")
+        let data = bytes.view_of()
+        for width in [0u64, 1, 2, 3, 4, 7, 8, 9] {
+            for enc in [Encoding.Utf8, Encoding.Single] {
+                for cut in [0u64, 4, 13, 64] {
+                    let got = Counts.new(enc)
+                    scan(mut got, data[0..cut], all)
+                    let want = got
+                    scan_partitioned(mut got, data[cut..data.len()], all, width)
+                    scan(mut want, data[cut..data.len()], all)
+                    assert_same_counts(got, want)
+                    assert got.need == want.need && got.cp == want.cp
+                    assert got.linepos == want.linepos && got.in_word == want.in_word
+                    scan(mut got, b"\xac done\tend\n", all)
+                    scan(mut want, b"\xac done\tend\n", all)
+                    assert_same_counts(finish(mut got, all), finish(mut want, all))
+                }
+            }
+        }
+        let whole = [97u8; 1024]
+        let lone = Counts.new(.Utf8)
+        scan_partitioned(mut lone, whole, all, 8)
+        assert lone.words == 1 && lone.bytes == 1024 && lone.linepos == 1024
+    }
+}
