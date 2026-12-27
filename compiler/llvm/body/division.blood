@@ -19,6 +19,9 @@ priv fn div_loop_can_promote(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, b
         for j in 0..f.blocks[b].insts.len() {
             match ops[start.get(b) + j] {
                 .Const | .Copy | .Cast | .LoadConstDef => ()
+                // A proved read adds no bounds exit. Keep checked and consuming
+                // reads on the conservative path and retain all original loads.
+                .BufGet { source: .Place { place }, bounds: .Proved, take: false, .. } => if !place_reads_trap_free(place, .Checked) { return false }
                 .LoadPlace { place } | .StorePlace { place } => if !place_reads_trap_free(place, .Checked) { return false }
                 .Binary { op, .. } => if bin_op_traps(op) && !(op is .IntDivChecked | .IntRemChecked) { return false }
                 _ => return false
@@ -241,7 +244,7 @@ priv fn div_constant(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs: Vec
 
 @derive(Copy)
 priv struct DivCandidate {
-    priv block: u64, priv dst: u32, priv rhs: u32
+    priv block: u64, priv dst: u32, priv rhs: u32, priv scalar: BirScalar
     priv inner: Option<u32> = .None
     priv plan: DivisionPlan = .Native
 }
@@ -264,7 +267,7 @@ pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec
             if op is .Binary { dst, operand_ty, op: bin, rhs, .. }
                 && (bin is .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero)
                 && m.types[operand_ty.to_u64()] is .Scalar { scalar } && unroll_unsigned_scalar(scalar) {
-                candidates.push(DivCandidate { block: b, dst, rhs })
+                candidates.push(DivCandidate { block: b, dst, rhs, scalar })
             }
         }
         flat += f.blocks[b].insts.len()
@@ -305,6 +308,9 @@ pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec
                 if promote is .Unknown {
                     promote = if div_loop_can_promote(f, ops, start, facts.body, h) { PromoteState.Promote } else { PromoteState.FirstUse }
                 }
+                // On narrow lanes the per-iteration cache probe can cost more
+                // than a hardware divide and prevent vectorization.
+                if promote is .FirstUse && (candidates[i].scalar is .U8 | .U16) { continue }
                 let setup = match promote {
                     PromoteState.Promote => ReciprocalSetup.Promote
                     PromoteState.FirstUse | PromoteState.Unknown => ReciprocalSetup.FirstUse { id: candidates[i].dst }
