@@ -180,8 +180,11 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let sp = function_subprogram(mut e, run, m)?
     let blocks = function_debug_blocks(f)
     if e.md.debug { attach_profile_loop_locs(mut blocks, f, run.source) }
-    let unroll = unroll_full_headers(f, m, ops, blocks)
-    let dot: Option<(u32, u32)> = if !e.md.debug && c.simd_isa is SimdIsa.X86Avx2 {
+    // Each loop planner otherwise scans instructions or builds a separate
+    // reachability index before discovering there can be no latches.
+    let may_loop = !forward_only(blocks)
+    let unroll = if may_loop { unroll_full_headers(f, m, ops, blocks) } else { Set.new<u32>() }
+    let dot: Option<(u32, u32)> = if may_loop && !e.md.debug && c.simd_isa is SimdIsa.X86Avx2 {
         byte_dot_hint(f, m, ops, blocks)
     } else { .None }
     let latch = loop_attachments(mut e.md, sp, blocks, unroll, dot)
@@ -213,7 +216,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         source: run.source.clone(), signal_safe: f.signal_safe,
         clmul_override: run.clmul_override, clmul_twin_callees: run.clmul_twin_callees.clone(),
     }
-    if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
+    if may_loop && !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
     let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes)?
@@ -261,13 +264,13 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     // The entry block ends after parameter binding and any debug declarations.
     division_entry(mut e.out, mut run.state, f, m)
     slice_len_assumes(mut e.out, mut run.state, c.abi, e.memo.abi.ptr)
-    let cscan = bounded_loop_counters_full(f, m, ops, blocks, c.with_cap_defs)
+    let cscan = if may_loop { bounded_loop_counters_full(f, m, ops, blocks, c.with_cap_defs) } else { empty_counter_scan() }
     let nofull_pushes = cscan.nofull_pushes
     mark_straight_line_nofull_pushes(c, m, ops, mut nofull_pushes)
     let vec_lits: Vec<VecLitPlan> = plan_vec_literals(
         c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes,
     )
-    let tri = if !(run.linkage is IrLinkage.AvailableExternally)
+    let tri = if may_loop && !(run.linkage is IrLinkage.AvailableExternally)
         && (steps is StepCount.Off)
         && allow_noalias_decl
     {
@@ -283,17 +286,19 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     )
     // Skip loop idioms and CoW hoists when tracking union fn caps to keep invalidation stores.
     let has_union_fn_caps = run.state.union_fn_caps.len() != 0
-    let loop_idioms: Vec<LoopIdiom> = if has_union_fn_caps {
+    let loop_idioms: Vec<LoopIdiom> = if !may_loop || has_union_fn_caps {
         []
     } else {
         plan_loop_idioms(
             c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds,
         )
     }
-    let cow_hoists: Vec<CowHoist> = plan_cow_hoists(
-        c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits,
-        steps, e.bounds, loop_idioms, has_union_fn_caps,
-    )
+    let cow_hoists: Vec<CowHoist> = if may_loop {
+        plan_cow_hoists(
+            c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits,
+            steps, e.bounds, loop_idioms, has_union_fn_caps,
+        )
+    } else { [] }
     let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
     let tre_gates = TreGates {
         steps,

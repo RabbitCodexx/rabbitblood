@@ -355,19 +355,22 @@ priv fn backedges_with_reach(blocks: Vec<DebugBlock>) -> (Vec<Backedge>, buf<u8>
     }
     (result, gray)
 }
-/// The DFS stack is explicit: only an edge to a gray (still on stack) successor is a latch.
-pub fn backedges(blocks: Vec<DebugBlock>) -> Vec<Backedge> {
-    // Strictly increasing block indices are a topological order. Avoid
-    // allocating the color, cursor and stack buffers for straight-line CFGs.
-    // A self-edge or a backward edge still needs the reachability walk.
+/// A strict increase on every edge proves acyclicity. A backward edge
+/// alone is inconclusive, including in a disconnected component.
+priv fn forward_only(blocks: Vec<DebugBlock>) -> bool {
     let b = blocks.len()
     while b > 0 {
         b -= 1
         for s in blocks[b].edges {
-            if s.to_u64() <= b { return backedges_with_reach(blocks).0 }
+            if s.to_u64() <= b { return false }
         }
     }
-    Vec.new()
+    true
+}
+/// The DFS stack is explicit: only an edge to a gray (still on stack) successor is a latch.
+pub fn backedges(blocks: Vec<DebugBlock>) -> Vec<Backedge> {
+    if forward_only(blocks) { return Vec.new() }
+    backedges_with_reach(blocks).0
 }
 /// Groups DFS backedges by header in `O(nb + edges.len())` CSR layout `(counts, latches)`,
 /// preserving each header's latch order from `edges` and skipping headers `>= nb`.

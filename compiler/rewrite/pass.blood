@@ -508,6 +508,10 @@ priv fn pointwise_loops(text: str, tuned: bool) -> str fails { Error } {
         let hi = item.span.hi.to_u64()
         if lo >= hi || hi > text.len() || hi - lo > 16384 { continue }
         let src = text[lo..hi]
+        // All accepted kernels have a mutable destination and an indexed
+        // for loop. Skip the second lexer for unrelated helpers. A substring
+        // hit (including a comment) still needs the complete grammar below.
+        if !src.contains("for") || !src.contains("mut") { continue }
         // Match exact operator spellings. The parser-only lexer elides punctuation text.
         let toks = try { blood.parse_lex(src)? } catch { blood.Rejected { .. } => fail syntax_error() }
         let n = non_end_len(toks.view_of())

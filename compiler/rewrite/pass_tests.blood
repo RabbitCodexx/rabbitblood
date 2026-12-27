@@ -221,3 +221,13 @@ test "RabbitDM pure kernels consume complete vectors and retain scalar tails" {
         assert (rabbitdm_loops(bad) ?? "") == bad
     }
 }
+
+test "RabbitDM preserves helpers around an eligible loop" {
+    let before = "pub fn format(a: u32) -> u32 { a + 2 }\n"
+    let after = "\npub fn bump(mut a: [u32]) { a[0] += 1 }"
+    let kernel = "pub fn scale(mut x: [f32], y: [f32], a: f32) { for i in 0..x.len() { x[i] = y[i] * a } }"
+    let out = rabbitdm_loops("${before}${kernel}${after}") ?? ""
+    assert out.starts_with(before) && out.ends_with(after)
+    assert out.contains("std.simd.f32x4.load_slice")
+    assert (rabbitdm_loops("${before}${after}") ?? "") == "${before}${after}"
+}

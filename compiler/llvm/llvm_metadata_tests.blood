@@ -10,6 +10,18 @@ pub fn latch_blocks() -> Vec<DebugBlock> {
     [loop_block([1], false), loop_block([2], false), loop_block([1], true), loop_block([2], false)]
 }
 
+test "only strictly increasing successor lists bypass loop planning" {
+    let diamond: Vec<DebugBlock> = [loop_block([1, 2], true), loop_block([3], true), loop_block([3], true), loop_block([], false)]
+    assert forward_only(diamond) && backedges(diamond).len() == 0
+    let self_loop: Vec<DebugBlock> = [loop_block([0], true)]
+    assert !forward_only(self_loop) && backedges(self_loop).len() == 1
+    let dead: Vec<DebugBlock> = [loop_block([], false), loop_block([1], true)]
+    assert !forward_only(dead) && backedges(dead).len() == 0
+    let backwards: Vec<DebugBlock> = [loop_block([2], true), loop_block([], false), loop_block([1], true)]
+    assert !forward_only(backwards) && backedges(backwards).len() == 0
+    assert !forward_only(latch_blocks())
+}
+
 test "a loop body scan leaves the caller's latch list alone" {
     // Replaces the former `scalar_loop` assertion after removing the `slow_index` 32B/8B hack.
     let blocks = latch_blocks()

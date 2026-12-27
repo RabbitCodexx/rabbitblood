@@ -5736,8 +5736,19 @@ priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: Read
     let split = tasks.len() - groups.len()
     round.slots.reverse()
     wave.obs.begin_round()
+    let next_batch = if wave.reconcile && wave.dag_store == 0 { 0u64 } else { split }
+    let pending: Option<(u64, QueryFault)> = .None
     let accepted: Option<QueryFault> = try {
         for i in 0..tasks.len {
+            if i == next_batch && i < split {
+                let (end, fault) = frontier_admit_run(mut owner, wave, f, tasks, round.slots.view_of(), i, split)
+                next_batch = end
+                pending = move fault
+            }
+            if pending is .Some((at, _)) && at == i {
+                let .Some((_, fault)) = move pending else { fail QueryFault.Invalid }
+                fail fault
+            }
             let t = (round.slots.pop() ?? fail QueryFault.SchedulerFault) ?? fail QueryFault.SchedulerFault
             if t.index != i { fail QueryFault.Invalid }
             if i >= split {
@@ -5754,6 +5765,52 @@ priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: Read
     wave.obs.finish_round()
     if accepted is .Some(fault) { fail fault }
     accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
+}
+
+/// Admit pages for consecutive demanded member reads with one scoped objects
+/// open. Slots are in pop order. Stop before any ticket that could schedule
+/// a provider, drop a speculative claim, or change the set of pending reads.
+/// Only the store is warmed. The ordinary ticket path still records every
+/// observation. Deliver a batch fault at the first affected ticket.
+priv fn frontier_admit_run(
+    mut owner: blood.store_v2.Session, wave: Wave, f: ReadyFrontier, tasks: [Claim],
+    slots: [Option<Ticket>], start: u64, split: u64,
+) -> (u64, Option<(u64, QueryFault)>) needs { std.sys.Fs } {
+    let skip: (u64, Option<(u64, QueryFault)>) = (start + 1, .None)
+    if slots.len != tasks.len - start || !(slots[slots.len - 1] is .Some(t) && t.answer is .NeedInput(_)) { return skip }
+    let fence = frontier_fence(owner, wave)
+    if wave.admitted_fence != .Some(fence) { return skip }
+    let keys: Vec<blood_core.InputKey> = []
+    let ends: Vec<u64> = []
+    for j in start..split {
+        let .Some(ticket) = slots[tasks.len - 1 - j] else { break }
+        let .NeedInput(demands) = ticket.answer else { break }
+        if ticket.index != j || demands.len() > LINK_PREADMIT_INPUT_LIMIT - keys.len() { break }
+        let p = tasks[j].product
+        let .Some(n) = f.index.get_cloned(p) else { break }
+        if !(f.todo[n].kind is .Demanded) || wave.computed.contains(p) { break }
+        let eligible = for d in demands {
+            let .Input(k) = d else { break false }
+            if !(k.subject is .Member(_)) || !(k.kind is .Binding | .Form) { break false }
+        } else { true }
+        if !eligible { break }
+        for d in demands {
+            if d is .Input(k) && !wave.admitted.contains(k) { keys.push(k) }
+        }
+        ends.push(keys.len())
+    }
+    if ends.len() == 0 { return skip }
+    let end = start + ends.len()
+    if pre_admit_input_keys(mut owner, fence, keys.view_of()) is .Some((failed, fault)) {
+        let at: u64 = 0
+        for j in 0..ends.len() {
+            while at < ends[j] {
+                if keys[at] == failed { return (end, .Some((start + j, fault))) }
+                at += 1
+            }
+        }
+    }
+    (end, .None)
 }
 
 /// Bucket one batch by size and keep it if it is among the eight slowest (`ProfileTrace`).

@@ -1894,7 +1894,10 @@ priv fn run_script_with(
     // Parse failures fall through to the ordinary compiler diagnostics.
     if mode.rabbitdm {
         if (try std.bytes.to_str(file_bytes.view_of())) is .Ok(text) {
-            if (try blood.rewrite.rabbitdm_loops(text)) is .Ok(out) && out != text && out.len() <= RUN_SCRIPT_MAX_BYTES {
+            // Without these tokens no pointwise loop can match. Leave the
+            // original bytes to the compiler, including any syntax errors.
+            if text.contains("for") && text.contains("mut") &&
+                (try blood.rewrite.rabbitdm_loops(text)) is .Ok(out) && out != text && out.len() <= RUN_SCRIPT_MAX_BYTES {
                 file_bytes = std.bytes.of_str(out)
             }
         }
