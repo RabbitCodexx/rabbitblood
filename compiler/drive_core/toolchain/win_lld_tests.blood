@@ -119,9 +119,18 @@ test "Blood manages a sibling .pdb only for Windows and only when ld_flags name 
     assert coff_only.is_coff() && WinPdbMode.for_profile(coff_only, []) is .External
 }
 
+test "Windows direct linker discovery needs absolute tool and library paths" {
+    assert parse_win_clang_dry_run(.Windows, " \"lld-link.exe\" \"-libpath:C:/SDK/lib\"") is .None
+    assert parse_win_clang_dry_run(.Windows, " \"C:lld-link.exe\" \"-libpath:C:/SDK/lib\"") is .None
+    for dir in ["", ".", "lib", "D:lib", "/lib"] {
+        assert parse_win_clang_dry_run(.Windows, " \"C:/LLVM/lld-link.exe\" \"-libpath:C:/SDK/lib\" \"/LIBPATH:$dir\"") is .None
+    }
+    assert parse_win_clang_dry_run(.Windows, " \"C:/LLVM/lld-link.exe\" \"-libpath:D:/SDK/lib\"") is .Some
+}
+
 test "drive test_runner: parse_win_clang_dry_run extracts lld-link and deduplicated /LIBPATH: entries" {
     let sample = "clang version 21.1.8\r\nTarget: x86_64-pc-windows-msvc\r\n \"C:\\\\LLVM\\\\bin\\\\lld-link\" \"-out:a.exe\" \"-defaultlib:libcmt\" \"-defaultlib:oldnames\" \"-libpath:C:\\\\Program Files (x86)\\\\Microsoft Visual Studio\\\\2022\\\\BuildTools\\\\VC\\\\Tools\\\\MSVC\\\\14.44.35207\\\\lib\\\\x64\" \"/LIBPATH:C:\\\\Program Files (x86)\\\\Windows Kits\\\\10\\\\Lib\\\\10.0.26100.0\\\\ucrt\\\\x64\" \"-libpath:c:\\\\program files (x86)\\\\windows kits\\\\10\\\\lib\\\\10.0.26100.0\\\\ucrt\\\\x64\" \"-libpath:C:\\\\Program Files (x86)\\\\Windows Kits\\\\10\\\\Lib\\\\10.0.26100.0\\\\um\\\\x64\" \"-nologo\" \"NUL\"\r\n"
-    let parsed = parse_win_clang_dry_run(sample)
+    let parsed = parse_win_clang_dry_run(.Windows, sample)
     assert parsed is Option.Some
     let tc = parsed ?? WinLldToolchain { lld_link: "", lib_paths: [] }
     assert tc.lld_link == "C:\\LLVM\\bin\\lld-link"
@@ -132,10 +141,10 @@ test "drive test_runner: parse_win_clang_dry_run extracts lld-link and deduplica
 
     // Non-lld linker (MSVC link.exe) or missing -libpath: must return None so clang fallback runs.
     let msvc_link = " \"C:\\\\VS\\\\bin\\\\link.exe\" \"-out:a.exe\" \"-libpath:C:\\\\VS\\\\lib\" \"NUL\"\n"
-    assert parse_win_clang_dry_run(msvc_link) is Option.None
+    assert parse_win_clang_dry_run(.Windows, msvc_link) is Option.None
     let no_libpaths = " \"C:\\\\LLVM\\\\bin\\\\lld-link.exe\" \"-out:a.exe\" \"-nologo\" \"NUL\"\n"
-    assert parse_win_clang_dry_run(no_libpaths) is Option.None
-    assert parse_win_clang_dry_run("clang: error: unsupported option\n") is Option.None
+    assert parse_win_clang_dry_run(.Windows, no_libpaths) is Option.None
+    assert parse_win_clang_dry_run(.Windows, "clang: error: unsupported option\n") is Option.None
 }
 
 test "drive test_runner: link_win_lld_argv translates EXE, Debug, Release, and CDylib flags directly for lld-link.exe" {
@@ -262,6 +271,15 @@ test "drive test_runner: direct lld-link fallback rules, env toggle, per-target 
 
         let cache_guard = clang_config_probe_from_output(fake_lld, "", clang_config_pre_probe(fake_lld)).guard
         let tc = WinLldToolchain { lld_link: fake_lld.clone(), lib_paths: [lib1.clone(), lib2.clone()] }
+        let other = path_join_sep(dir, "other.exe")
+        write_rsp(other, "stub")?
+        assert !win_lld_toolchain_valid_on_disk(WinLldToolchain { lld_link: other, ..tc.clone() })
+        assert !win_lld_toolchain_valid_on_disk(WinLldToolchain {
+            lib_paths: [lib1.clone(), lib2.clone(), fake_lld.clone()], ..tc.clone()
+        })
+        let bad_dir = path_join_sep(dir, "placeholder")
+        std.os.mkdir_all(path_join_sep(bad_dir, "kernel32.lib"))?
+        assert !win_lld_dir_has_lib(bad_dir, "kernel32.lib")
         assert win_lld_cache_write(cache_x64, k_x64, WinLldProbe.Available { tc: tc.clone() }, cache_guard)
         assert win_lld_cache_read(cache_x64.clone(), k_x64.clone()) == Option.Some(WinLldProbe.Available { tc })
         assert win_lld_cache_read(cache_x64.clone(), k_arm.clone()) is Option.None

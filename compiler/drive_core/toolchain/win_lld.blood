@@ -67,7 +67,7 @@ pub fn windows_llvm_dirs_for(proc_arch: str) -> Vec<str> {
 pub fn windows_llvm_dirs_with(proc_arch: str, userprofile: str) -> Vec<str> {
     let out: Vec<str> = []
     let trimmed = userprofile.trim()
-    if std.path.is_fully_qualified_win(trimmed) {
+    if host_path_is_qualified(trimmed, .Windows) {
         out.push(path_join_sep(trimmed, WINDOWS_SCOOP_LLVM_BIN_REL))
     }
     for d in move windows_llvm_dirs_for(proc_arch) {
@@ -331,11 +331,12 @@ priv fn win_token_is_lld_link(prog: str) -> bool {
 
 /// Parse `clang.exe -### --target=... -fuse-ld=lld -fms-runtime-lib=dll NUL` output to extract
 /// the resolved `lld-link` executable path and deduplicated `-libpath:` / `/libpath:` directories.
-priv fn parse_win_clang_dry_run(output: str) -> Option<WinLldToolchain> {
+priv fn parse_win_clang_dry_run(flavor: std.path.PathFlavor, output: str) -> Option<WinLldToolchain> {
     for raw_line in output.split("\n") {
         let .Some(tokens) = tokenize_clang_dry_run_line(raw_line) else { continue }
         if tokens.len() < 2 { continue }
         if !win_token_is_lld_link(tokens[0]) { continue }
+        if !host_path_is_qualified(tokens[0], flavor) { return .None }
         let lld_link = tokens[0].clone()
         let lib_paths: Vec<str> = []
         let seen = Set.new<str>()
@@ -343,7 +344,8 @@ priv fn parse_win_clang_dry_run(output: str) -> Option<WinLldToolchain> {
             let tok = tokens[idx]
             if ascii_starts_with_ignore_case(tok, "-libpath:") || ascii_starts_with_ignore_case(tok, "/libpath:") {
                 let dir = tok[9u64..tok.len].trim()
-                if dir != "" && seen.insert(ascii_lower(dir)) {
+                if !host_path_is_qualified(dir, flavor) { return .None }
+                if seen.insert(ascii_lower(dir)) {
                     lib_paths.push(dir)
                 }
             }
@@ -356,8 +358,7 @@ priv fn parse_win_clang_dry_run(output: str) -> Option<WinLldToolchain> {
 
 priv fn win_lld_resolve_exe(path: str) -> Option<str> needs { std.os.Libc } {
     for cand in move exe_name_candidates(path, PathStyle.Windows) {
-        let ok: bool = try { std.os.exists(cand)? } catch { std.os.Errno { .. } => false }
-        if ok { return .Some(move cand) }
+        if ascii_ends_with_ignore_case(cand, ".exe") && host_path_is_file(cand) { return .Some(move cand) }
     }
     .None
 }
@@ -398,8 +399,7 @@ priv fn win_env_without_lib(env: Vec<str>) -> Vec<str> {
 }
 
 priv fn win_lld_dir_has_lib(dir: str, lib_name: str) -> bool needs { std.os.Libc } {
-    let p = path_join_sep(dir, lib_name)
-    try { std.os.exists(p)? } catch { std.os.Errno { .. } => false }
+    host_path_is_file(path_join_sep(dir, lib_name))
 }
 
 /// Whether `lib_paths` contains every required base Windows library (`kernel32.lib`, `ucrt.lib`,
@@ -417,12 +417,11 @@ priv fn win_lld_lib_paths_have_required(lib_paths: Vec<str>) -> bool needs { std
 }
 
 priv fn win_lld_toolchain_valid_on_disk(tc: WinLldToolchain) -> bool needs { std.os.Libc } {
-    if tc.lld_link == "" || tc.lib_paths.len() == 0 { return false }
-    let has_lld: bool = try { std.os.exists(tc.lld_link)? } catch { std.os.Errno { .. } => false }
-    if !has_lld { return false }
+    let flavor = std.path.host_flavor()
+    if !host_path_is_qualified(tc.lld_link, flavor) || tc.lib_paths.len() == 0 { return false }
+    if !ascii_eq_ignore_case(path_basename(tc.lld_link), "lld-link.exe") || !host_path_is_file(tc.lld_link) { return false }
     for d in tc.lib_paths {
-        let ok: bool = try { std.os.exists(d)? } catch { std.os.Errno { .. } => false }
-        if !ok { return false }
+        if !host_path_is_qualified(d, flavor) || !host_path_is_dir(d) { return false }
     }
     win_lld_lib_paths_have_required(tc.lib_paths)
 }
@@ -519,7 +518,7 @@ priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAtte
     let combined = "${out.stdout}\n${out.stderr}"
     let cfg = clang_config_probe_from_output(cc_prog, combined, pre)
     if !(cfg.state is .Absent) { return WinLldProbeAttempt.Incomplete }
-    let .Some(parsed) = parse_win_clang_dry_run(combined) else {
+    let .Some(parsed) = parse_win_clang_dry_run(std.path.host_flavor(), combined) else {
         return WinLldProbeAttempt.Missing { lld_found: false, config_guard: cfg.guard.clone() }
     }
     let .Some(lld_link) = win_lld_resolve_exe(parsed.lld_link) else {
@@ -532,8 +531,9 @@ priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAtte
     // When lld-link.exe and non-empty lib_paths exist (e.g. x64 SDK is installed) but target-arch
     // CRT/SDK libs such as VC.Tools.ARM64 are absent, skip writing a permanent Unavailable cache
     // entry so installing the missing component takes effect immediately.
-    if !win_lld_lib_paths_have_required(lib_paths) { return WinLldProbeAttempt.Incomplete }
-    WinLldProbeAttempt.Found { tc: WinLldToolchain { lld_link, lib_paths }, config_guard: cfg.guard }
+    let tc = WinLldToolchain { lld_link, lib_paths }
+    if !win_lld_toolchain_valid_on_disk(tc) { return WinLldProbeAttempt.Incomplete }
+    WinLldProbeAttempt.Found { tc, config_guard: cfg.guard }
 }
 
 pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: Target) -> Option<WinLldToolchain> needs { std.os.Libc } {
