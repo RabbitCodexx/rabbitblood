@@ -1,0 +1,36 @@
+namespace counter
+
+priv extern service Window {
+    fn open(title: std.ffi.CStr, hidden: i32) -> i32 = "rb_open";
+    fn label(value: std.ffi.CStr) -> i32 = "rb_label";
+    fn next() -> i32 = "rb_next";
+    fn click() -> i32 = "rb_click";
+    fn close() = "rb_close";
+}
+
+priv fn show_count(n: u64) -> bool needs { Window } {
+    provide { std.mem.Arena } {
+        let s = std.ffi.CStr.from_str("RabbitBlood  ·  Count $n") ?? return false
+        Window.label(s) == 1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Window, std.sys.SystemEnv, std.mem.Arena } {
+        let smoke = (std.sys.Env.var("RB_GUI_SMOKE") ?? "") == "1"
+        let title = std.ffi.CStr.from_str("RabbitBlood for Windows") ?? return 1
+        if Window.open(title, if smoke { 1 } else { 0 }) != 1 { return 2 }
+        defer Window.close()
+        let count = 0u64
+        if !show_count(count) { return 3 }
+        if smoke && Window.click() == 0 { return 4 }
+        loop {
+            let event = Window.next()
+            if event == 0 { return if smoke { 5 } else { 0 } }
+            if event < 0 { return 6 }
+            count += 1
+            if !show_count(count) { return 7 }
+            if smoke { return if count == 1 { 0 } else { 8 } }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+namespace rabbit
+
+/// A native Blood scalar function available to a CPython host.
+@export("rb_lerp")
+pub fn lerp(x: f64, y: f64, t: f64) -> f64 { x + (y - x) * t }
+
+/// Count line delimiters without copying the Python buffer.
+@export("rb_lines")
+pub fn lines(data: [u8]) -> u64 {
+    let count = 0u64
+    for b in data { if b == 10u8 { count += 1 } }
+    count
+}

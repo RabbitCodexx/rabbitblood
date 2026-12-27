@@ -1,0 +1,8 @@
+Package {
+    name: "counter"
+    entry: "counter.main"
+    ffi: Ffi {
+        symbols: ["rb_*"]
+        windows: Link { libs: ["rbwin", "user32", "gdi32"] }
+    }
+}

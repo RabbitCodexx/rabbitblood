@@ -1,0 +1,15 @@
+namespace hello
+
+@target(os: "windows")
+priv extern service Kernel {
+    fn process_id() -> u32 = "GetCurrentProcessId";
+}
+
+pub fn main() -> u8 {
+    let pid = provide { Kernel } { Kernel.process_id() }
+    if pid == 0 { return 2 }
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.write_out("Hello from RabbitBlood on Windows! PID $pid\n") ?? return 1
+        0
+    }
+}

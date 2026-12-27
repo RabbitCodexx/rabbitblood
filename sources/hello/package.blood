@@ -1,0 +1,1 @@
+Package { name: "hello", src: ".", entry: "hello.main", ffi: Ffi { symbols: ["GetCurrentProcessId"] } }

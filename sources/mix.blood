@@ -1,0 +1,27 @@
+namespace hello
+
+pub fn mix(mut x: [f32], y: [f32], a: f32) needs { std.tasks.Tasks } {
+    if y.len() != x.len() { return }
+    for i in 0..x.len() {
+        x[i] = ((((((((((x[i]) * a + y[i]) * a + y[i]) * a + y[i]) * a + y[i]) * a + y[i]) * a + y[i]) * a + y[i]) * a + y[i]) * a + y[i]) * a + y[i]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let n = 2_097_169u64
+        let x = std.buf.filled<f32>(n, 2.0)
+        let y = std.buf.filled<f32>(n, 3.0)
+        for i in 0..n { y[i] = (i % 1000).to_f32() }
+        let start = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        for k in 0..120 { mix(mut x.view_of_mut(), y.view_of(), 0.9921875) }
+        let allocs = std.perf.heap_allocs() - start
+        let used = std.perf.heap_bytes() - bytes
+        let total: f64 = 0.0
+        for i in 0..n { total += x[i].to_f64() }
+        std.sys.Stdio.write_out("$total\n") ?? return 3
+        std.sys.Stdio.eprintln("$allocs $used")
+        0
+    }
+}
