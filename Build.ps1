@@ -34,6 +34,8 @@ $kit="$Build/RabbitBlood SDK"
 Copy-Item -LiteralPath "$Checkout/LICENSE","$Checkout/UNICODE-LICENSE.txt" -Destination "$kit/"
 Copy-Item -LiteralPath "$PSScriptRoot/SDK.md" -Destination "$kit/README.md"
 Copy-Item -LiteralPath "$Build/sources/mix.blood" -Destination "$kit/examples/"
+& $python -B "$PSScriptRoot/seed.py" $kit
+if($LASTEXITCODE){throw 'SDK runtime provisioning failed'}
 & $python -B smoke.py $kit smoke
 if($LASTEXITCODE){throw 'SDK verification failed'}
 & $python -B -S python_checks.py $kit

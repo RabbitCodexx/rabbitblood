@@ -31,3 +31,12 @@ module from Blood exports. The script uses the bundled compiler, Clang and
 LLD with the active CPython import library. See SDK.md for widget and module
 generation examples. Keep this packaging project on the independent
 windows/native-kit branch. The companion compiler branch is windows/native-sdk.
+
+Use the matching compiler with portable object tracing enabled by BLOOD_KEEP_STAGE.
+During Build.ps1, seed.py creates independent minimal and standard I/O probes
+in fresh workspaces. It only packages release objects with matching portable
+keys and identical bytes in both builds of each pair. A separate program must
+then compile with backing hits and run successfully. Keep the installation
+directory trusted, including the runtime objects and native toolchain. The
+installer verifies the payload before extraction. The compiler trusts installed
+objects and does not recheck the distribution manifest on every invocation.

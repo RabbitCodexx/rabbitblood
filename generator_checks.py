@@ -47,6 +47,10 @@ pub fn empty() -> i64 { 73i64 }
     for k in ['BLOOD_CACHE_DIR','LOCALAPPDATA','USERPROFILE']:Path(env[k]).mkdir()
     cmd=[sys.executable,'-B','-S',sdk/'tools/rbpython.py',wd,'mathdemo','--name','generated_demo','--out',out]
     subprocess.run(cmd,env=env,check=True)
+    stub=(out/'generated_demo.pyi').read_text()
+    compile(stub,'generated_demo.pyi','exec')
+    assert 'def demo_count(arg0: bytes | bytearray | memoryview, /) -> int:' in stub
+    assert 'def demo_empty() -> int:' in stub
     assert subprocess.run(cmd,env=env,capture_output=True).returncode!=0
     subprocess.run([sys.executable,'-B','-S','-c','''
 import generated_demo as d
@@ -58,6 +62,17 @@ assert d.demo_u64(2**64-1)==2**64-1
 assert d.demo_total(b'a',b'bc',255)==258
 assert d.demo_float(3.5)==1.75
 assert d.demo_empty()==73
+from array import array
+data=bytearray(b'abcd')
+assert d.demo_total(data,memoryview(data)[1:],1)==8
+data.extend(b'!')
+assert d.demo_count(array('B',[1,2]))==2
+for a,b in [(memoryview(b'abcd')[::2],1),(b'abc',-1),('invalid',1),
+            (array('H',[1,2]),1),(memoryview(b'1234').cast('B',(2,2)),1)]:
+    try:d.demo_total(data,a,b)
+    except (BufferError,TypeError,OverflowError):pass
+    else:raise AssertionError(a)
+    data.extend(b'!')
 try:d.demo_total(b'a',b'bc',256)
 except OverflowError:pass
 else:raise AssertionError('u8 overflow')
@@ -65,7 +80,7 @@ for n in (0,1,15,16,17,10001):
     assert d.demo_count(b'\\x00\\xff'*n)==2*n
 for f,a,e in ((d.demo_i32,2**31,OverflowError),(d.demo_i32,-2**31-1,OverflowError),
               (d.demo_u64,-1,OverflowError),(d.demo_u64,2**64,OverflowError),
-              (d.demo_count,'a',TypeError),(d.demo_count,bytearray(),TypeError),
+              (d.demo_count,'a',TypeError),(d.demo_count,None,TypeError),
               (d.demo_lerp,2,TypeError)):
     try:f(a)
     except e:pass

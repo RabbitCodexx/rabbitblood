@@ -21,7 +21,8 @@ typedef struct {const char *name; void *(*call)(void *,void *);} Binding;
 extern void *rbpy_init(const char *,Binding *,int);
 extern int rbpy_arity(void *,int);
 extern int rbpy_trapped(void);
-extern int rbpy_bytes(void *,int,const unsigned char **,size_t *);
+extern int rbpy_buffer(void *,int,const unsigned char **,size_t *,void **);
+extern void rbpy_release(void *);
 extern int rbpy_signed(void *,int,int,long long *);
 extern int rbpy_unsigned(void *,int,int,unsigned long long *);
 extern int rbpy_number(void *,int,double *);
@@ -41,7 +42,7 @@ def render(header, module):
         raise ValueError('Unrecognized Blood header version')
     prefix = re.sub(r'/\*.*?\*/', '', prefix, flags=re.S)
     code = [PROLOGUE]
-    names = []
+    names, stubs = [], []
     for line in prefix.splitlines():
         line = line.strip()
         if not line.startswith('extern ') or line == 'extern "C" {':
@@ -54,6 +55,7 @@ def render(header, module):
             raise ValueError('Invalid or reserved function name: '+name)
         fields = [] if args in ('','void') else [x.strip() for x in args.split(',')]
         setup, call, decl = [], [], []
+        handles, cleanup, hints = [], [], []
         i = 0
         while fields:
             param = fields.pop(0)
@@ -61,7 +63,10 @@ def render(header, module):
             if match and fields and fields[0] == f'size_t {match[1]}_len':
                 fields.pop(0)
                 decl.extend(['const uint8_t *','size_t'])
-                setup.append(f'const uint8_t *a{i}; size_t n{i}; if(!rbpy_bytes(args,{i},&a{i},&n{i})) return 0;')
+                handles.append(f'void *h{i}=0;')
+                setup.append(f'const uint8_t *a{i}; size_t n{i}; if(!rbpy_buffer(args,{i},&a{i},&n{i},&h{i})) goto done;')
+                cleanup.append(f'rbpy_release(h{i});')
+                hints.append(f'arg{i}: bytes | bytearray | memoryview')
                 call.extend([f'a{i}',f'n{i}'])
             else:
                 scalar = re.fullmatch(rf'({NAME}) {NAME}',param)
@@ -71,21 +76,26 @@ def render(header, module):
                 kind,wide,bits = TYPES[t]
                 width = '' if kind=='number' else f'{bits},'
                 decl.append(t)
-                setup.append(f'{wide} a{i}; if(!rbpy_{kind}(args,{i},{width}&a{i})) return 0;')
+                setup.append(f'{wide} a{i}; if(!rbpy_{kind}(args,{i},{width}&a{i})) goto done;')
+                hints.append(f'arg{i}: '+('float' if kind=='number' else 'int'))
                 call.append(f'({t})a{i}')
             i += 1
         code.extend([f'__declspec(dllimport) {ret} {name}({", ".join(decl) or "void"});',
                      f'static void *rbpy_wrap{len(names)}(void *self,void *args) {{',
-                     f'if(!rbpy_arity(args,{i})) return 0;',*setup,
+                     f'if(!rbpy_arity(args,{i})) return 0;', 'void *out=0;', *handles, *setup,
                      f'{ret} result={name}({", ".join(call)});',
-                     f'if(rbpy_trapped()) return 0; return rbpy_out_{TYPES[ret][0]}(result);','}'])
+                     f'if(!rbpy_trapped()) out=rbpy_out_{TYPES[ret][0]}(result);',
+                     'done:', *reversed(cleanup), 'return out;', '}'])
+        if hints: hints.append('/')
+        result_type='float' if TYPES[ret][0]=='number' else 'int'
+        stubs.append(f'def {name}({", ".join(hints)}) -> {result_type}: ...')
         names.append(name)
     if not 1 <= len(names) <= 256:
         raise ValueError('Expected 1 to 256 exported functions')
     code.append('static Binding table[] = {')
     code.extend(f'{{"{name}",rbpy_wrap{i}}},' for i,name in enumerate(names))
     code.extend(['};',f'__declspec(dllexport) void *PyInit_{module}(void) {{ return rbpy_init("{module}",table,{len(names)}); }}'])
-    return '\n'.join(code)+'\n',names
+    return '\n'.join(code)+'\n',names,'\n'.join(stubs)+'\n'
 
 
 def main():
@@ -117,7 +127,7 @@ def main():
         header=work/'exports.h'
         subprocess.run([root/'bin/rabbitblood.exe','build',a.entry,'--release','--emit','cdylib',
                         '--emit-header',header,'-o',dll],cwd=project,check=True)
-        code,names=render(header.read_text(encoding='utf8'),a.name)
+        code,names,stubs=render(header.read_text(encoding='utf8'),a.name)
         (work/'bindings.c').write_text(code,encoding='ascii')
         subprocess.run([tools/'clang.exe','-O2','-c','-ffreestanding','bindings.c','-o','bindings.obj'],cwd=work,check=True)
         subprocess.run([tools/'lld-link.exe','/dll','/machine:x64','/out:'+str(dist/(a.name+'.pyd')),
@@ -127,6 +137,7 @@ def main():
         for f in list(dist.iterdir()):
             if f.suffix not in ('.pyd','.dll'):
                 f.rename(work/f.name)
+        (dist/(a.name+'.pyi')).write_text(stubs,encoding='ascii')
         dist.rename(out)
     print(f'Built {a.name} in {out} with '+', '.join(names))
 

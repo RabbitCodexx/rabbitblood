@@ -11,7 +11,32 @@
 // Window state belongs to the thread that calls the message loop.
 static HWND main_window, label, button;
 static int clicked;
+// Columns share the extra client width. Vertical positions are relative
+// to the original client height, so returning to minimum size is exact.
+typedef struct { HWND child; int column,span,y,height,anchor; } Cell;
+static Cell cells[128];
+static int count,columns;
+static void layout(HWND w) {
+    RECT r;
+    if(!columns || !GetClientRect(w,&r) || r.right<480 || r.bottom<322) return;
+    int available=r.right-56+16;
+    for(int i=0;i<count;i++) {
+        Cell c=cells[i];
+        int left=available*c.column/columns;
+        int right=available*(c.column+c.span)/columns;
+        MoveWindow(c.child,28+left,c.y+(r.bottom-322)*c.anchor/100,
+                   right-left-16,c.height,TRUE);
+    }
+}
 static LRESULT CALLBACK handle(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if(columns && msg==WM_GETMINMAXINFO) {
+        RECT box={0,0,480,322};
+        AdjustWindowRect(&box,(DWORD)GetWindowLongPtrW(w,GWL_STYLE),FALSE);
+        ((MINMAXINFO *)lp)->ptMinTrackSize.x=box.right-box.left;
+        ((MINMAXINFO *)lp)->ptMinTrackSize.y=box.bottom-box.top;
+        return 0;
+    }
+    if(msg==WM_SIZE && wp!=SIZE_MINIMIZED) layout(w);
     if (msg == WM_COMMAND && (HWND)lp == button && LOWORD(wp)==101 &&
             HIWORD(wp)==BN_CLICKED) {
         clicked=1;
@@ -24,6 +49,7 @@ static LRESULT CALLBACK handle(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg==WM_DESTROY) {
+        count=columns=0;
         main_window=label=button=NULL;
         return 0;
     }
@@ -121,6 +147,36 @@ int rb_widget(int kind,int id,int x,int y,int width,int height,const char *capti
     SendMessageW(h,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
     if(kind==4) SendMessageW(h,EM_SETLIMITTEXT,6,0);
     return 1;
+}
+int rb_grid(int n) {
+    if(!main_window || button || columns || n<1 || n>8) return 0;
+    LONG_PTR style=GetWindowLongPtrW(main_window,GWL_STYLE)|WS_THICKFRAME|WS_MAXIMIZEBOX;
+    RECT box={0,0,480,322};
+    if(!AdjustWindowRect(&box,(DWORD)style,FALSE) || !SetWindowLongPtrW(main_window,GWL_STYLE,style)) return 0;
+    columns=n;
+    return SetWindowPos(main_window,NULL,0,0,box.right-box.left,box.bottom-box.top,
+                        SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+}
+int rb_cell(int kind,int id,int col,int span,int y,int height,int anchor,const char *caption) {
+    if(!columns || count>=128 || col<0 || col>=columns || span<1 || span>columns-col ||
+       y<0 || y>=322 || height<=0 || height>322-y || anchor<0 || anchor>100) return 0;
+    if(!rb_widget(kind,id,0,0,1,height,caption)) return 0;
+    Cell cell={item(id),col,span,y,height,anchor};
+    cells[count++]=cell;
+    layout(main_window);
+    return 1;
+}
+int rb_resize(int width,int height) {
+    if(!columns || width<480 || width>8192 || height<322 || height>8192) return 0;
+    RECT box={0,0,width,height};
+    if(!AdjustWindowRect(&box,(DWORD)GetWindowLongPtrW(main_window,GWL_STYLE),FALSE)) return 0;
+    return SetWindowPos(main_window,NULL,0,0,box.right-box.left,box.bottom-box.top,
+                        SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+}
+int rb_width(int id) {
+    RECT box;
+    HWND child=item(id);
+    return child && GetWindowRect(child,&box) ? box.right-box.left : -1;
 }
 int rb_option(int id,const char *caption) {
     WCHAR value[256];

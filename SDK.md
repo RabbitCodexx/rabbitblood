@@ -37,6 +37,12 @@ runtime. This SDK targets Windows x64 and includes a subset of native import
 libraries for Blood programs. Arbitrary C builds may need additional headers,
 libraries and developer tools.
 
+The SDK ships a small set of release runtime objects in share/blood/std-store/objs.
+During packaging two independent builds must agree on each portable key and
+all object bytes. Fresh projects can reuse matches without a local build cache.
+Other configurations and missing objects fall back to the normal compiler.
+Use `--self-profile build --release --opt 3` to see the backing object count.
+
 ## Native GUI
 
 ```powershell
@@ -71,7 +77,9 @@ optional extension. The compiler itself has no Python dependency.
 Use this opt-in flag on already checked, standalone scripts with the standard
 task pool. It applies a fixed scheduling policy calibrated offline by RabbitDM.
 No model files or network are required. Candidates have one mutable output
-slice, same-index operations, float arithmetic and no extra statements or calls.
+slice, same-index operations and no extra statements or calls. Besides float
+arithmetic, u32 and u64 assignments can combine at least two bitwise operations
+using &, | and ^. The word kernels use the chunk size of floats of equal width.
 The optimizer recognizes unary kernels, multiple input slices and compound
 assignments. It checks unguarded input lengths and executes the original loop
 if a slice is too short. A serial fallback handles small
@@ -97,7 +105,12 @@ and progress bar. The Blood example declares the Win32 adapter as an extern
 service. Control kinds 1–6 follow the order above. Use distinct IDs 200–65534
 and call the API from the thread that opened the panel. The event loop returns
 a control ID on activation, zero on close or a negative value on error.
-The adapter currently supports one fixed-size panel per process.
+The adapter supports one panel at a time. Call rb_grid with 1–8 columns, then
+rb_cell with a zero-based column, span, top, height, vertical anchor (0–100)
+and caption after the kind and ID. Cells divide the available width equally.
+The anchor sets how much of the extra height moves the control down. The
+minimum client area is 480 × 322 pixels. The grid holds up to 128 controls.
+The caller chooses rows and avoids overlap.
 
 ## Generate a native Python module
 
@@ -114,7 +127,10 @@ The generator builds a Blood DLL and reads its generated C header. It emits
 and compiles a CPython extension using the bundled native tools. Functions retain
 their exported C names. Keep the .pyd and DLLs together. This is for the standard
 GIL-enabled interpreter. Arguments are positional. Supported C ABI types are
-signed and unsigned fixed-width integers, float, double and immutable byte
-slices as arguments. Results must be numeric scalars. Unsupported signatures
+signed and unsigned fixed-width integers, float, double and read-only byte
+slices as arguments. Contiguous one-dimensional byte buffers such as bytes,
+bytearray and memoryview are borrowed without copying. Keep the data stable
+until the function returns. Results must be numeric scalars. The generated
+.pyi file supplies positional signatures for editors. Unsupported signatures
 stop generation before output publication. Calls hold the GIL. The adapter
 does not sandbox native code.

@@ -55,12 +55,30 @@ int rbpy_unsigned(PyObject *args,int i,int bits,unsigned long long *v) {
     }
     return 1;
 }
-int rbpy_bytes(PyObject *args,int i,const unsigned char **ptr,size_t *size) {
-    char *data=NULL;
-    Py_ssize_t n=0;
-    if(PyBytes_AsStringAndSize(PyTuple_GetItem(args,i),&data,&n)<0) return 0;
-    *ptr=(const unsigned char *)(n ? data : "");
-    *size=(size_t)n;
+// A Py_buffer holds the exporter and pins its storage until the wrapper
+// finishes. The GIL stays held for the entire synchronous Blood call.
+void rbpy_release(void *handle) {
+    if(handle) {
+        PyBuffer_Release((Py_buffer *)handle);
+        PyMem_Free(handle);
+    }
+}
+int rbpy_buffer(PyObject *args,int i,const unsigned char **ptr,size_t *size,void **handle) {
+    Py_buffer *v=PyMem_Malloc(sizeof *v);
+    if(!v) { PyErr_NoMemory(); return 0; }
+    if(PyObject_GetBuffer(PyTuple_GetItem(args,i),v,PyBUF_CONTIG_RO)<0) {
+        PyMem_Free(v);
+        return 0;
+    }
+    if(v->itemsize!=1 || v->ndim!=1 || v->len<0 || (v->len && !v->buf) ||
+       !PyBuffer_IsContiguous(v,'C')) {
+        rbpy_release(v);
+        PyErr_SetString(PyExc_TypeError,"expected a contiguous one-dimensional byte buffer");
+        return 0;
+    }
+    *ptr=v->len ? (const unsigned char *)v->buf : (const unsigned char *)"";
+    *size=(size_t)v->len;
+    *handle=v;
     return 1;
 }
 void *rbpy_out_number(double v) {return PyFloat_FromDouble(v);}
