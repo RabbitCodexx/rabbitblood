@@ -175,7 +175,7 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
     }
     let std_count = standard_buckets(table.target, purpose)
     let k: u32 = if n_body == 0u64 { 0u32 } else if use_rel { if use_lto_classes { emit_release_shard_count(n_body, body_wops) } else { release_body_buckets(table.target, n_body, body_wops) } } else { emit_fn_shard_count(n_body, purpose) }
-    let is_cold: std.BitSet = if use_rel && k >= 8u32 { emit_fn_cold_units(units, anchors, dep.label_by_id) } else { std.BitSet.new() }
+    let is_cold: std.BitSet = if use_rel && k >= 4u32 { emit_fn_cold_units(units, anchors, dep.label_by_id) } else { std.BitSet.new() }
     if !is_cold.is_empty() {
         if use_lto_classes {
             let masked = std.BitSet.with_capacity(units.len)
@@ -185,6 +185,9 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
             is_cold.difference_with(is_std)
         }
     }
+    // The four-bucket optimization only applies to a homogeneous body.
+    // Preserve the existing six hot / two cold split for mixed programs.
+    if k == 4u32 && !is_cold.is_empty() { k = 8u32 }
     let k_cold: u32 = if !is_cold.is_empty() {
         if use_lto_classes {
             emit_fn_cold_bucket_count(k, is_cold, [if u_class[j] == ShardClass.Body { u_wops[j] } else { 0u64 } for j in 0..units.len])
