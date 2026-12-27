@@ -110,6 +110,9 @@ priv fn emit_stage_jobs(
     } else {
         emit_backing_spec_active(cfg.cc, cfg.purpose, cfg.remarks, backing_objs)
     }
+    // A kept stage can provision an SDK from a fresh build. Report only
+    // eligible object basenames, using exactly the lookup key below.
+    let trace_backing = backing_spec_opt is .Some(_) && blood.drive_core.env_is_one("BLOOD_KEEP_STAGE")
     let scans: Vec<(bool, i32)> = if n > 1u64 {
         let is_libllvm: bool = cfg.cc.backend is CcBackend.LibLlvm
         let plan_level: i32 = emit_llvm_options(cfg.cc).level
@@ -159,6 +162,7 @@ priv fn emit_stage_jobs(
         }
         if backing_spec_opt is Option.Some { value: bspec } {
             let bname = backing_obj_name_with_spec(bspec, cfg.emitter, u.bytes_hex)
+            if trace_backing { std.os.write_stderr("cc-backing $obj_name $bname\n") }
             if emit_backing_obj("", bname, backing_objs, cfg.remarks) is Option.Some { value: backed } {
                 st.backing_paths.insert(move obj_name, backed)
                 st.reused = st.reused + 1

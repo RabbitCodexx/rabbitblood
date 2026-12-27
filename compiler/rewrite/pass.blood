@@ -326,6 +326,7 @@ priv fn lane_len(ts: [blood.LexToken], mut at: u64, name: str) -> bool {
 
 /// A single assignment. Every memory access must use the loop index verbatim.
 /// Calls, conversions, reductions, integer arithmetic and index offsets fail closed.
+/// Unsigned words only admit bitwise operators, which cannot overflow.
 priv fn lane_rhs(
     ts: [blood.LexToken], mut at: u64, idx: str, dst: str, ty: str, inputs: Vec<str>, scalars: Vec<str>,
 ) -> Option<(str, u64)> {
@@ -372,7 +373,7 @@ priv fn lane_rhs(
 /// expressions favor 64 KiB of output per chunk. Heavy f32 work and f64
 /// favor smaller iteration counts. The model never decides eligibility.
 priv fn lane_grain(ty: str, ops: u64) -> u64 {
-    if ty == "f32" && ops <= 6 { 16384 } else { 8192 }
+    if (ty == "f32" || ty == "u32") && ops <= 6 { 16384 } else { 8192 }
 }
 
 priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> Option<SpanEdit> {
@@ -445,7 +446,8 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
         rhs = "rb_lane_chunk[rb_lane_j] $combine ($rhs)"
         ops += 1
     }
-    if tuned && ((ty != "f32" && ty != "f64") || ops < 2) { return .None }
+    if tuned && ops < 2 { return .None }
+    if tuned && combine != "" && (ty == "u32" || ty == "u64") { return .None }
     let grain = if tuned { lane_grain(ty, ops) } else { 32768u64 }
     let _ = lane_take(ts, mut at, ";")
     if !lane_take(ts, mut at, "}") { return .None }

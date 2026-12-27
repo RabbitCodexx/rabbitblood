@@ -183,3 +183,20 @@ test "calibrated loops check missing lengths before dispatch and preserve compou
         assert (rabbitdm_loops(bad) ?? "") == bad
     }
 }
+
+test "RabbitDM schedules unsigned masks and rejects arithmetic and dependent reads" {
+    for ty in ["u32", "u64"] {
+        let head = "pub fn mask(mut x: [$ty], y: [$ty], a: $ty) needs { std.tasks.Tasks } { for i in 0..x.len() { "
+        let src = "${head}x[i] = (x[i] & a) ^ y[i] } }"
+        let out = rabbitdm_loops(src) ?? ""
+        assert out.contains("y.len() < x.len()")
+        assert out.contains("par_for_chunks_mut")
+        assert out.contains("(rb_lane_chunk[rb_lane_j] & a) ^ y[rb_lane_base + rb_lane_j]")
+        assert (rabbitdm_loops(out) ?? "") == out
+        for op in ["x[i] = x[i] & a", "x[i] = (x[i] + a) ^ y[i]", "x[i] += y[i] & a",
+                   "x[i] = x[i - 1] | (y[i] & a)", "x[i] = f(x[i]) ^ (y[i] & a)"] {
+            let bad = "$head$op } }"
+            assert (rabbitdm_loops(bad) ?? "") == bad
+        }
+    }
+}
