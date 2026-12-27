@@ -3,6 +3,156 @@
 /// `compiler/llvm/metadata.blood`.
 namespace compiler;
 
+/// Adjacent read-only reductions can share one traversal. Keep both original
+/// bodies, join their latches, and evaluate the second header only on exit.
+/// The proof below requires identical trip counts and disjoint local state.
+@derive(Copy)
+priv struct ScanLoop {
+    priv header: u32, priv body: u32, priv exit: u32
+    priv index: u32, priv limit: u32
+}
+
+@derive(Copy)
+priv struct ScanFusion { priv first: ScanLoop, priv second: ScanLoop }
+
+priv fn scan_header(f: BirFunction, m: BirModule, ops: Vec<BirOp>, starts: buf<u64>, h: u32) -> Option<ScanLoop> {
+    let b = h.to_u64()
+    if b == 0 || b >= f.blocks.len() || f.blocks[b].insts.len() != 3 { return .None }
+    let .Branch { cond, then_bb, else_bb, .. } = f.blocks[b].term else { return .None }
+    let body = then_bb.to_u64()
+    if body >= f.blocks.len() || body == b || then_bb == else_bb || body == 0 { return .None }
+    if !(f.blocks[body].term is .Jump { target } && target == h) { return .None }
+    let k = starts.get(b)
+    let .LoadPlace { dst: i, place: ip } = ops[k] else { return .None }
+    let .LoadPlace { dst: n, place: np } = ops[k + 1] else { return .None }
+    let .Binary { dst, operand_ty, op: .Lt, lhs, rhs } = ops[k + 2] else { return .None }
+    if dst != cond || i != lhs || n != rhs || !idiom_is_u64_ty(m, operand_ty) { return .None }
+    if ip.projections.len() != 0 || np.projections.len() != 0 || ip.root == np.root { return .None }
+    .Some(ScanLoop { header: h, body: then_bb, exit: else_bb, index: ip.root, limit: np.root })
+}
+
+/// The index starts at zero in the entry block and has a single unit step.
+/// All other operands must be local to this body. The only shared storage
+/// allowed is a proved, non-consuming read of the same borrowed byte buffer.
+priv fn scan_body(f: BirFunction, m: BirModule, ops: Vec<BirOp>, starts: buf<u64>, defs: Vec<Option<CounterDef>>, plain: buf<bool>, scan: ScanLoop, mut owners: buf<u32>) -> Option<u32> {
+    let index = scan.index.to_u64()
+    if index >= plain.len() || !plain.get(index) { return .None }
+    let zero = false
+    for k in 0..f.blocks[0].insts.len() {
+        if ops[k] is .StorePlace { place, src } && place.root == scan.index {
+            zero = reg_uconst_bw(ops, defs, src, 64) is .Some(0)
+        }
+    }
+    if !zero { return .None }
+    let b = scan.body.to_u64()
+    let step = false
+    let input: Option<u32> = .None
+    let regs: Vec<u32> = []
+    let reads: Vec<u32> = []
+    let slots: Vec<u32> = []
+    for j in 0..f.blocks[b].insts.len() {
+        let k = starts.get(b) + j
+        let op = ops[k]
+        match op {
+            .Const => ()
+            .Cast { kind, .. } if kind is .IntExtendUnsigned | .IntExtendSigned | .IntTrunc => ()
+            .Binary { op: bin, .. } if bin is .IntAddNoWrap | .IntAddWrap | .IntMulNoWrap | .IntMulWrap | .BitAnd | .BitOr | .BitXor => ()
+            .BufGet { source: .Place { place }, index: r, bounds: .Proved, take: false, .. } => {
+                let s = place.root.to_u64()
+                if input is .Some || place.projections.len() != 0 || s >= f.slots.len() || !(f.slots[s].kind is .ParamBorrow) { return .None }
+                if f.slots[s].ty.to_u64() >= m.types.len() { return .None }
+                let .Buf { elem } = m.types[f.slots[s].ty.to_u64()] else { return .None }
+                if !idiom_is_u8_ty(m, elem) || step { return .None }
+                if r.to_u64() >= defs.len() { return .None }
+                let .Some(d) = defs[r.to_u64()] else { return .None }
+                let .LoadPlace { place: p, .. } = ops[d.flat] else { return .None }
+                if p.root != scan.index { return .None }
+                input = .Some(place.root)
+            }
+            .LoadPlace { place, .. } | .StorePlace { place, .. } => {
+                let s = place.root.to_u64()
+                if s >= plain.len() || !plain.get(s) || place.root == scan.limit || !idiom_is_u64_ty(m, f.slots[s].ty) { return .None }
+                if owners.get(s) != 0 && owners.get(s) != scan.header { return .None }
+                owners.set(s, scan.header)
+                if place.root == scan.index && op is .StorePlace { src, .. } {
+                    if src.to_u64() >= defs.len() { return .None }
+                    let .Some(d) = defs[src.to_u64()] else { return .None }
+                    let .Binary { lhs, rhs, op: bin, .. } = ops[d.flat] else { return .None }
+                    if !(bin is .IntAddNoWrap | .IntAddWrap) { return .None }
+                    let .Some((slot, _)) = add_one_of_slot(ops, defs, b, d.flat, 64, lhs, rhs) else { return .None }
+                    if step || slot != scan.index { return .None }
+                    step = true
+                }
+            }
+            _ => return .None
+        }
+        regs.clear(); reads.clear(); slots.clear()
+        home_push_operands(op, mut regs, mut reads, mut slots)
+        for r in reads {
+            if r.to_u64() >= defs.len() || !(defs[r.to_u64()] is .Some(d) && d.block == b && d.flat < k) { return .None }
+        }
+    }
+    if step { input } else { .None }
+}
+
+/// Unit-valued while expressions leave zero-sized result slots in the
+/// bridge. These operations still execute once, in the original order.
+priv fn scan_unit_slot(f: BirFunction, m: BirModule, slot: u32) -> bool {
+    if slot.to_u64() >= f.slots.len() { return false }
+    let s = f.slots[slot.to_u64()]
+    (s.kind is .Temp | .Local) && !s.guarded && s.ty.to_u64() < m.types.len() && m.types[s.ty.to_u64()] is .Unit
+}
+
+priv fn scan_bridge(f: BirFunction, m: BirModule, ops: Vec<BirOp>, starts: buf<u64>, from: u32) -> Option<u32> {
+    let at = from
+    for _ in 0..f.blocks.len() {
+        let b = at.to_u64()
+        if b == 0 || b >= f.blocks.len() { return .None }
+        let .Jump { target } = f.blocks[b].term else { return .Some(at) }
+        for j in 0..f.blocks[b].insts.len() {
+            match ops[starts.get(b) + j] {
+                .Const { value: .Unit, .. } => ()
+                .StorePlace { place, .. } if place.projections.len() == 0 && scan_unit_slot(f, m, place.root) => ()
+                .TakeSlot { slot, .. } if scan_unit_slot(f, m, slot) => ()
+                _ => return .None
+            }
+        }
+        at = target
+    }
+    .None
+}
+
+priv fn plan_scan_fusion(f: BirFunction, m: BirModule, ops: Vec<BirOp>) -> Option<ScanFusion> {
+    let nb = f.blocks.len()
+    if nb < 6 || nb > 24 || ops.len() > 128 || f.slots.len() > 32 || f.reg_types.len() > 160 { return .None }
+    let .Jump { target } = f.blocks[0].term else { return .None }
+    if !cow_slots_identity(f) || !cow_ops_match_blocks(f, ops.len()) { return .None }
+    for b in 0..nb { if f.blocks[b].id.to_u64() != b { return .None } }
+    let starts = block_starts(f)
+    let .Some(a) = scan_header(f, m, ops, starts, target) else { return .None }
+    let .Some(next) = scan_bridge(f, m, ops, starts, a.exit) else { return .None }
+    let .Some(b) = scan_header(f, m, ops, starts, next) else { return .None }
+    if a.header == b.header || a.limit != b.limit || a.index == b.index { return .None }
+    let .Some(end) = scan_bridge(f, m, ops, starts, b.exit) else { return .None }
+    if !(f.blocks[end.to_u64()].term is .Return) { return .None }
+    // Buffer reads can leave unused buffer-typed register IDs. Inspect
+    // actual slots and instructions instead of rejecting those holes.
+    for s in f.slots {
+        if s.ty.to_u64() >= m.types.len() { return .None }
+        if !(m.types[s.ty.to_u64()] is .Unit | .Bool | .Scalar) && !(s.kind is .ParamBorrow) { return .None }
+    }
+    for j in 0..f.blocks[0].insts.len() {
+        if !(ops[j] is .Const | .BufLen | .StorePlace | .LoadPlace) { return .None }
+    }
+    let plain = plain_scalar_slots(f, ops)
+    if a.limit.to_u64() >= plain.len() || !plain.get(a.limit.to_u64()) || !idiom_is_u64_ty(m, f.slots[a.limit.to_u64()].ty) { return .None }
+    let (defs, _) = all_reg_defs(f, ops, starts)
+    let owners = std.buf.filled<u32>(f.slots.len(), 0)
+    let .Some(src) = scan_body(f, m, ops, starts, defs, plain, a, mut owners) else { return .None }
+    if scan_body(f, m, ops, starts, defs, plain, b, mut owners) != .Some(src) { return .None }
+    .Some(ScanFusion { first: a, second: b })
+}
+
 /// Whether `scalar` is an unsigned integer (`u8`, `u16`, `u32`, `u64`).
 priv fn unroll_unsigned_scalar(scalar: BirScalar) -> bool { !is_signed_int(scalar) && !is_float(scalar) }
 

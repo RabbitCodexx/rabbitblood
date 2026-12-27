@@ -478,6 +478,10 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         JtGate.Enabled
     }
     let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.vec_lits, run.flow.latch, jt_gate)
+    let scans: Option<ScanFusion> = if !jt.active && jt_gate is .Enabled && run.flow.lifetimes.len() == 0 && !e.md.debug
+        && !target_is_wasm(run.ctx.target) && run.state.union_fn_caps.len() == 0 && run.ctx.f.budget is .None {
+        plan_scan_fusion(run.ctx.f, m, run.ops)
+    } else { .None }
     if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
     let cow_local_ok = run.ctx.hoist_buf_grow && !steps_on && (e.bounds is BoundsPolicy.Checked)
         && (run.ctx.f.budget is Option.None) && !run.ctx.recoverable_handles && !run.ctx.f.signal_safe
@@ -689,7 +693,11 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         if batch_steps {
             step_charge_n(mut e.out, mut run.state, pending_steps + 1u64, term_origin(run.ctx.f.blocks[b].term))
         } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
-        if jt.active && jt.edge_start[b] < jt.edge_end[b] {
+        if scans is .Some(pair) && (id == pair.first.body || id == pair.second.body || id == pair.second.header) {
+            let target = if id == pair.first.body { pair.second.body } else if id == pair.second.body { pair.first.header } else { pair.second.exit }
+            run.state.looped = true
+            push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, .Jump { target }, run.flow.prof.get(b), run.flow.latch.get(b), "", mut ret, mut cm, .Some(b))?
+        } else if jt.active && jt.edge_start[b] < jt.edge_end[b] {
             let term = jt_rewrite_term(jt, b, run.ctx.f.blocks[b].term)
             if term_branches_back(term, id) { run.state.looped = true }
             push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, term, run.flow.prof.get(b), run.flow.latch.get(b), "", mut ret, mut cm, Option<u64>.Some(b))?

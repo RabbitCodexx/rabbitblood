@@ -383,3 +383,69 @@ test "dominates_latches reuses DomScratch and dom_memo across non-identity block
     assert !dominates_latches(f, 2u64, [1u32], mut cache)
     assert cache.dom_memo.len() == 2u64
 }
+
+test "fusion needs independent local counters, equal limits and non-consuming proved reads" {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(.U64), .Bool, ty_scalar(.U8), .Buf { elem: 3 }]
+    let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "data", ty: 4, kind: .ParamBorrow }]
+    for name in ["i", "j", "n"] { slots.push(BirSlot { id: slots.len().to_u32(), name: name.clone(), ty: 1, kind: .Local }) }
+    let source = BirBufRead.Place { place: BirPlace { root: 0, projections: [] } }
+    let ops: Vec<BirOp> = [const_u64(0, 0), div_store(1, 0), div_store(2, 0), div_store(3, 0)]
+    let blocks: Vec<BirBlock> = [BirBlock { id: 0, label: "entry", insts: insts_of(ops), term: .Jump { target: 1 }, loop_origin: .None }]
+    let regs = Vec.filled(16, 1u32)
+    for t in 0..2 {
+        let r: u32 = 1 + 7 * t.to_u32()
+        let h: u32 = 1 + 2 * t.to_u32()
+        let i = 1 + t.to_u32()
+        let header: Vec<BirOp> = [load_reg(r, i), load_reg(r + 1, 3), .Binary { dst: r + 2, operand_ty: 1, op: .Lt, lhs: r, rhs: r + 1 }]
+        let body: Vec<BirOp> = [
+            load_reg(r + 3, i), .BufGet { dst: r + 4, source: source.clone(), index: r + 3, bounds: .Proved, take: false }, const_u64(r + 5, 1),
+            .Binary { dst: r + 6, operand_ty: 1, op: .IntAddWrap, lhs: r + 3, rhs: r + 5 }, div_store(i, r + 6),
+        ]
+        regs[(r + 2).to_u64()] = 2
+        regs[(r + 4).to_u64()] = 3
+        blocks.push(BirBlock { id: h, label: "head", insts: insts_of(header), term: .Branch { cond: r + 2, then_bb: h + 1, else_bb: h + 2, weights: .None }, loop_origin: .None })
+        blocks.push(BirBlock { id: h + 1, label: "body", insts: insts_of(body), term: .Jump { target: h }, loop_origin: .None })
+        for op in header { ops.push(op.clone()) }
+        for op in body { ops.push(op.clone()) }
+    }
+    ops.push(load_reg(15, 2))
+    blocks.push(BirBlock { id: 5, label: "exit", insts: insts_of([load_reg(15, 2)]), term: .Return { value: 15, origin: .None }, loop_origin: .None })
+    let f = ir_probe_fn(0, [], slots, 1, regs, [], 15)
+    f.blocks = blocks
+    assert plan_scan_fusion(f, m, ops) is .Some
+    ops[8] = .BufGet { dst: 5, source: source.clone(), index: 4, bounds: .Checked, take: false }
+    assert plan_scan_fusion(f, m, ops) is .None
+    ops[8] = .BufGet { dst: 5, source: source.clone(), index: 4, bounds: .Proved, take: true }
+    assert plan_scan_fusion(f, m, ops) is .None
+    ops[8] = .BufGet { dst: 5, source: source.clone(), index: 4, bounds: .Proved, take: false }
+    ops[17] = const_u64(13, 2)
+    assert plan_scan_fusion(f, m, ops) is .None
+    ops[17] = const_u64(13, 1)
+    ops[13] = load_reg(9, 1)
+    assert plan_scan_fusion(f, m, ops) is .None
+    ops[13] = load_reg(9, 3)
+    ops[0] = const_u64(0, 1)
+    assert plan_scan_fusion(f, m, ops) is .None
+    ops[0] = const_u64(0, 0)
+    assert plan_scan_fusion(f, m, ops) is .Some
+
+    // A mutable parameter might alias storage changed by the other body.
+    f.slots[0].kind = .ParamInout
+    assert plan_scan_fusion(f, m, ops) is .None
+    f.slots[0].kind = .ParamBorrow
+
+    // Put a new operation immediately before the exit. A private local
+    // read is safe, observing the first counter or the clock is not.
+    f.reg_types.push(1)
+    f.blocks[4].insts.push(ir_probe_inst(load_reg(16, 2)))
+    ops[20] = load_reg(16, 2)
+    ops.push(load_reg(15, 2))
+    assert plan_scan_fusion(f, m, ops) is .Some
+    ops[20] = load_reg(16, 1)
+    assert plan_scan_fusion(f, m, ops) is .None
+    ops[20] = .MonotonicNs { dst: 16 }
+    assert plan_scan_fusion(f, m, ops) is .None
+    ops[20] = .BufSet { place: BirPlace { root: 0, projections: [] }, index: 11, elem: 12, bounds: .Proved, taken: false }
+    assert plan_scan_fusion(f, m, ops) is .None
+}
