@@ -48,6 +48,20 @@ priv fn emit_release_shard_count(n: u64, total_wops: u64) -> u32 {
     k
 }
 
+/// Amortize Clang startup on Windows. The plan remains a function of the
+/// target and program, independent of the machine building it. Retain the
+/// original small-program floor, large-program cap and overflow splitting.
+priv fn release_body_buckets(target: str, n: u64, wops: u64) -> u32 {
+    let k = emit_release_shard_count(n, wops)
+    if target == "x86_64-pc-windows-msvc" && k > 8 && k < EMIT_FN_SHARD_COUNT { return k / 2 }
+    k
+}
+
+priv fn standard_buckets(target: str, purpose: blood.drive_core.EmitPurpose) -> u32 {
+    if target == "x86_64-pc-windows-msvc" && purpose is .Release { return 8 }
+    EMIT_FN_STD_SHARD_COUNT
+}
+
 /// Units one `FnShard` of `purpose` aims to hold: the size both its count and an oversized key's
 /// cut are measured in.
 priv fn emit_units_per_shard(purpose: blood.drive_core.EmitPurpose) -> u64 {
