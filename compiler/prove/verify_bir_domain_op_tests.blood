@@ -530,6 +530,19 @@ test "vb_transfer_bin and vb_transfer_cast sharpen BitOr, BitXor, IntDiv, Shr, S
     let f = vt_fn([], [1, 1, 1, 2, 2, 2, 3, 4, 1, 2], [])
     let p = bir_pool_new(); let e = vdop_env(10, 0)
 
+    // Nonnegative signed inputs stay in range when used as unsigned indices.
+    vb_bind_span(types, f, mut p, mut e, 3, .Some(Span.Signed { bits: 64, lo: 2, hi: 128 }))
+    vb_bind_span(types, f, mut p, mut e, 4, .Some(Span.Signed { bits: 64, lo: 3, hi: 127 }))
+    for op in [compiler.BirBinOp.BitOr, compiler.BirBinOp.BitXor] {
+        vb_transfer_bin(types, f, mut p, mut e, 5, 2, op, 3, 4)
+        vb_transfer_cast(types, f, mut p, mut e, 8, 2, 1, .Bitcast, 5)
+        let .Some(a) = vb_reg(e, 8) else { assert false; return }
+        assert FlowFacts.aff_span(e.facts, a) is .Some(Span.Unsigned { hi: 255, .. })
+    }
+    vb_bind_span(types, f, mut p, mut e, 4, .Some(Span.Signed { bits: 64, lo: -1, hi: 127 }))
+    vb_transfer_bin(types, f, mut p, mut e, 5, 2, .BitXor, 3, 4)
+    assert match vb_reg(e, 5) { .Some(a) => !(FlowFacts.aff_span(e.facts, a) is .Some(Span.Signed { lo: 0, .. })), .None => true }
+
     // BitOr / BitXor unsigned
     vb_bind_span(types, f, mut p, mut e, 0, Option.Some(Span.Unsigned { bits: 64, lo: 2, hi: 5 }))
     vb_bind_span(types, f, mut p, mut e, 1, Option.Some(Span.Unsigned { bits: 64, lo: 1, hi: 3 }))
