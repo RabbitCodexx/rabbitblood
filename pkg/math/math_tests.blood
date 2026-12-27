@@ -1794,3 +1794,55 @@ test "Transform.try_inverse recovers finite translation when f32 products overfl
         ) is .None
     }
 }
+
+test "point batches retain the scalar operation order and reject partial axes" {
+    let m = math.Mat4.from_cols(
+        math.Vec4.new(0.875, 0.125, -0.25, 0.0),
+        math.Vec4.new(-0.125, 0.875, 0.125, 0.0),
+        math.Vec4.new(0.25, -0.125, 0.875, 0.0),
+        math.Vec4.new(2.0, 3.0, -1.0, 1.0),
+    )
+    for n in 0u64..36u64 {
+        let x = std.buf.filled<f32>(n + 1, 1.0f32)
+        let y = std.buf.filled<f32>(n, 2.0f32)
+        let z = std.buf.filled<f32>(n, -3.0f32)
+        for i in 0..n { x.set(i, i.to_f32()) }
+        assert !m.transform_points3(mut x.view_of_mut(), mut y.view_of_mut(), mut z.view_of_mut())
+        assert m.transform_points3(mut x.slice_mut(0, n), mut y.view_of_mut(), mut z.view_of_mut())
+        for i in 0..n {
+            let want = m.transform_point3(math.Vec3.new(i.to_f32(), 2.0, -3.0))
+            assert x.get(i) == want.x && y.get(i) == want.y && z.get(i) == want.z
+        }
+        assert x.get(n) == 1.0f32
+    }
+}
+
+test "closed-box mask agrees with contains at faces, NaNs and all short tails" {
+    let lo = math.Vec3.new(-1.0, -2.0, -3.0)
+    let hi = math.Vec3.new(1.0, 2.0, 3.0)
+    let b = math.Aabb.new(lo, hi)
+    let x = std.buf.filled<f32>(41, 1.0f32)
+    let y = std.buf.filled<f32>(41, -2.0f32)
+    let z = std.buf.filled<f32>(41, 3.0f32)
+    for i in 0u64..41u64 {
+        if i % 9 == 0 { x.set(i, std.f32.NAN) }
+        if i % 5 == 1 { y.set(i, std.f32.INFINITY) }
+        if i % 7 == 4 { z.set(i, -4.0f32) }
+    }
+    for box in [b, math.Aabb.EMPTY, math.Aabb.new(hi, lo)] {
+        for n in 0u64..42u64 {
+            let bytes = (n + 7) / 8
+            let out = std.buf.filled<u8>(bytes + 1, 255)
+            assert box.contains_mask(x.slice(0, n), y.slice(0, n), z.slice(0, n), mut out.view_of_mut())
+            for i in 0..(bytes * 8) {
+                let want = i < n && box.contains(math.Vec3.new(x.get(i), y.get(i), z.get(i)))
+                assert ((out.get(i / 8) & (1u8 << (i % 8).to_u8())) != 0) == want
+            }
+            assert out.get(bytes) == 255
+        }
+    }
+    let short = [42u8; 5]
+    assert !b.contains_mask(x.view_of(), y.view_of(), z.view_of(), mut short)
+    assert !b.contains_mask(x.slice(0, 8), y.view_of(), z.view_of(), mut short)
+    assert short[0] == 42
+}

@@ -1138,3 +1138,34 @@ pub fn Mat4.orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, z_n
 pub fn Mat4.orthographic_rh_no(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32) -> Mat4 {
     orthographic_rh(left, right, bottom, top, z_near, z_far, true)
 }
+
+/// Transform structure-of-arrays positions in place, eight points per batch.
+/// Unequal lengths return false and leave all coordinates untouched.
+pub fn Mat4.transform_points3(m: Mat4, mut x: [f32], mut y: [f32], mut z: [f32]) -> bool {
+    let n = x.len()
+    if y.len() != n || z.len() != n { return false }
+    let end = n - n % 8
+    let i: u64 = 0
+    while i < end {
+        let px = std.simd.f32x8.load_slice(x, i)
+        let py = std.simd.f32x8.load_slice(y, i)
+        let pz = std.simd.f32x8.load_slice(z, i)
+        let rx = std.simd.f32x8.splat(m.x_axis.x) * px + std.simd.f32x8.splat(m.y_axis.x) * py
+            + std.simd.f32x8.splat(m.z_axis.x) * pz + std.simd.f32x8.splat(m.w_axis.x)
+        std.simd.f32x8.store_slice(rx, mut x, i)
+        let ry = std.simd.f32x8.splat(m.x_axis.y) * px + std.simd.f32x8.splat(m.y_axis.y) * py
+            + std.simd.f32x8.splat(m.z_axis.y) * pz + std.simd.f32x8.splat(m.w_axis.y)
+        std.simd.f32x8.store_slice(ry, mut y, i)
+        let rz = std.simd.f32x8.splat(m.x_axis.z) * px + std.simd.f32x8.splat(m.y_axis.z) * py
+            + std.simd.f32x8.splat(m.z_axis.z) * pz + std.simd.f32x8.splat(m.w_axis.z)
+        std.simd.f32x8.store_slice(rz, mut z, i)
+        i += 8
+    }
+    for j in end..n {
+        let p = m.transform_point3(Vec3.new(x[j], y[j], z[j]))
+        x[j] = p.x
+        y[j] = p.y
+        z[j] = p.z
+    }
+    true
+}
