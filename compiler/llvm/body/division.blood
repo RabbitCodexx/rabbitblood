@@ -148,25 +148,32 @@ priv fn div_initial(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<
     if place.projections.len() == 0 && block_dominates_cached(f, wb, header, mut cache.dom, mut cache.dom_memo) { .Some(src) } else { .None }
 }
 
-/// A unit-stride unsigned range has `end - begin` trips on the taken
+/// Normalize both i < limit and i > limit to high - low trips on the taken
 /// path, barring early exits. Keep short and unpriced loops native.
 /// Only use the bound below the header, after the comparison ran.
 priv fn div_cost(f: BirFunction, m: BirModule, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<Option<DivDef>>, facts: DivLoop, header: u64, latches: Vec<u32>, mut cache: DivScanCache) -> DivisionPlan {
     let .Branch { cond, then_bb, else_bb, .. } = f.blocks[header].term else { return .Native }
     if !facts.body.get(then_bb.to_u64()) || facts.body.get(else_bb.to_u64()) { return .Native }
     let .Some(def) = defs[cond.to_u64()] else { return .Native }
-    let .Binary { op: .Lt, operand_ty, lhs, rhs, .. } = ops[def.flat] else { return .Native }
-    let .Scalar { scalar } = m.types[operand_ty.to_u64()] else { return .Native }
-    if !(scalar is .U32 | .U64) { return .Native }
-    let .Some(slot) = whole_load(def_in(ops, start, f, facts.body, lhs)) else { return .Native }
-    if !unroll_counts_up(ops, start, f, facts.body, latches, slot, then_bb, .Unit) { return .Native }
-    let .Some(begin) = div_initial(f, ops, start, defs, facts.body, header, slot, mut cache) else { return .Native }
-    let upper = div_constant(f, ops, start, defs, facts, rhs, mut cache)
-    if upper is .Some(end) && div_constant(f, ops, start, defs, facts, begin, mut cache) is .Some(lo) {
-        return if end > lo && end - lo >= RECIPROCAL_MIN_TRIPS { .Reciprocal { setup: .Promote } } else { .Native }
+    let .Binary { op, operand_ty, lhs, rhs, .. } = ops[def.flat] else { return .Native }
+    let stride = match op {
+        .Lt => LoopStride.Unit
+        .Gt => LoopStride.UnitDown
+        _ => return .Native
     }
-    if upper is .None && !dynamic_invariant(ops, defs, facts, rhs, mut cache) { return .Native }
-    .Guarded { setup: .Promote, begin, bound: rhs, scalar }
+    let .Scalar { scalar } = m.types[operand_ty.to_u64()] else { return .Native }
+    if !unroll_unsigned_scalar(scalar) { return .Native }
+    let .Some(slot) = whole_load(def_in(ops, start, f, facts.body, lhs)) else { return .Native }
+    if !unroll_counts_by(ops, start, f, facts.body, latches, slot, then_bb, stride) { return .Native }
+    let .Some(begin) = div_initial(f, ops, start, defs, facts.body, header, slot, mut cache) else { return .Native }
+    let limit = div_constant(f, ops, start, defs, facts, rhs, mut cache)
+    if limit is .Some(end) && div_constant(f, ops, start, defs, facts, begin, mut cache) is .Some(initial) {
+        let (lo, hi) = if stride is .UnitDown { (end, initial) } else { (initial, end) }
+        return if hi > lo && hi - lo >= RECIPROCAL_MIN_TRIPS { .Reciprocal { setup: .Promote } } else { .Native }
+    }
+    if limit is .None && !dynamic_invariant(ops, defs, facts, rhs, mut cache) { return .Native }
+    let (lo, hi) = if stride is .UnitDown { (rhs, begin) } else { (begin, rhs) }
+    .Guarded { setup: .Promote, begin: lo, bound: hi, scalar }
 }
 
 priv fn div_build_parked(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<Option<DivDef>>, mut cache: DivScanCache) {
@@ -256,7 +263,7 @@ pub fn loop_divisions(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec
             let op = ops[flat + j]
             if op is .Binary { dst, operand_ty, op: bin, rhs, .. }
                 && (bin is .IntDivChecked | .IntDivNonZero | .IntRemChecked | .IntRemNonZero)
-                && m.types[operand_ty.to_u64()] is .Scalar { scalar } && (scalar is .U32 | .U64) {
+                && m.types[operand_ty.to_u64()] is .Scalar { scalar } && unroll_unsigned_scalar(scalar) {
                 candidates.push(DivCandidate { block: b, dst, rhs })
             }
         }

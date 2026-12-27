@@ -408,7 +408,7 @@ pub fn loop_attachments(mut md: ModuleMetadata, sp: u64, blocks: Vec<DebugBlock>
 }
 
 @derive(Copy)
-pub enum LoopStride { CheckedPositive, Unit }
+pub enum LoopStride { CheckedPositive, Unit, UnitDown }
 
 /// The largest trip count the full-unroll ask covers. The one measured win is the deposit loop's
 /// 32 trips (536310 -> 358362 instructions per 1000 drives, 1.50x); 64 is the next power
