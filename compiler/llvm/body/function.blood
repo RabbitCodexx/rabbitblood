@@ -181,7 +181,10 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let blocks = function_debug_blocks(f)
     if e.md.debug { attach_profile_loop_locs(mut blocks, f, run.source) }
     let unroll = unroll_full_headers(f, m, ops, blocks)
-    let latch = loop_attachments(mut e.md, sp, blocks, unroll)
+    let dot: Option<(u32, u32)> = if !e.md.debug && c.simd_isa is SimdIsa.X86Avx2 {
+        byte_dot_hint(f, m, ops, blocks)
+    } else { .None }
+    let latch = loop_attachments(mut e.md, sp, blocks, unroll, dot)
     let prof = if run.linkage is IrLinkage.AvailableExternally { inline_branch_profs(f.blocks) } else { branch_profs(mut e.md, f.blocks) }
     // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }

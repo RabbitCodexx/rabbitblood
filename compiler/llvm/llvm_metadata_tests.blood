@@ -5757,3 +5757,46 @@ test "disjoint BufSlice scoped noalias fails closed on aliasing or unsafe shapes
     c_root.abi.params[1] = .Coerced
     assert classify_slice_buf_root(c_root, frame_root, slot_homes, param_of, 1, 1, .Writable) is .Some(.Exclusive)
 }
+
+test "only matched byte extensions and wrapping sums receive the AVX2 width hint" {
+    let body: Vec<BirOp> = [
+        .Cast { dst: 3, src: 1, src_ty: 4, dst_ty: 5, kind: .IntExtendSigned },
+        .Cast { dst: 4, src: 2, src_ty: 4, dst_ty: 5, kind: .IntExtendSigned },
+        .Binary { dst: 5, operand_ty: 5, op: .IntMulWrap, lhs: 3, rhs: 4 },
+        .Binary { dst: 6, operand_ty: 5, op: .IntAddWrap, lhs: 0, rhs: 5 },
+    ]
+    let c = chunk_fn(const_u64(1, 256), 256, body)
+    c.m.types.push(ty_scalar(.I8))
+    c.m.types.push(ty_scalar(.I32))
+    let hint = byte_dot_hint(c.f, c.m, c.ops, chunk_blocks())
+    let md = module_metadata(false)
+    let suffix = loop_attachments(mut md, 0, chunk_blocks(), Set.new(), hint)
+    assert suffix.get(2) != ""
+    assert md.nodes[0] == "!{!\"llvm.loop.vectorize.width\", i32 16}"
+    c.m.types[4] = ty_scalar(.I16)
+    assert byte_dot_hint(c.f, c.m, c.ops, chunk_blocks()) is .None
+    c.m.types[4] = ty_scalar(.U8)
+    assert byte_dot_hint(c.f, c.m, c.ops, chunk_blocks()) is .None
+    assert rabbitdm_byte_width(.U8) == 16
+    assert rabbitdm_byte_width(.I32) == 0
+}
+
+test "forward control flow skips DFS and backward edges retain DFS reachability" {
+    // Every directed graph on three blocks, including unreachable cycles.
+    for bits in 0u64..512u64 {
+        let blocks: Vec<DebugBlock> = Vec.new()
+        for i in 0u64..3u64 {
+            let edges: Vec<u32> = Vec.new()
+            for j in 0u64..3u64 {
+                if bits & (1u64 << (3 * i + j)) != 0 { edges.push(j.to_u32()) }
+            }
+            blocks.push(loop_block(edges, true))
+        }
+        let (want, _) = backedges_with_reach(blocks)
+        let got = backedges(blocks)
+        assert got.len() == want.len()
+        for j in 0..want.len() {
+            assert got[j].header == want[j].header && got[j].latch == want[j].latch
+        }
+    }
+}
