@@ -328,7 +328,7 @@ priv fn lane_len(ts: [blood.LexToken], mut at: u64, name: str) -> bool {
 /// Calls, conversions, reductions, integer arithmetic and index offsets fail closed.
 /// Unsigned words only admit bitwise operators, which cannot overflow.
 priv fn lane_rhs(
-    ts: [blood.LexToken], mut at: u64, idx: str, dst: str, ty: str, inputs: Vec<str>, scalars: Vec<str>,
+    ts: [blood.LexToken], mut at: u64, idx: str, dst: str, ty: str, inputs: Vec<str>, scalars: Vec<str>, vector: str,
 ) -> Option<(str, u64)> {
     let rhs = ""
     let depth: u64 = 0
@@ -338,15 +338,20 @@ priv fn lane_rhs(
         if operand {
             if lane_take(ts, mut at, "(") { depth += 1; rhs.push("("); continue }
             if ts[at].kind is .Number {
+                // A literal's inferred type may depend on a scalar subexpression.
+                if vector != "" { return .None }
                 rhs.push(ts[at].text)
                 at += 1
             } else {
                 let name = lane_name(ts, mut at) ?? return .None
                 if name == dst || inputs.contains(name) {
                     if !lane_index(ts, mut at, idx) { return .None }
-                    if name == dst { rhs.push("rb_lane_chunk[rb_lane_j]") }
+                    if vector != "" { rhs.push("${vector}.load_slice($name, rb_lane_at)") }
+                    else if name == dst { rhs.push("rb_lane_chunk[rb_lane_j]") }
                     else { rhs.push("${name}[rb_lane_base + rb_lane_j]") }
-                } else if scalars.contains(name) { rhs.push(name) }
+                } else if scalars.contains(name) {
+                    if vector != "" { rhs.push("${vector}.splat($name)") } else { rhs.push(name) }
+                }
                 else { return .None }
             }
             operand = false
@@ -365,7 +370,7 @@ priv fn lane_rhs(
             operand = true
         }
     }
-    if operand || depth != 0 || ops == 0 { return .None }
+    if operand || depth != 0 { return .None }
     .Some((move rhs, ops))
 }
 
@@ -406,8 +411,16 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
         }
     }
     if dst == "" { return .None }
-    for token in ["needs", "{", "std", ".", "tasks", ".", "Tasks", "}", "{"] {
-        if !lane_take(ts, mut at, token) { return .None }
+    // Pure kernels stay pure. Only task-capable functions may spawn workers.
+    let pure = tuned && lane_take(ts, mut at, "{")
+    let lanes = if ty == "f64" { 2u64 } else { 4u64 }
+    let vector = if pure { "std.simd.${ty}x$lanes" } else { "" }
+    if pure {
+        if ty == "u64" { return .None }
+    } else {
+        for token in ["needs", "{", "std", ".", "tasks", ".", "Tasks", "}", "{"] {
+            if !lane_take(ts, mut at, token) { return .None }
+        }
     }
     // Retain the guards in the caller. Every read-only input covers the
     // entire output before a worker can be launched.
@@ -428,7 +441,9 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
     if !lane_take(ts, mut at, "for") { return .None }
     let idx = lane_name(ts, mut at) ?? return .None
     if idx == dst || inputs.contains(idx) || scalars.contains(idx) { return .None }
-    if !lane_take(ts, mut at, "in") || !lane_take(ts, mut at, "0") || !lane_take(ts, mut at, "..")
+    if !lane_take(ts, mut at, "in") || !lane_take(ts, mut at, "0") { return .None }
+    let tail_from = ts[at - 1].span.hi.to_u64()
+    if !lane_take(ts, mut at, "..")
         || !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{") || !lane_take(ts, mut at, dst)
         || !lane_index(ts, mut at, idx) { return .None }
     let combine = ""
@@ -441,13 +456,14 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
         else { return .None }
         if !lane_take(ts, mut at, "=") { return .None }
     }
-    let (rhs, ops) = lane_rhs(ts, mut at, idx, dst, ty, inputs, scalars) ?? return .None
+    let (rhs, ops) = lane_rhs(ts, mut at, idx, dst, ty, inputs, scalars, vector) ?? return .None
     if combine != "" {
-        rhs = "rb_lane_chunk[rb_lane_j] $combine ($rhs)"
+        if ty == "u32" || ty == "u64" { return .None }
+        let read = if pure { "${vector}.load_slice($dst, rb_lane_at)" } else { "rb_lane_chunk[rb_lane_j]" }
+        rhs = "$read $combine ($rhs)"
         ops += 1
     }
-    if tuned && ops < 2 { return .None }
-    if tuned && combine != "" && (ty == "u32" || ty == "u64") { return .None }
+    if ops == 0 || (tuned && !pure && ops < 2 && (ty == "u32" || ty == "u64")) { return .None }
     let grain = if tuned { lane_grain(ty, ops) } else { 32768u64 }
     let _ = lane_take(ts, mut at, ";")
     if !lane_take(ts, mut at, "}") { return .None }
@@ -455,6 +471,16 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> O
     let hi = ts[at - 1].span.hi.to_u64()
     if !lane_take(ts, mut at, "}") || at != ts.len() { return .None }
     let old = src[lo..hi]
+    if pure {
+        // Same-index loads and a single disjoint store. Round down so no
+        // vector touches a partial tail. Short inputs retain the first trap.
+        let out = "if ${short_input}${dst}.len() < $lanes {\n        $old\n    } else {\n"
+        out.push("        let rb_lane_count = ${dst}.len() / $lanes\n")
+        out.push("        for rb_lane_k in 0..rb_lane_count {\n            let rb_lane_at = rb_lane_k * $lanes\n")
+        out.push("            let rb_lane_v = $rhs\n            ${vector}.store_slice(rb_lane_v, mut $dst, rb_lane_at)\n        }\n")
+        out.push("        for $idx in (rb_lane_count * $lanes)${src[tail_from..hi]}\n    }")
+        return .Some(SpanEdit { lo: offset + lo, hi: offset + hi, after: move out })
+    }
     let out = "if ${dst}.len() < 131072 || ${short_input}std.tasks.Tasks.width() <= 1 {\n        $old\n    } else {\n"
     out.push("        std.tasks.par_for_chunks_mut(mut $dst, $grain, |rb_lane_part: u64, mut rb_lane_chunk: [$ty]| -> () {\n")
     if inputs.len() > 0 { out.push("            let rb_lane_base = rb_lane_part * $grain\n") }
@@ -468,7 +494,7 @@ pub fn parallel_loops(text: str) -> str fails { Error } {
     pointwise_loops(text, false)?
 }
 
-/// Apply the calibrated scheduling policy to eligible floating-point loops.
+/// Apply SIMD to pure pointwise loops and calibrated scheduling to task loops.
 pub fn rabbitdm_loops(text: str) -> str fails { Error } {
     pointwise_loops(text, true)?
 }

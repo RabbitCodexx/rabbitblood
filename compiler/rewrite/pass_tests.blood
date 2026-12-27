@@ -200,3 +200,24 @@ test "RabbitDM schedules unsigned masks and rejects arithmetic and dependent rea
         }
     }
 }
+
+test "RabbitDM pure kernels consume complete vectors and retain scalar tails" {
+    for ty in ["f32", "f64", "u32"] {
+        let op = if ty == "u32" { "^" } else { "*" }
+        let src = "pub fn scale(mut x: [$ty], y: [$ty], a: $ty) { for i in 0..x.len() { x[i] = y[i] $op a } }"
+        let out = rabbitdm_loops(src) ?? ""
+        let lanes = if ty == "f64" { 2u64 } else { 4u64 }
+        assert out.contains("std.simd.${ty}x${lanes}.load_slice(y, rb_lane_at)")
+        assert out.contains("y.len() < x.len()")
+        assert out.contains("for i in (rb_lane_count * $lanes)..x.len()")
+        assert !out.contains("std.tasks")
+        assert (rabbitdm_loops(out) ?? "") == out
+        assert (parallel_loops(src) ?? "") == src
+    }
+    let scale = "pub fn scale(mut x: [f32], a: f32) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] *= a } }"
+    assert (rabbitdm_loops(scale) ?? "").contains("par_for_chunks_mut")
+    for line in ["x[i] = x[i - 1] * a", "x[i] = f(a) * a", "x[i] *= 2.0", "x[i] *= a; x[i] += a"] {
+        let bad = "pub fn bad(mut x: [f32], a: f32) { for i in 0..x.len() { $line } }"
+        assert (rabbitdm_loops(bad) ?? "") == bad
+    }
+}
