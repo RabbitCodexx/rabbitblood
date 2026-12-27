@@ -26,6 +26,29 @@ are fallible via `fails { blas.Error }`:
 | Level 2 | `sgemv`, `dgemv` | `y := alpha * op(A) * x + beta * y` (`A` is `m x n`) |
 | Level 3 | `sgemm`, `dgemm` | `C := alpha * op(A) * op(B) + beta * C` (`C` is `m x n`, inner dim `k`) |
 
+## CPU kernels
+
+The fused update helper processes contiguous f32 vectors eight values at
+a time. With a non-transposed right-hand matrix, `Ref.sgemm` accumulates
+independent columns in SIMD lanes. It shares a tile of B across four
+output rows and uses a wider column loop for leftover rows. Each dot
+product still adds in increasing order of the inner dimension. The scalar
+path covers transposed B and narrow tails. No packing buffer is required.
+
+For contiguous particle or activation updates, callers can combine an
+AXPY and scale into one pass through the destination.
+
+```blood
+blas.saxpy_scale(n, dt, acceleration, damping, mut velocity)?
+```
+
+This helper operates on the first `n` elements of two f32 slices. It
+validates both lengths before writing and leaves any suffix unchanged.
+It applies the same arithmetic as unit-stride `Ref.saxpy` followed by
+`Ref.sscal`. A zero AXPY coefficient skips the input read. Scaling by
+one leaves the result of the update unchanged. The helper is independent
+of the `Blas` service and adds no provider requirement.
+
 ## Contract
 
 - **Validation (shared with `blas.cblas`):**

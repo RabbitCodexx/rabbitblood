@@ -230,6 +230,157 @@ priv fn dnrm2_big_refine(n: u64, x: [f64], incx: u64) -> f64 {
     std.f64.from_bits(0x7fef_ffff_ffff_fffdu64)
 }
 
+/// Contiguous f32 update followed by scaling, y := scale * (y + alpha * x).
+/// Equivalent to unit-stride Ref.saxpy then Ref.sscal, including the
+/// alpha-zero no-read rule and scale-one shortcut. Both slices must
+/// contain at least n elements. The remaining suffix is untouched.
+pub fn saxpy_scale(n: u64, alpha: f32, x: [f32], scale: f32, mut y: [f32]) fails { Error } {
+    validate_binary_vec(n, 1, x.len(), 1, y.len())?
+    if n == 0 { return }
+    if alpha == 0.0f32 {
+        if scale != 1.0f32 { scale_contiguous(n, scale, mut y) }
+        return
+    }
+    let factor = std.simd.f32x8.splat(alpha)
+    let gain = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    while n - i >= 8 {
+        let v = std.simd.f32x8.load_slice(y, i) + factor * std.simd.f32x8.load_slice(x, i)
+        let out = if scale == 1.0f32 { v } else { gain * v }
+        std.simd.f32x8.store_slice(out, mut y, i)
+        i += 8
+    }
+    while i < n {
+        let v = y[i] + alpha * x[i]
+        y[i] = if scale == 1.0f32 { v } else { scale * v }
+        i += 1
+    }
+}
+
+priv fn scale_contiguous(n: u64, alpha: f32, mut x: [f32]) {
+    let factor = std.simd.f32x8.splat(alpha)
+    let i: u64 = 0
+    while n - i >= 8 {
+        let v = factor * std.simd.f32x8.load_slice(x, i)
+        std.simd.f32x8.store_slice(v, mut x, i)
+        i += 8
+    }
+    while i < n { x[i] = alpha * x[i]; i += 1 }
+}
+
+/// Combine beta scaling with the final store. In particular, beta zero
+/// must ignore old C even if it holds infinities or NaNs.
+@inline(always)
+priv fn store_product(mut c: [f32], off: u64, beta: f32, alpha: simd<f32, 8>, acc: simd<f32, 8>) {
+    let old = if beta == 0.0f32 {
+        std.simd.f32x8.splat(0.0f32)
+    } else {
+        let v = std.simd.f32x8.load_slice(c, off)
+        if beta == 1.0f32 { v } else { std.simd.f32x8.splat(beta) * v }
+    }
+    std.simd.f32x8.store_slice(old + alpha * acc, mut c, off)
+}
+
+/// Validated row-major product with contiguous columns of B. SIMD lanes
+/// are independent columns, so each dot product still adds in increasing
+/// p order. Reuse two loads from B for four rows without packing or scratch.
+/// validate_gemm bounds all offsets. Each full tile ends inside its
+/// logical row, and the scalar remainder never touches row padding.
+@overflow(wrap)
+priv fn product_rows(
+    m: u64, n: u64, k: u64, alpha: f32, a: [f32], ai: u64, ap: u64,
+    b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64,
+) {
+    let scale = std.simd.f32x8.splat(alpha)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let rows = m - m % 4
+    let cols = n - n % 16
+    let i: u64 = 0
+    while i < rows {
+        let j: u64 = 0
+        while j < cols {
+            let s00 = zero
+            let s01 = zero
+            let s10 = zero
+            let s11 = zero
+            let s20 = zero
+            let s21 = zero
+            let s30 = zero
+            let s31 = zero
+            for p in 0..k {
+                let off = p * ldb + j
+                let lo = std.simd.f32x8.load_slice(b, off)
+                let hi = std.simd.f32x8.load_slice(b, off + 8)
+                let a0 = std.simd.f32x8.splat(a[i * ai + p * ap])
+                s00 = s00 + a0 * lo
+                s01 = s01 + a0 * hi
+                let a1 = std.simd.f32x8.splat(a[(i + 1) * ai + p * ap])
+                s10 = s10 + a1 * lo
+                s11 = s11 + a1 * hi
+                let a2 = std.simd.f32x8.splat(a[(i + 2) * ai + p * ap])
+                s20 = s20 + a2 * lo
+                s21 = s21 + a2 * hi
+                let a3 = std.simd.f32x8.splat(a[(i + 3) * ai + p * ap])
+                s30 = s30 + a3 * lo
+                s31 = s31 + a3 * hi
+            }
+            store_product(mut c, i * ldc + j, beta, scale, s00)
+            store_product(mut c, i * ldc + j + 8, beta, scale, s01)
+            store_product(mut c, (i + 1) * ldc + j, beta, scale, s10)
+            store_product(mut c, (i + 1) * ldc + j + 8, beta, scale, s11)
+            store_product(mut c, (i + 2) * ldc + j, beta, scale, s20)
+            store_product(mut c, (i + 2) * ldc + j + 8, beta, scale, s21)
+            store_product(mut c, (i + 3) * ldc + j, beta, scale, s30)
+            store_product(mut c, (i + 3) * ldc + j + 8, beta, scale, s31)
+            j += 16
+        }
+        i += 4
+    }
+    // Cover leftover rows (including batch size one) and partial tiles.
+    for r in 0..m {
+        let j = if r < rows { cols } else { 0u64 }
+        // A single activation row cannot share B loads with other rows.
+        // Keep four independent vectors live to amortize the A broadcast.
+        while n - j >= 32 {
+            let v0 = zero
+            let v1 = zero
+            let v2 = zero
+            let v3 = zero
+            for p in 0..k {
+                let left = std.simd.f32x8.splat(a[r * ai + p * ap])
+                let off = p * ldb + j
+                v0 = v0 + left * std.simd.f32x8.load_slice(b, off)
+                v1 = v1 + left * std.simd.f32x8.load_slice(b, off + 8)
+                v2 = v2 + left * std.simd.f32x8.load_slice(b, off + 16)
+                v3 = v3 + left * std.simd.f32x8.load_slice(b, off + 24)
+            }
+            let dst = r * ldc + j
+            store_product(mut c, dst, beta, scale, v0)
+            store_product(mut c, dst + 8, beta, scale, v1)
+            store_product(mut c, dst + 16, beta, scale, v2)
+            store_product(mut c, dst + 24, beta, scale, v3)
+            j += 32
+        }
+        while n - j >= 8 {
+            let acc = zero
+            for p in 0..k {
+                let v = std.simd.f32x8.splat(a[r * ai + p * ap])
+                acc = acc + v * std.simd.f32x8.load_slice(b, p * ldb + j)
+            }
+            store_product(mut c, r * ldc + j, beta, scale, acc)
+            j += 8
+        }
+        while j < n {
+            let acc = 0.0f32
+            for p in 0..k { acc += a[r * ai + p * ap] * b[p * ldb + j] }
+            let off = r * ldc + j
+            let old = if beta == 0.0f32 { 0.0f32 } else if beta == 1.0f32 { c[off] } else { beta * c[off] }
+            c[off] = old + alpha * acc
+            j += 1
+        }
+    }
+}
+
 /// Stateless pure-Blood reference provider for `Blas` (row-major, zero FFI, zero allocation).
 pub layer Ref: Blas {
     fn sdot(n: u64, x: [f32], incx: u64, y: [f32], incy: u64) -> f32 fails { Error } {
@@ -453,6 +604,11 @@ pub layer Ref: Blas {
     ) fails { Error } {
         validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
         if m == 0u64 || n == 0u64 { return }
+        if trans_b is .NoTrans && n >= 8 && k != 0 && alpha != 0.0f32 {
+            let (ai, ap) = mat_strides(trans_a, lda)
+            product_rows(m, n, k, alpha, a, ai, ap, b, ldb, beta, mut c, ldc)
+            return
+        }
         scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
         if alpha == 0.0f32 || k == 0u64 { return }
         let (as_i, as_p) = mat_strides(trans_a, lda)

@@ -698,3 +698,62 @@ test "dnrm2_accum renormalization and exact-tail/threshold helpers" {
     tie5[120] = std.f64.from_bits(0x7fb7_45d1_745d_1743u64)
     assert dnrm2_big_refine(121u64, tie5, 1u64).to_bits() == 0x7fef_ffff_ffff_fffdu64
 }
+
+test "contiguous f32 updates preserve tails, zero shortcuts and validation" {
+    provide { Ref } {
+        let x: [f32; 35] = [0.0f32; 35]
+        for i in 0..35 { x[i] = (i.to_f32() - 16.0f32) * 0.17f32 }
+        for n in 0..36 {
+            let pair = [-0.3f32; 35]
+            let once = [-0.3f32; 35]
+            Blas.saxpy(n, 0.75f32, x, 1, mut pair, 1)?
+            Blas.sscal(n, -0.9f32, mut pair, 1)?
+            saxpy_scale(n, 0.75f32, x, -0.9f32, mut once)?
+            for i in 0..35 {
+                let expected = if i < n { -0.9f32 * (-0.3f32 + 0.75f32 * x[i]) } else { -0.3f32 }
+                assert pair[i].to_bits() == expected.to_bits()
+                assert once[i].to_bits() == expected.to_bits()
+            }
+        }
+        let y = [2.0f32; 9]
+        saxpy_scale(9, 0.0f32, [std.f32.NAN; 9], -2.0f32, mut y)?
+        expect_err(try saxpy_scale(10, 1.0f32, x, 0.0f32, mut y), .BufferTooSmall { expected: 10, actual: 9 })
+        for i in 0..9 { assert y[i] == -4.0f32 }
+    }
+}
+
+test "row-major f32 products preserve accumulation order, beta and padding across tile edges" {
+    provide { Ref } {
+        let a = [0.0f32; 64]
+        let b = [0.0f32; 256]
+        for i in 0..64 { a[i] = ((i * 13 % 17).to_f32() - 8.0f32) * 0.21f32 }
+        for i in 0..256 { b[i] = ((i * 19 % 29).to_f32() - 14.0f32) * 0.27f32 }
+        for m in [1u64, 3u64, 4u64, 5u64] {
+            for n in [7u64, 8u64, 15u64, 16u64, 17u64, 24u64, 33u64] {
+                for trans in [Transpose.NoTrans, Transpose.Trans] {
+                    for beta in [0.0f32, 1.0f32, -0.3f32] {
+                        let c = [17.0f32; 180]
+                        if beta == 0.0f32 {
+                            for i in 0..m { for j in 0..n { c[i * 36 + j] = std.f32.NAN } }
+                        }
+                        Blas.sgemm(trans, .NoTrans, m, n, 7, -1.2f32, a, 9, b, 36, beta, mut c, 36)?
+                        for i in 0..5 {
+                            for j in 0..36 {
+                                let value = 17.0f32
+                                if i < m && j < n {
+                                    let acc = 0.0f32
+                                    for p in 0..7 {
+                                        let at = if trans is .NoTrans { i * 9 + p } else { p * 9 + i }
+                                        acc += a[at] * b[p * 36 + j]
+                                    }
+                                    value = beta * 17.0f32 + (-1.2f32 * acc)
+                                }
+                                assert c[i * 36 + j].to_bits() == value.to_bits()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
