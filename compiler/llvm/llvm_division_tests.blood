@@ -82,7 +82,26 @@ test "reciprocal recognizes invariant locals, parameters, SSA, and rejects chang
     x.ops[14] = div_store(3, 10)
     assert div_choice(x) is .Native
     assert div_choice(div_fixture(.I32, .IntDivChecked)) is .Native
-    assert div_choice(div_fixture(.U16, .IntRemChecked)) is .Native
+    for sc in [BirScalar.U8, BirScalar.U16] {
+        assert div_choice(div_fixture(sc, .IntRemChecked)) is .Guarded
+        assert div_choice(div_fixture(sc, .IntDivNonZero)) is .Guarded
+    }
+}
+
+test "reciprocal prices descending ranges by initial minus limit and checks the step" {
+    let x = div_fixture(.U64, .IntDivChecked)
+    x.ops[2] = load_reg(1, 2)
+    x.ops[6] = const_u64(3, 4)
+    x.ops[7] = .Binary { dst: 4, operand_ty: 1, op: .Gt, lhs: 2, rhs: 3 }
+    assert div_choice(x) is .Native
+    x.ops[16] = .Binary { dst: 12, operand_ty: 1, op: .IntSubWrap, lhs: 2, rhs: 11 }
+    assert div_choice(x) is .Guarded { begin: 3, bound: 1, .. }
+    x.ops[2] = const_u64(1, 11)
+    assert div_choice(x) is .Native
+    x.ops[2] = const_u64(1, 12)
+    assert div_choice(x) is .Reciprocal
+    x.ops[15] = const_u64(11, 2)
+    assert div_choice(x) is .Native
 }
 
 test "reciprocal rejects a rare branch bypassed on the way to one or all latches" {
@@ -139,7 +158,8 @@ priv fn div_oracle(width: u64) -> str {
     src.push("  assert(($t)(r$width(start,d,9)-r$width(start,d,8))==x%d);\n")
     src.push("}\n")
     src.push("static void check$width(void) {\n")
-    src.push("  $t max=UINT${width}_MAX, hi=max/2+1, ds[]={1,2,3,5,7,2147483647u,2147483648u,2147483649u,4294967295u,hi-1,hi,hi+1,max};\n")
+    let extra = if width >= 32 { "2147483647u,2147483648u,2147483649u,4294967295u," } else { "" }
+    src.push("  $t max=UINT${width}_MAX, hi=max/2+1, ds[]={1,2,3,5,7,${extra}hi-1,hi,hi+1,max};\n")
     src.push("  for(unsigned j=0;j<sizeof(ds)/sizeof(*ds);j++){\n")
     src.push("    $t d=ds[j], xs[]={0,1,d-1,d,d+1,2*d-1,2*d,max-1,max};\n")
     src.push("    for(unsigned i=0;i<9;i++){ pair$width(xs[i],d,1); pair$width(xs[i],d,9); }\n  }\n")
@@ -152,19 +172,28 @@ priv fn div_oracle(width: u64) -> str {
     src
 }
 
-test "clang-23 executes reciprocal u32 and u64 quotient and remainder against native division and zero traps" {
+test "reciprocal emits a widening product after the zero guard at each unsigned width" {
+    for sc in [BirScalar.U8, BirScalar.U16, BirScalar.U32, BirScalar.U64] {
+        let width = bit_width(sc)
+        for op in [BirBinOp.IntDivChecked, BirBinOp.IntRemChecked] {
+            let ir = div_ir(sc, op, "probe")?
+            assert ir.contains("udiv i$width -1,")
+            assert ir.contains("rec_miss_") == (width == 64)
+            assert ir.contains("lshr i${width * 2} ")
+            assert ir.contains("@__blood_trap_division_by_zero")
+        }
+    }
+}
+
+test "clang-23 executes reciprocal u8 through u64 quotient and remainder against native division and zero traps" {
     provide { std.os.Libc } {
         if !std.os.linux() { return }
         let dir = std.os.temp_dir("/tmp", "blood-div")?
         defer { std.os.remove_all(dir) ?? () }
-        for (sc, width) in [(BirScalar.U32, 32u64), (BirScalar.U64, 64u64)] {
+        for (sc, width) in [(BirScalar.U8, 8u64), (BirScalar.U16, 16u64), (BirScalar.U32, 32u64), (BirScalar.U64, 64u64)] {
             for (op, prefix) in [(BirBinOp.IntDivChecked, "q"), (BirBinOp.IntRemChecked, "r")] {
                 let name = "$prefix$width"
                 let ir = div_ir(sc, op, name)?
-                assert ir.contains("udiv i$width -1,")
-                assert ir.contains("rec_miss_") == (width == 64)
-                assert ir.contains("lshr i${width * 2} ")
-                assert ir.contains("@__blood_trap_division_by_zero")
                 shard_test_write("$dir/$name.ll", ir)?
             }
         }
@@ -172,9 +201,11 @@ test "clang-23 executes reciprocal u32 and u64 quotient and remainder against na
         src.push("void __blood_trap_integer_overflow(const void *site){_exit(74);}\n")
         src.push("void __blood_trap_division_by_zero(const void *site){_exit(73);}\n")
         src.push("static uint64_t draw(void){static uint64_t s=42; s^=s<<13; s^=s>>7; s^=s<<17; return s;}\n")
+        src.push(div_oracle(8))
+        src.push(div_oracle(16))
         src.push(div_oracle(32))
         src.push(div_oracle(64))
-        src.push("int main(void){check32(); check64();}\n")
+        src.push("int main(void){check8(); check16(); check32(); check64();}\n")
         shard_test_write("$dir/main.c", src)?
         let _ = shard_test_command(["-c", "set -e; cd \"$$1\"; \"$$2\" -O3 -Wno-override-module *.ll main.c -o check; ./check", "sh", dir.clone(), ir_judge_cc()])?
     }
