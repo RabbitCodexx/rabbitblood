@@ -47,8 +47,7 @@ Pop-Location
 ```
 
 The counter uses a small Win32 static library compiled from src/rbwin.c.
-Blood controls the event loop and count. The adapter supports one window with
-a label and button. Set RB_GUI_SMOKE=1 for a hidden self-test.
+Blood controls the event loop and count. The counter example uses one window, a label and a button. Set RB_GUI_SMOKE=1 for a hidden self-test.
 
 ## CPython
 
@@ -71,10 +70,51 @@ optional extension. The compiler itself has no Python dependency.
 
 Use this opt-in flag on already checked, standalone scripts with the standard
 task pool. It applies a fixed scheduling policy calibrated offline by RabbitDM.
-No model files or network are required. Safe candidates have a mutable output
-slice, one length-guarded read-only slice, same-index operations, float
-arithmetic and no extra statements or calls. A serial fallback handles small
+No model files or network are required. Candidates have one mutable output
+slice, same-index operations, float arithmetic and no extra statements or calls.
+The optimizer recognizes unary kernels, multiple input slices and compound
+assignments. It checks unguarded input lengths and executes the original loop
+if a slice is too short. A serial fallback handles small
 inputs and single-worker runs. Custom task providers may observe extra calls.
 Unsupported syntax falls through unchanged. The compiler uses transformed
 bytes for its cache key and leaves the source file alone. The regular build
 command does not apply this experiment.
+
+## Win32 widgets
+
+From the SDK folder run the following in PowerShell.
+
+```powershell
+$rb = (Resolve-Path .\bin\rabbitblood.exe).Path
+Push-Location .\examples\widgets
+& $rb build --release -o Goals.exe
+.\Goals.exe
+Pop-Location
+```
+
+The tracker uses a Unicode label, button, checkbox, numeric edit, combo box
+and progress bar. The Blood example declares the Win32 adapter as an extern
+service. Control kinds 1–6 follow the order above. Use distinct IDs 200–65534
+and call the API from the thread that opened the panel. The event loop returns
+a control ID on activation, zero on close or a negative value on error.
+The adapter currently supports one fixed-size panel per process.
+
+## Generate a native Python module
+
+Use a trusted package that declares its exported symbols in the manifest.
+With a full Windows x64 CPython 3.11+ installation including libs/python3.lib,
+run the following from the SDK folder. Choose a new directory for each build.
+
+```powershell
+python .\tools\rbpython.py .\src\python rabbit --name physics --out .\pymod
+python -c "import sys; sys.path.insert(0,'pymod'); import physics; print(physics.rb_lerp(2,4,0.25))"
+```
+
+The generator builds a Blood DLL and reads its generated C header. It emits
+and compiles a CPython extension using the bundled native tools. Functions retain
+their exported C names. Keep the .pyd and DLLs together. This is for the standard
+GIL-enabled interpreter. Arguments are positional. Supported C ABI types are
+signed and unsigned fixed-width integers, float, double and immutable byte
+slices as arguments. Results must be numeric scalars. Unsupported signatures
+stop generation before output publication. Calls hold the GIL. The adapter
+does not sandbox native code.

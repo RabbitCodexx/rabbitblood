@@ -25,3 +25,9 @@ The helper builds the native libraries and bridge, tests the staged SDK
 and creates an unsigned local installer. SDK.md contains end-user instructions.
 Do not publish binaries without a separate review of component redistribution
 terms and notices. No SDK libraries or Python runtimes are committed here.
+
+The build also runs generator_checks.py to compile and import a new native
+module from Blood exports. The script uses the bundled compiler, Clang and
+LLD with the active CPython import library. See SDK.md for widget and module
+generation examples. Keep this packaging project on the independent
+windows/native-kit branch. The companion compiler branch is windows/native-sdk.

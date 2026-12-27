@@ -14,20 +14,20 @@ def call(args,wd,expect=0):
  return r
 if __name__=='__main__':
  call([cc,'--version'],work)
- for project in ('hello','gui'):
+ for project in ('hello','gui','widgets'):
     env["BLOOD_DB"]=str(work/("db-"+project))
     wd=work/project
     if not wd.exists():shutil.copytree(kit/'examples'/project,wd)
     (wd/'.git').mkdir(exist_ok=True)
     call([cc,'check'],wd)
     build=call([cc,'build','--release','--opt','3','-o',project+'.exe'],wd)
-    assert (b'counter.main' if project=='gui' else b'hello.main') in build.stdout
+    assert (b'counter.main' if project=='gui' else (project+'.main').encode()) in build.stdout
     if project=='hello':call([cc,'test','--engine','native'],wd)
     exe=wd/(project+'.exe')
     raw=exe.read_bytes()
     pe=int.from_bytes(raw[60:64],'little')
     subsystem=int.from_bytes(raw[pe+92:pe+94],'little')
     print(project,subsystem,flush=True)
-    assert subsystem==(2 if project=='gui' else 3)
+    assert subsystem==(3 if project=='hello' else 2)
     call([exe],wd)
  call([sys.executable,'-B','-S','-c','import rabbitblood as r; assert r.lines(b"a\\n")==1;print(r.lerp(4,8,0.5))'],kit/'python')

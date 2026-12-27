@@ -1,0 +1,76 @@
+namespace widgets
+
+priv extern service Form {
+    fn panel(title: std.ffi.CStr, hidden: i32) -> i32 = "rb_panel";
+    fn add(kind: i32, id: i32, x: i32, y: i32, w: i32, h: i32, title: std.ffi.CStr) -> i32 = "rb_widget";
+    fn option(id: i32, title: std.ffi.CStr) -> i32 = "rb_option";
+    fn text(id: i32, title: std.ffi.CStr) -> i32 = "rb_text";
+    fn value(id: i32) -> i32 = "rb_value";
+    fn progress(id: i32, percent: i32) -> i32 = "rb_progress";
+    fn press(id: i32) -> i32 = "rb_press";
+    fn next() -> i32 = "rb_next";
+    fn close() = "rb_close";
+}
+
+priv fn add(kind: i32, id: i32, x: i32, y: i32, w: i32, h: i32, caption: str) -> bool needs { Form } {
+    provide { std.mem.Arena } {
+        Form.add(kind, id, x, y, w, h, std.ffi.CStr.from_str(caption) ?? return false) == 1
+    }
+}
+
+priv fn status(caption: str) -> bool needs { Form } {
+    provide { std.mem.Arena } {
+        Form.text(202, std.ffi.CStr.from_str(caption) ?? return false) == 1
+    }
+}
+
+priv fn controls() -> bool needs { Form, std.mem.Arena } {
+    if !add(1, 200, 28, 26, 196, 22, "Daily goal") || !add(1, 201, 248, 26, 196, 22, "Step size") { return false }
+    if !add(4, 203, 28, 50, 196, 27, "50") || !add(5, 204, 248, 50, 204, 120, "") { return false }
+    for label in ["One", "Five", "Ten"] {
+        if Form.option(204, std.ffi.CStr.from_str(label) ?? return false) == 0 { return false }
+    }
+    add(3, 205, 28, 95, 380, 25, "Double each step")
+        && add(1, 202, 28, 149, 424, 23, "Ready · 0 of 50")
+        && add(6, 206, 28, 178, 424, 18, "")
+        && add(2, 207, 28, 239, 260, 42, "Add progress")
+        && add(2, 208, 300, 239, 152, 42, "Reset")
+}
+
+pub fn main() -> u8 {
+    provide { Form, std.sys.SystemEnv, std.mem.Arena } {
+        let smoke = (std.sys.Env.var("RB_GUI_SMOKE") ?? "") == "1"
+        let title = std.ffi.CStr.from_str("RabbitBlood  /  Goal tracker") ?? return 1
+        if Form.panel(title, if smoke { 1 } else { 0 }) == 0 { return 2 }
+        defer Form.close()
+        if !controls() { return 3 }
+        if smoke {
+            if Form.value(203) != 50 || Form.value(204) != 0 || Form.value(205) != 0 { return 4 }
+            if Form.value(999) != -1 || Form.progress(206, 101) != 0 || add(2, 207, 1, 1, 1, 1, "duplicate") { return 5 }
+            if Form.press(205) == 0 { return 6 }
+        }
+        let done = 0i32
+        loop {
+            let event = Form.next()
+            if event <= 0 { return if event == 0 && !smoke { 0 } else { 7 } }
+            let goal = Form.value(203)
+            if goal <= 0 {
+                if !status("Enter a positive goal.") || smoke { return 8 }
+                continue
+            }
+            let choice = Form.value(204)
+            let step = if choice == 2 { 10i32 } else if choice == 1 { 5i32 } else { 1i32 }
+            if Form.value(205) == 1 { step *= 2 }
+            if event == 207 { done += step }
+            if event == 208 { done = 0 }
+            if done > goal { done = goal }
+            if !status("Progress · $done of $goal") || Form.progress(206, done * 100 / goal) == 0 { return 9 }
+            if smoke {
+                if event == 205 && step == 2 && Form.press(207) == 1 { continue }
+                if event == 207 && done == 2 && Form.value(206) == 4 && Form.press(208) == 1 { continue }
+                if event == 208 && Form.value(206) == 0 { return 0 }
+                return 10
+            }
+        }
+    }
+}

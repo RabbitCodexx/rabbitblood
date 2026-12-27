@@ -1,0 +1,8 @@
+Package {
+    name: "widgets"
+    entry: "widgets.main"
+    ffi: Ffi {
+        symbols: ["rb_*"]
+        windows: Link { libs: ["rbwin", "user32", "gdi32", "comctl32"] }
+    }
+}

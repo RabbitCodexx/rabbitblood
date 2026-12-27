@@ -10,7 +10,7 @@ $python=(Get-Command python.exe).Source
 $py=Split-Path $python
 $null=Get-Command cl.exe,lib.exe
 Copy-Item -LiteralPath "$PSScriptRoot/sources" -Destination "$Build/" -Recurse
-foreach($f in 'pack.py','setup.cpp','Stage.ps1','smoke.py','python_checks.py'){Copy-Item -LiteralPath "$PSScriptRoot/$f" -Destination "$Build/"}
+foreach($f in 'pack.py','rbpython.py','generator_checks.py','setup.cpp','Stage.ps1','smoke.py','python_checks.py'){Copy-Item -LiteralPath "$PSScriptRoot/$f" -Destination "$Build/"}
 $env:BLOOD_DB="$Build/python-db"
 $env:BLOOD_CACHE_DIR="$Build/python-cache"
 $env:BLOOD_STD_STORE="$Compiler/std-store"
@@ -21,6 +21,8 @@ cl.exe /nologo /O2 /MD /c rbwin.c
 if($LASTEXITCODE){throw 'Win32 build failed'}
 lib.exe /nologo /OUT:rbwin.lib rbwin.obj
 if($LASTEXITCODE){throw 'Win32 archive failed'}
+cl.exe /nologo /O2 /MD /I"$py/include" /c rbpython.c
+if($LASTEXITCODE){throw 'CPython adapter build failed'}
 Set-Location "$Build/sources/python"
 & "$Compiler/blood.exe" build rabbit --release --emit cdylib --emit-header rabbit.h -o rabbit.dll
 if($LASTEXITCODE){throw 'Blood DLL build failed'}
@@ -36,5 +38,7 @@ Copy-Item -LiteralPath "$Build/sources/mix.blood" -Destination "$kit/examples/"
 if($LASTEXITCODE){throw 'SDK verification failed'}
 & $python -B -S python_checks.py $kit
 if($LASTEXITCODE){throw 'CPython checks failed'}
+& $python -B generator_checks.py $kit
+if($LASTEXITCODE){throw 'Automatic module generation failed'}
 & $python -B pack.py $kit "$Build/RabbitBlood-Setup-x64.exe"
 if($LASTEXITCODE){throw 'Packaging failed'}
