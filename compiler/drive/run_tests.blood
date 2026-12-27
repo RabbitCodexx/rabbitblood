@@ -83,7 +83,7 @@ test "blood run: verb spec, help tiers, and CLI parsing" {
 
     // Bare `blood run` defaults to dev=true, empty entry, empty args.
     match rt_parse(["run"])?.cmd {
-        Command.Run { target_entry, dev, symbols, target, args } => {
+        Command.Run { target_entry, dev, symbols, target, args, .. } => {
             assert target_entry == "" && dev && !symbols && target == "" && args.len() == 0u64
         }
         _ => assert false
@@ -91,7 +91,7 @@ test "blood run: verb spec, help tiers, and CLI parsing" {
 
     // Named entry, `--release`, `--symbols`, `--target`.
     match rt_parse(["run", "--release", "--symbols", "--target", "x86_64-unknown-linux-gnu", "app.main"])?.cmd {
-        Command.Run { target_entry, dev, symbols, target, args } => {
+        Command.Run { target_entry, dev, symbols, target, args, .. } => {
             assert target_entry == "app.main" && !dev && symbols && target == "x86_64-unknown-linux-gnu" && args.len() == 0u64
         }
         _ => assert false
@@ -134,7 +134,7 @@ test "blood run: verb spec, help tiers, and CLI parsing" {
     let shebang = rt_parse(["script.blood", "a", "--json", "-h", "--version"])?
     assert shebang.verb == "run" && shebang.format is blood.diag.RenderFormat.Compact
     match shebang.cmd {
-        Command.Run { target_entry, dev, symbols, target, args } => {
+        Command.Run { target_entry, dev, symbols, target, args, .. } => {
             assert target_entry == "script.blood" && dev && !symbols && target == ""
             assert args == ["a", "--json", "-h", "--version"]
         }
@@ -2673,4 +2673,11 @@ test "blood run: standalone script cache binds build env knobs and honors cache-
         }
         assert std.sys.Fs.read_text(audit)?.contains("SUMMARY")
     }
+}
+
+test "RabbitDM requires an explicit release script" {
+    let cmd = rt_parse(["run", "--release", "--rabbitdm", "mix.blood"])?.cmd
+    assert cmd is .Run { rabbitdm: true, dev: false, .. }
+    assert (try rt_parse(["run", "--rabbitdm", "mix.blood"])) is .Err
+    assert (try rt_parse(["run", "--release", "--rabbitdm", "app.main"])) is .Err
 }

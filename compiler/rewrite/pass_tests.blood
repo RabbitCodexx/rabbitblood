@@ -154,3 +154,16 @@ test "leave dependent, potentially aliased, effectful and unchecked loops alone"
         assert (parallel_loops(src) ?? "") == src
     }
 }
+
+test "calibrated grain changes only after pointwise safety checks" {
+    assert lane_grain("f32", 6) == 16384
+    assert lane_grain("f32", 7) == 8192
+    assert lane_grain("f64", 2) == 8192
+    let src = "pub fn mix(mut x: [f32], y: [f32], a: f32) needs { std.tasks.Tasks } { if y.len() != x.len() { return }\nfor i in 0..x.len() { x[i] = x[i] * a + y[i] } }"
+    let out = rabbitdm_loops(src) ?? ""
+    assert out.contains("mut x, 16384,")
+    assert out.contains("rb_lane_part * 16384")
+    assert (rabbitdm_loops(out) ?? "") == out
+    let bad = "pub fn mix(mut x: [f64], y: [f64], a: f64) needs { std.tasks.Tasks } { if y.len() != x.len() { return }\nfor i in 0..x.len() { x[i] = x[i - 1] * a + y[i] } }"
+    assert (rabbitdm_loops(bad) ?? "") == bad
+}

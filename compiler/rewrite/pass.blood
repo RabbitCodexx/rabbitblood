@@ -328,7 +328,7 @@ priv fn lane_len(ts: [blood.LexToken], mut at: u64, name: str) -> bool {
 /// Calls, conversions, reductions, integer arithmetic and index offsets fail closed.
 priv fn lane_rhs(
     ts: [blood.LexToken], mut at: u64, idx: str, dst: str, ty: str, inputs: Vec<str>, scalars: Vec<str>,
-) -> Option<str> {
+) -> Option<(str, u64)> {
     let rhs = ""
     let depth: u64 = 0
     let operand = true
@@ -365,10 +365,17 @@ priv fn lane_rhs(
         }
     }
     if operand || depth != 0 || ops == 0 { return .None }
-    .Some(move rhs)
+    .Some((move rhs, ops))
 }
 
-priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken]) -> Option<SpanEdit> {
+/// Distilled from six RabbitDM utility profiles on Windows x64. Short f32
+/// expressions favor 64 KiB of output per chunk. Heavy f32 work and f64
+/// favor smaller iteration counts. The model never decides eligibility.
+priv fn lane_grain(ty: str, ops: u64) -> u64 {
+    if ty == "f32" && ops <= 6 { 16384 } else { 8192 }
+}
+
+priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> Option<SpanEdit> {
     let at: u64 = 0
     if !lane_take(ts, mut at, "pub") { let _ = lane_take(ts, mut at, "priv") }
     if !lane_take(ts, mut at, "fn") { return .None }
@@ -416,7 +423,9 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken]) -> Option<SpanEdi
     if !lane_take(ts, mut at, "in") || !lane_take(ts, mut at, "0") || !lane_take(ts, mut at, "..")
         || !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{") || !lane_take(ts, mut at, dst)
         || !lane_index(ts, mut at, idx) || !lane_take(ts, mut at, "=") { return .None }
-    let rhs = lane_rhs(ts, mut at, idx, dst, ty, inputs, scalars) ?? return .None
+    let (rhs, ops) = lane_rhs(ts, mut at, idx, dst, ty, inputs, scalars) ?? return .None
+    if tuned && ((ty != "f32" && ty != "f64") || inputs.len() != 1 || ops < 2) { return .None }
+    let grain = if tuned { lane_grain(ty, ops) } else { 32768u64 }
     let _ = lane_take(ts, mut at, ";")
     if !lane_take(ts, mut at, "}") { return .None }
     let lo = ts[begin].span.lo.to_u64()
@@ -424,8 +433,8 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken]) -> Option<SpanEdi
     if !lane_take(ts, mut at, "}") || at != ts.len() { return .None }
     let old = src[lo..hi]
     let out = "if ${dst}.len() < 131072 || std.tasks.Tasks.width() <= 1 {\n        $old\n    } else {\n"
-    out.push("        std.tasks.par_for_chunks_mut(mut $dst, 32768, |rb_lane_part: u64, mut rb_lane_chunk: [$ty]| -> () {\n")
-    if inputs.len() > 0 { out.push("            let rb_lane_base = rb_lane_part * 32768\n") }
+    out.push("        std.tasks.par_for_chunks_mut(mut $dst, $grain, |rb_lane_part: u64, mut rb_lane_chunk: [$ty]| -> () {\n")
+    if inputs.len() > 0 { out.push("            let rb_lane_base = rb_lane_part * $grain\n") }
     out.push("            for rb_lane_j in 0..rb_lane_chunk.len() {\n                rb_lane_chunk[rb_lane_j] = $rhs\n            }\n        })\n    }")
     .Some(SpanEdit { lo: offset + lo, hi: offset + hi, after: move out })
 }
@@ -433,6 +442,15 @@ priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken]) -> Option<SpanEdi
 /// Opt-in source optimization for independent pointwise kernels that already
 /// request Tasks. No additional capability is granted. Reparse before returning.
 pub fn parallel_loops(text: str) -> str fails { Error } {
+    pointwise_loops(text, false)?
+}
+
+/// Apply the calibrated scheduling policy to eligible floating-point loops.
+pub fn rabbitdm_loops(text: str) -> str fails { Error } {
+    pointwise_loops(text, true)?
+}
+
+priv fn pointwise_loops(text: str, tuned: bool) -> str fails { Error } {
     let tree = parse_surface(text)?
     let edits: Vec<SpanEdit> = []
     for item in tree.items {
@@ -444,7 +462,7 @@ pub fn parallel_loops(text: str) -> str fails { Error } {
         // Match exact operator spellings. The parser-only lexer elides punctuation text.
         let toks = try { blood.parse_lex(src)? } catch { blood.Rejected { .. } => fail syntax_error() }
         let n = non_end_len(toks.view_of())
-        if lane_edit(src, lo, toks.view_of()[0..n]) is .Some(edit) { edits.push(edit) }
+        if lane_edit(src, lo, toks.view_of()[0..n], tuned) is .Some(edit) { edits.push(edit) }
     }
     if edits.len() == 0 { return text.clone() }
     let out = apply_span_edits(text, move edits)?

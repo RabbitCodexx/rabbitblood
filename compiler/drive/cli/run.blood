@@ -47,6 +47,7 @@ pub enum RunOptProfile { Dev, Release }
 @derive(Copy, std.Eq)
 pub struct RunBuildMode {
     profile: RunOptProfile = RunOptProfile.Dev
+    rabbitdm: bool = false
     symbols: bool = false
 }
 
@@ -1889,6 +1890,15 @@ priv fn run_script_with(
         Result.Ok { value } => value
         Result.Err { error } => return error
     }
+    // Transform the same bytes used for the cache key and staged compilation.
+    // Parse failures fall through to the ordinary compiler diagnostics.
+    if mode.rabbitdm {
+        if (try std.bytes.to_str(file_bytes.view_of())) is .Ok(text) {
+            if (try blood.rewrite.rabbitdm_loops(text)) is .Ok(out) && out != text && out.len() <= RUN_SCRIPT_MAX_BYTES {
+                file_bytes = std.bytes.of_str(out)
+            }
+        }
+    }
     let effective_target = qv2_target_triple(.Run {
         target_entry: "",
         dev: run_mode_is_dev(mode),
@@ -2006,6 +2016,7 @@ priv fn exec_run(
     mut image: blood.Hash,
     target_entry: str,
     dev: bool,
+    rabbitdm: bool,
     symbols: bool,
     target: str,
     args: Vec<str>,
@@ -2013,6 +2024,7 @@ priv fn exec_run(
 ) -> blood.diag.Rendered needs { std.os.Libc } {
     let mode = RunBuildMode {
         profile: if dev { RunOptProfile.Dev } else { RunOptProfile.Release },
+        rabbitdm,
         symbols,
     }
     if blood.host.has_blood_source_ext(target_entry) {
