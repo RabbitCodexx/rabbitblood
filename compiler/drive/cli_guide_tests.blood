@@ -118,3 +118,22 @@ test "guide: sticky writable base falls through only when absent, and symlinks f
         assert sym.text.contains("symbolic links")
     }
 }
+
+test "guide reads exact codes only from the registered errors card" {
+    provide { std.sys.MemFs } {
+        let exe = "/guide/blood"
+        let index = "/guide/share/guide/topics.tsv"
+        write_guide_file(index, "errors\t1000\tErrors\tDiagnostic reference\n")?
+        write_guide_file("/guide/share/guide/errors.md", "| `type_mismatch` | types differ | supply a matching type |\n| `emit` | failed | inspect output |\n| `bad_row` | partial |\n")?
+        let one = exec_guide_with("type_mismatch", .Compact, .Some(exe.clone()), .None)
+        assert one.code == 0 && one.text.contains("types differ") && one.text.contains("supply a matching type")
+        assert !one.text.contains("inspect output")
+        let short = exec_guide_with("emit", .Json, .Some(exe.clone()), .None)
+        assert short.code == 0 && short.text.contains("inspect output")
+        for id in ["type", "type_mis", "bad_row", "../errors", "a/b", "_", "type_mismatch\n"] {
+            assert exec_guide_with(id, .Compact, .Some(exe.clone()), .None).code == 2
+        }
+        write_guide_file(index, "demo\t500\tDemo\tExample\n")?
+        assert exec_guide_with("type_mismatch", .Compact, .Some(exe), .None).code == 2
+    }
+}

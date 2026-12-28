@@ -1323,7 +1323,8 @@ pub fn cli_usage() -> str {
     out.push("\n")
     out.push("flags: --db DIR · --store-branch NAME · --json · --color WHEN · --no-color · --frozen · --self-profile · -V\n")
     out.push("more:  blood <verb> -h · blood --help-all ($HELP_MORE_VERBS)\n")
-    out.push("New to Blood? Run `blood guide` (language/CLI), `blood guide std` (stdlib cheat sheet), or `blood guide list` (all topics).\n")
+    out.push("New to Blood? Run `blood guide` (language/CLI), `blood guide std` (stdlib), or `blood guide list` (topics).\n")
+    out.push("Windows SDK diagnostics: `blood guide errors` or `blood guide type_mismatch` for one code.\n")
     out
 }
 

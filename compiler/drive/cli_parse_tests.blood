@@ -1371,7 +1371,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         return ["lint", flag.clone()]
     }
     if verb == "rewrite" {
-        if flag == "--list" { return ["rewrite", "--list"] }
+        if flag == "--list" || flag == "--parallel-stdin" { return ["rewrite", flag.clone()] }
         if flag == "--to" { return ["rewrite", "--to", "0.0.24"] }
         if flag == "--from" { return ["rewrite", "--to", "0.0.24", "--from", "0.0.23"] }
         if flag == "--pass" { return ["rewrite", "--pass", "namespace-semicolon"] }
@@ -1463,6 +1463,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         return ["test", flag.clone(), "app.t"]
     }
     if verb == "run" {
+        if flag == "--rabbitdm" { return ["run", "--release", "--rabbitdm", "job.blood"] }
         if flag == "--target" { return ["run", "--target", "x86_64-unknown-linux-gnu"] }
         return ["run", flag.clone()]
     }

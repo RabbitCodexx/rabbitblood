@@ -275,7 +275,7 @@ test "DX1 json parse errors stay machine readable before any store opens" {
 /// as `src/foo.blood`, never as a second `foo.blood`.
 test "a path named inside a member keys under the workspace root above it" {
     let cwd = blood.drive_core.call_cwd() ?? ""
-    let segs: Vec<str> = [seg.clone() for seg in cwd.split("/") if seg != ""]
+    let segs: Vec<str> = [seg.clone() for seg in cwd.replace("\\", "/").split("/") if seg != ""]
     if segs.len() == 0 { return }
     let last = segs[segs.len() - 1].clone()
     assert (cli_climbed_rel("..", "foo.blood") ?? "") == "$last/foo.blood"

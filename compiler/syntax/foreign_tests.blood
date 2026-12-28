@@ -936,3 +936,35 @@ test "foreign_syntax: bare `_ = expr` at statement start suggests `let _ = ..`" 
     assert ft_refusals("fn g() { x._ = 1 }").len() == 0
     assert ft_refusals("fn g(x: u64) -> u64 { match x { _ => 1 } }").len() == 0
 }
+
+test "foreign operators, slices and control flow suggest Blood spellings" {
+    assert ft_word("fn f() { 2 ** 3 }").contains("x.pow(y)")
+    assert ft_word("fn f() { if i <> 1 {} }").contains("x != y")
+    assert ft_word("fn f() { ++count }").contains("count += 1")
+    for slice in ["xs[0:2]", "xs[a:b]", "xs[:2]", "xs[1:]"] {
+        assert ft_word("fn f() { $slice }").contains("start..end")
+    }
+    assert ft_word("fn f() { do { x += 1 } while x < 3 }").contains("break")
+    assert ft_word("fn f() { match x { case 1: 0 } }").contains("_ => other")
+    assert ft_word("fn f() { try { f()? } catch (e) { 0 } }").contains("catch {")
+    assert ft_word("async fn f() {}").contains("std.tasks")
+    assert ft_word("fn f() { let f = fn(x) { x } }").contains("closure")
+    assert !ft_word("fn f() { let x: Vec<> = [] }").contains("!=")
+    assert !ft_word("fn f() { 1 + +2 }").contains("increment")
+    assert ft_refusals("fn f(xs: [u8]) { let x = xs[0..2] }").len() == 0
+    assert ft_refusals("fn f(x: i64) -> i64 { --x }").len() == 0
+}
+
+test "foreign syntax replacement examples execute" {
+    let i: u64 = 0
+    loop { i += 1; if !(i < 3) { break } }
+    assert i != 2 && i == 3
+    let x: f64 = 2.0
+    assert x.pow(3.0) == 8.0 && x * x == 4.0
+    let xs: [u64; 3] = [1, 2, 3]
+    let pair = xs[0..2]
+    assert pair.len() == 2 && pair[1] == 2
+    let value = try { ft_may(false)? } catch { ForeignTestBad.Reason => 0, ForeignTestBad.Other => 1 }
+    let arm = match value { 1 => 101u64, _ => 202u64 }
+    assert ft_twice({ n => n }, arm) == 202
+}
