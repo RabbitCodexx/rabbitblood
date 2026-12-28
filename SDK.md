@@ -28,6 +28,21 @@ The list covers checker diagnostics. For parser examples and runtime
 failures see `guide language` and `guide traps`. For the Windows toolchain
 layout and supported installer commands use this README.
 
+## Editor support
+
+Point your editor's language server client at `bin\rabbitblood.exe` with
+the argument `lsp`, using standard input and output. Open the project
+folder containing `package.blood`. Keep the executable and its SDK folders
+together. The server uses the client's negotiated position encoding.
+
+Invoke completion after typing the start of a name, for example `ret` or
+the first letters of a function declared in the same unsaved document.
+Suggestions include keywords and file-level declarations. The server
+does not infer members after a dot or search dependencies for completions.
+Requests return at most 64 suggestions and require a lexable document up
+to 256 KiB. Closing a draft restores errors from disk when the project
+remains open in the server.
+
 ## First program
 
 In PowerShell from the installed folder, run
