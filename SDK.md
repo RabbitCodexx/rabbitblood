@@ -58,19 +58,27 @@ typing `s.ta` inside `fn read<T: Tag>(s: T)` offers `tag`. Ambiguous
 trait names and specialized implementations can produce no suggestions.
 Completion requires lexable input up to 256 KiB and returns up to 64
 items. A dangling dot can trigger a separate in-memory analysis.
-Hover uses checked expression types where the compiler can map a unique
-type to a source span. Some optimized or incomplete expressions have no
-such mapping.
+Hover follows declared types, local aliases and checked initializer
+results. For example, hover over `xs` in `xs[0].latitude` to see the
+parameter type `Vec<Station>`. Hovering over a local initialized from
+`xs[0]` can show its element type. Some lowered, generic or incomplete
+expressions have no unique type at the selected position.
 
 Use **Find All References** on an ordinary function, local binding,
 nominal type or field access. The server searches the active workspace
 and uses open drafts in preference to disk. It omits uncertain matches.
-Generated code, dependencies, pattern shorthand, constructor fields and
-dynamic trait dispatch can be missing. This is a snapshot of one project.
+Explicit field labels in ordinary named struct constructors are indexed.
+Generated code, dependencies, pattern shorthand and dynamic trait dispatch
+can be missing. This is a snapshot of one project.
 
-**Rename Symbol** supports simple workspace functions and local bindings.
-It refuses conflicting names, unresolved uses, invalid drafts and
-unsupported targets. Choose a fresh ASCII identifier of up to 128 bytes.
+**Rename Symbol** supports ordinary workspace functions, constants,
+structs, enums, traits, explicit struct fields and local bindings.
+For example, renaming `count` in `Item { count: 4 }` updates the matching
+field declaration and accesses. Expand shorthand such as `Item { count }`
+first. Local renames can ignore unrelated functions that reuse the same
+name. The server refuses conflicting names, unresolved uses, invalid
+drafts and unsupported targets, including ambiguous same-name occurrences.
+Choose a fresh ASCII identifier of up to 128 bytes.
 Analysis checks the proposed edits together in memory before returning
 a versioned workspace edit. Use an editor supporting `documentChanges`.
 Review the preview before applying, particularly for closed files whose

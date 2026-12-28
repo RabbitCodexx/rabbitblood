@@ -96,7 +96,33 @@ def exercise(exe, root):
     send("textDocument/rename", dict(textDocument=dict(uri=uri),
          position=dict(line=999, character=0), newName="other"), 32)
     ask(33, "fn check(x: Station) -> u64 { x.lati|tude }", "rename", newName="lat")
-    send("shutdown", {}, 34)
+    ask(34, "fn check(xs: Vec<Station>) -> u64 { x|s[0].latitude }", "hover")
+    ask(35, "fn check(x: u64) -> u64 { let |n = x + 1; n }", "hover")
+    ask(36, "fn check(x: u64) -> u64 { let n = if x > 3 { x } else { 2 }; |n }", "hover")
+    ask(37, "fn check() -> u64 { let s = station(); |s.latitude }", "hover")
+    ask(38, "fn check(xs: Vec<Station>) -> u64 { let s = xs[0]; |s.latitude }", "hover")
+    ask(39, "fn check(x: u64) -> u64 { x| + 1 }\nfn other(x: u64) -> u64 { x }",
+        "rename", newName="value")
+    ask(40, "fn check(x: Station) -> u64 { x.lati|tude }", "rename", newName="label")
+    item = "pub struct Item { pub count: u64 }\n"
+    ask(41, item + "fn check(count: u64) -> u64 { Item { count }.co|unt }", "rename", newName="qty")
+    ask(42, item + "fn check() -> u64 { Item { co|unt: 4 }.count }", "rename", newName="qty")
+    ask(43, item + "fn check() -> It|em { Item { count: 4 } }", "rename", newName="Row")
+    ask(44, "pub enum Mode { Hot, Cold }\nfn check() -> Mo|de { Mode.Hot }", "rename", newName="Level")
+    ask(45, "pub const NUMBER: u64 = 1\nfn check() -> u64 { NUM|BER }", "rename", newName="NORTH")
+    ask(46, "fn check<T: Ta|g>(s: T) -> u64 { s.tag() }", "rename", newName="Label")
+    ask(47, item + "fn check() -> u64 { Item { co|unt: 4 }.count }", "references",
+        context=dict(includeDeclaration=True))
+    ask(48, "fn check(x: Station) -> str { x.desc|ribe() }", "definition")
+    ask(49, "fn check(x: Station, xs: Vec<u64>) -> u64 { let _ = x.describe(); xs.le|n() }",
+        "hover")
+    send("textDocument/didChange", dict(textDocument=dict(uri=peer.as_uri(), version=9),
+         contentChanges=[dict(text=lib.replace("Station.describe", "Station.caption"))]))
+    ask(50, "fn check(x: Station) -> str { x.desc|ribe() }", "definition")
+    ask(51, "fn check(x: Station) -> str { x.cap|tion() }", "definition")
+    send("textDocument/didClose", dict(textDocument=dict(uri=peer.as_uri())))
+    ask(52, "fn check(x: Station) -> str { x.desc|ribe() }", "definition")
+    send("shutdown", {}, 53)
     send("exit", {})
 
     env = {k: v for k, v in os.environ.items() if k.upper() in
@@ -114,14 +140,14 @@ def exercise(exe, root):
             raise ValueError("Malformed language server frame")
         msg = json.loads(wire.read(int(size)))
         if "id" in msg:
-            if msg["id"] in {18, 19, 21, 23, 32, 33}:
+            if msg["id"] in {18, 19, 21, 23, 32, 40, 41}:
                 assert msg["error"]["code"] == -32602 and msg["id"] not in replies, msg
                 replies[msg["id"]] = None
                 continue
             if "error" in msg or msg["id"] in replies:
                 raise ValueError(msg)
             replies[msg["id"]] = msg["result"]
-    assert set(replies) == set(range(1, 35))
+    assert set(replies) == set(range(1, 54))
     assert replies[1]["capabilities"]["referencesProvider"]
     assert replies[1]["capabilities"]["renameProvider"]
     assert replies[1]["capabilities"]["completionProvider"]["triggerCharacters"] == ["."]
@@ -150,6 +176,18 @@ def exercise(exe, root):
             assert len(change["edits"]) == count
             assert all(e["newText"] == "readTemp" for e in change["edits"])
     assert len(replies[20]["documentChanges"][0]["edits"]) == 3
+    for request, counts in [(33, [1, 3]), (39, [2]), (42, [3]), (43, [3]),
+                            (44, [3]), (45, [2]), (46, [1, 2])]:
+        assert sorted(len(c["edits"]) for c in replies[request]["documentChanges"]) == counts, request
+    assert len(replies[47]) == 3
+    for request in [48, 51, 52]:
+        assert replies[request]["uri"].lower() == peer.as_uri().lower()
+        assert replies[request]["range"]["start"]["line"] == 3
+    assert "len" in replies[49]["contents"]["value"]
+    assert replies[50] is None
+    for request, spelling in [(34, "Vec<Station>"), (35, "u64"), (36, "u64"),
+                              (37, "Station"), (38, "Station")]:
+        assert spelling in replies[request]["contents"]["value"], (request, replies[request])
     for request, spelling in [(26, "u64"), (27, "bool"), (28, "str")]:
         assert f"\n{spelling}\n" in replies[request]["contents"]["value"]
     assert peer.read_bytes() == lib.encode() and main.read_bytes() == b"namespace app\n"
