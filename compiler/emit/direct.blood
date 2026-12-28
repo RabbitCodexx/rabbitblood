@@ -293,7 +293,7 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
         let entries = Map.into_entries(move drained)
         for entry in move entries {
             let (sym, def) = move entry
-            glue[compiler.shard_index(sym, EMIT_GLUE_SHARD_COUNT).to_u64()].push(move def)
+            glue[compiler.shard_index(sym, direct_glue_count(plan.target)).to_u64()].push(move def)
         }
         emit_sort_glue_buckets(mut glue, total_defs, inp.workers)
     }

@@ -642,6 +642,118 @@ priv fn lsp_hydrate_std_dots_with(
     true
 }
 
+/// A sealed library cannot introduce a companion on a workspace type.
+/// For a known nominal receiver the resolver considers traits only when
+/// the visible companion tier is empty. Prove this for every open site
+/// before bypassing library hydration. Never reuse a previous edit's rows.
+priv fn lsp_probe_companions(
+    mut read: K2Read, rows: Vec<u64>, upstream: Set<str>,
+    collect: bool, mut pending: Vec<(u64, str)>,
+) -> bool {
+    let ix = k2_take_or_build_dot_index(mut read)
+    let found = false
+    for row in rows {
+        let d = read.defs[row]
+        if !d.open.any({ o => o is .DotCall }) { continue }
+        let ctx = k2_prepare_def_ctx(read.defs, read.by_id, read.by_stem, row)
+        if ctx.pinned_dots.len() != 0 { return false }
+        for site in ctx.dot_exprs {
+            let e = site.0.to_u64()
+            if e >= d.def.exprs.len() || site.1 == "to_owned" { return false }
+            let .Call { args, has_member: false, .. } = d.def.exprs[e] else { return false }
+            if args.len() == 0 { return false }
+            let arg = args[0].value.id
+            if arg >= d.def.exprs.len() || arg >= ctx.local_binds.len() { return false }
+            // The dot resolver follows an inferred let to its value.
+            // Admit one hop only, applying the direct receiver proof
+            // to that value. Still evaluate the original lexical use.
+            let source = if d.def.exprs[arg] is .Local
+                && ctx.local_binds[arg] is .Let { expr }
+                && k2_has_open_flag(ctx.open_flags, expr, K2_OPEN_LET) {
+                if expr >= d.def.exprs.len() { return false }
+                let .Let { value, .. } = d.def.exprs[expr] else { return false }
+                if value.id >= d.def.exprs.len() || d.def.exprs[value.id] is .Local { return false }
+                value.id
+            } else { arg }
+            let known = match d.def.exprs[source] {
+                .Param | .StructInit => true
+                // A direct call with a bound callee cannot change its
+                // target when more method candidates are loaded. Only
+                // accept a concrete, non-generic return signature.
+                .Call { has_member: false, .. } => {
+                    let callee = lsp_expr_slot_id(d, d.def.exprs[source]) ?? return false
+                    let ri = read.by_id.get_cloned(callee) ?? return false
+                    ri < read.defs.len() && read.defs[ri].loaded
+                        && read.defs[ri].def.kind is .Fn { func } && func.type_params.len() == 0
+                }
+                .Local => match ctx.local_binds[arg] {
+                    .Typed => true
+                    .Let { expr } => !k2_has_open_flag(ctx.open_flags, expr, K2_OPEN_LET)
+                    _ => false
+                }
+                _ => false
+            }
+            if !known { return false }
+            let val = k2_expr_val(read.defs, read.by_id, mut ix, mut ctx, arg, 0)
+            let .Nominal { id, .. } = k2_val_to_head(read.defs, read.by_id, row, val) else { return false }
+            let target = read.by_id.get_cloned(id) ?? return false
+            if target >= read.defs.len() { return false }
+            if collect && upstream.contains_str(read.defs[target].name.pkg) {
+                pending.push((target, site.1.clone()))
+                continue
+            }
+            let candidates: Vec<K2MethodCand> = []
+            k2_append_key_cands(read.defs, ix, ctx, k2_owner_nominal(id), site.1, .CompanionOnly, mut candidates)
+            // The routed call and declaration index can both name the
+            // same row. Distinct targets still require full resolution.
+            if candidates.len() == 0 { return false }
+            let selected = candidates[0].m_row
+            if selected >= read.defs.len() || read.defs[selected].name.pkg != read.defs[target].name.pkg
+                || candidates.any({ c => c.m_row != selected }) { return false }
+            found = true
+        }
+    }
+    if pending.len() > 0 { return true }
+    if found { read.dot_index = .Some(move ix) }
+    found
+}
+
+/// A nominal companion shadows trait dispatch. Fetch entire method
+/// buckets for concrete library receivers at the current fence, then
+/// rebuild the index and repeat the uniqueness proof. Missing origins,
+/// ambiguous targets and unknown receivers take the full resolver path.
+priv fn lsp_exact_companions(
+    mut be: LspBackend, mut owner: blood.store_v2.Session,
+    mut read: K2Read, rows: Vec<u64>, upstream: Set<str>,
+    mut names: Map<blood_core.DefName, u64>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let pending: Vec<(u64, str)> = []
+    if !lsp_probe_companions(mut read, rows, upstream, true, mut pending) { return false }
+    if pending.len() == 0 { return true }
+    if !lsp_ensure_std_cache(mut be) { return false }
+    let .Some(cache) = be.std_cache else { return false }
+    let keys: Vec<blood_core.InputKey> = []
+    let seen = Set.new<(u64, str)>()
+    for site in pending {
+        if !seen.insert(site.clone()) { continue }
+        let orig = lsp_std_nominal_origin(cache.memo.table, read.defs[site.0]) ?? return false
+        let hd = blood.query.as_digest(blood.query.ImplHead.digest(blood.query.ImplHead.from_origin(orig)))
+        keys.push(blood.query.CandidateBucket.key(blood.query.method_bucket(site.1, hd)))
+    }
+    let ids = lsp_fetch_bucket_keys(mut owner, read.pin.stamp().fence, keys) ?? return false
+    let queued = Set.new<u64>()
+    let batch: Vec<u64> = []
+    for id in ids {
+        if lsp_ensure_row_by_id(mut read, id, upstream, mut names, mut queued, mut batch) is .None {
+            if !read.pin.verify() { fail .Source(.Superseded) }
+            return false
+        }
+    }
+    if batch.len() > 0 { k2_load(mut read, batch)? }
+    let unused: Vec<(u64, str)> = []
+    lsp_probe_companions(mut read, rows, upstream, false, mut unused)
+}
+
 /// Rebuilds `be.defs`, `be.defs_by_path`, `be.expr_targets`, `be.snapshots`, and `be.uri_by_rel`
 /// atomically from a freshly prepared `K2Read`. Leaves `be.*` untouched if any `k2_need` or
 /// catalog read fails.
@@ -703,7 +815,7 @@ priv fn lsp_index_from_read(
     }
     if open_members.len() > 0u64 {
         let used_targeted = false
-        if upstream_pkgs.len() > 0u64 {
+        if upstream_pkgs.len() > 0u64 && !lsp_exact_companions(mut be, mut owner, mut read, open_rows, upstream_pkgs, mut name_to_row)? {
             let hydrated = if lsp_ensure_std_cache(mut be) {
                 match be.std_cache {
                     .Some(LspStdCache { memo, nav: .Some(nav) }) => lsp_hydrate_std_dots_with(
@@ -811,6 +923,8 @@ priv fn lsp_index_from_read(
     let idx_defs_by_rel: Map<str, Vec<blood.lsp.IndexedDef>> = Map.new()
     let pkg_by_rel: Map<str, str> = Map.new()
     let type_resolver = lsp_type_resolver_new()
+    let sig_scratch = blood.parse_scratch_new()
+    let signature_sources: Map<u64, str> = Map.new()
 
     for out_idx in 0u64..kept_rows.len() {
         let i = kept_rows[out_idx]
@@ -820,7 +934,16 @@ priv fn lsp_index_from_read(
         let is_open = !is_up && uri_by_rel.contains_str(rel)
         let (sig, doc_text): (str, str) = if d.loaded {
             let source = k2_def_source(read, d)
-            (extract_def_sig_with(source, d.display, d.tag, k2_impl_target(read, d)), d.sidecar.docs.clone())
+            // A non-impl signature is a pure function of its exact source,
+            // display name and kind. Impls also depend on a resolved target.
+            let reuse = out_idx < be.defs.len() && be.defs[out_idx].display == d.display
+                && be.defs[out_idx].tag == d.tag && d.tag != "impl"
+                && be.signature_sources.get_view(out_idx) is .Some(old) && old == source
+            let sig = if reuse { be.defs[out_idx].sig.clone() } else {
+                extract_def_sig_with_scratch(source, d.display, d.tag, k2_impl_target(read, d), mut sig_scratch)
+            }
+            if !is_up && d.tag != "impl" { signature_sources.insert(out_idx, source.clone()) }
+            (sig, d.sidecar.docs.clone())
         } else {
             (d.display.clone(), "")
         }
@@ -944,11 +1067,59 @@ priv fn lsp_index_from_read(
     }
 
     if !read.pin.verify() { fail .Source(.Superseded) }
+    let semantic = lsp_semantic_index(mut read, kept_rows, defs, uri_by_rel, be.inspect_workspace)
+    semantic.packages = move pkg_by_rel
+    // The cached rows use numeric definition indices. Key them by exact
+    // order, visibility, identity and source-relative coordinates. Ordinary
+    // function bodies are deliberately absent from this declaration cache.
+    let layout: Vec<str> = []
+    for i in 0u64..kept_rows.len() {
+        let d = read.defs[kept_rows[i]]
+        let info = defs[i]
+        if info.is_upstream_std || !info.has_span {
+            if info.is_upstream_std && lsp_is_type_nav_tag(d.tag) { layout.push("$i:${d.name.pkg}:${d.tag}:${d.private}:${d.display}") }
+            continue
+        }
+        layout.push("$i:${d.name.pkg}:${d.name.ns}:${d.name.label}:${d.tag}:${d.private}:${d.loaded}")
+        layout.push(info.path.clone())
+        if d.loaded && (d.tag == "struct" || (d.tag == "fn" && d.name.label.contains("."))) {
+            layout.push("${info.span.lo}:${info.span.hi}:${d.prefix}")
+            layout.push(k2_def_source(read, d))
+        }
+    }
+    let members = if layout.len() > 0 && layout == be.members.layout {
+        move be.members
+    } else {
+        let next = LspMembers { layout: move layout }
+        lsp_fill_members(mut next, read, kept_rows, defs, type_resolver)
+        move next
+    }
+    members.resolver = move type_resolver
+    be.members = move members
+    be.semantic = move semantic
     be.defs = defs
+    be.signature_sources = move signature_sources
     be.defs_by_path = defs_by_path
     be.expr_targets = expr_targets_by_def
     be.snapshots = next_snapshots
     be.nav_by_uri = next_nav_by_uri
     be.uri_by_rel = uri_by_rel.clone()
     be.has_indexed = true
+}
+
+priv fn lsp_fill_members(mut members: LspMembers, read: K2Read, kept_rows: Vec<u64>, defs: Vec<LspDefInfo>, type_resolver: LspTypeResolver) {
+    for i in 0u64..kept_rows.len() {
+        let d = read.defs[kept_rows[i]]
+        if !defs[i].has_span || defs[i].is_upstream_std || !d.loaded { continue }
+        let origin = LspNavOrigin { rel: defs[i].path.clone(), pkg: d.name.pkg.clone() }
+        if d.tag == "struct" {
+            lsp_collect_fields(mut members, type_resolver, origin, d.name.ns, i, defs[i], k2_def_source(read, d), d.prefix.to_u64())
+        }
+        if d.tag == "fn" && d.name.label.contains(".") && !d.private {
+            lsp_collect_method(mut members, type_resolver, origin, d.name.ns, i, k2_def_source(read, d))
+        }
+        if !d.private && (d.tag == "fn" || d.tag == "struct" || d.tag == "enum" || d.tag == "const") && !d.name.label.contains(".") {
+            members.names.push_entry<str, u64>("${d.name.pkg}\n${d.name.ns}", i)
+        }
+    }
 }

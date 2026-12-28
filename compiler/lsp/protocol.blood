@@ -18,16 +18,11 @@ pub const ERR_PARSE_ERROR: i32 = -32700i32
 pub const ERR_INVALID_REQUEST: i32 = -32600i32
 pub const ERR_METHOD_NOT_FOUND: i32 = -32601i32
 pub const ERR_INVALID_PARAMS: i32 = -32602i32
-pub const ERR_INTERNAL_ERROR: i32 = -32603i32
 pub const ERR_SERVER_NOT_INITIALIZED: i32 = -32002i32
-pub const ERR_REQUEST_FAILED: i32 = -32803i32
-pub const ERR_CONTENT_MODIFIED: i32 = -32801i32
 pub const ERR_REQUEST_CANCELLED: i32 = -32800i32
 
 /// LSP `TextDocumentSyncKind` values.
-pub const SYNC_NONE: u32 = 0u32
 pub const SYNC_FULL: u32 = 1u32
-pub const SYNC_INCREMENTAL: u32 = 2u32
 
 /// LSP `DiagnosticSeverity` values.
 pub const DIAG_ERROR: u32 = 1u32
@@ -229,6 +224,21 @@ pub struct TextDocumentSyncOptions {
     @std.Json(omit_empty: true) save: Option<SaveOptions> = .None,
 }
 
+/// Completion items contain their final labels and require no resolve request.
+@derive(std.Json, std.Eq)
+pub struct CompletionOptions {
+    @std.Json(rename_all: "camelCase") resolve_provider: bool = false,
+    trigger_characters: Vec<str> = ["."],
+}
+
+/// LSP CompletionItem. The client inserts the label as plain text.
+@derive(std.Json, std.Eq)
+pub struct CompletionItem {
+    label: str,
+    kind: u32,
+    @std.Json(omit_empty: true) detail: str = "",
+}
+
 /// Capabilities advertised by `blood lsp`.
 @derive(std.Json, std.Eq)
 pub struct ServerCapabilities {
@@ -236,6 +246,9 @@ pub struct ServerCapabilities {
     text_document_sync: TextDocumentSyncOptions,
     hover_provider: bool,
     definition_provider: bool,
+    references_provider: bool = true,
+    rename_provider: bool = true,
+    completion_provider: CompletionOptions = CompletionOptions {},
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
     folding_range_provider: bool,
@@ -308,6 +321,49 @@ pub struct DidSaveTextDocumentParams {
 pub struct TextDocumentPositionParams {
     @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,
     position: Position,
+}
+
+@derive(std.Json, Copy)
+priv struct ReferenceContext {
+    @std.Json(rename: "includeDeclaration") include_declaration: bool,
+}
+
+@derive(std.Json)
+priv struct ReferenceParams {
+    @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,
+    position: Position,
+    context: ReferenceContext,
+}
+
+@derive(std.Json)
+priv struct RenameParams {
+    @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,
+    position: Position,
+    @std.Json(rename: "newName") new_name: str,
+}
+
+/// An unopened document has a JSON null version, as required by LSP.
+@derive(std.Json)
+pub struct EditDocument {
+    pub uri: str,
+    pub version: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct RenameEdit {
+    pub range: Range,
+    @std.Json(rename: "newText") pub new_text: str,
+}
+
+@derive(std.Json)
+pub struct RenameDocument {
+    @std.Json(rename: "textDocument") pub text_document: EditDocument,
+    pub edits: Vec<RenameEdit>,
+}
+
+@derive(std.Json)
+pub struct RenameWorkspace {
+    @std.Json(rename: "documentChanges") pub document_changes: Vec<RenameDocument>,
 }
 
 /// Parameters of `textDocument/documentSymbol`.

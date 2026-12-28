@@ -196,13 +196,6 @@ pub struct ClosestPoints {
 }
 
 @inline
-priv fn clamp01_f64(x: f64) -> f64 {
-    if x < 0.0 { return 0.0 }
-    if x > 1.0 { return 1.0 }
-    x
-}
-
-@inline
 priv fn seg_eval_f64(p0: Vec3, p1: Vec3, dx: f64, dy: f64, dz: f64, u: f64) -> Vec3 {
     if u == 0.0 { return p0 }
     if u == 1.0 { return p1 }
@@ -247,11 +240,11 @@ pub fn closest_seg_seg(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> ClosestPoints 
     if a == 0.0 && e == 0.0 {
         return ClosestPoints { point_a: a0, point_b: b0, s: 0.0, t: 0.0 }
     } else if a == 0.0 {
-        t = clamp01_f64(f / e)
+        t = std.f64.clamp(f / e, 0.0, 1.0)
     } else {
         let c = d1x * rx + d1y * ry + d1z * rz
         if e == 0.0 {
-            s = clamp01_f64(-c / a)
+            s = std.f64.clamp(-c / a, 0.0, 1.0)
         } else {
             let b = d1x * d2x + d1y * d2y + d1z * d2z
             let nx = d1y * d2z - d1z * d2y
@@ -262,15 +255,15 @@ pub fn closest_seg_seg(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> ClosestPoints 
                 let ux = ny * d2z - nz * d2y
                 let uy = nz * d2x - nx * d2z
                 let uz = nx * d2y - ny * d2x
-                s = clamp01_f64((ux * rx + uy * ry + uz * rz) / denom)
+                s = std.f64.clamp((ux * rx + uy * ry + uz * rz) / denom, 0.0, 1.0)
             }
             t = (b * s + f) / e
             if t < 0.0 {
                 t = 0.0
-                s = clamp01_f64(-c / a)
+                s = std.f64.clamp(-c / a, 0.0, 1.0)
             } else if t > 1.0 {
                 t = 1.0
-                s = clamp01_f64((b - c) / a)
+                s = std.f64.clamp((b - c) / a, 0.0, 1.0)
             }
         }
     }
@@ -280,4 +273,33 @@ pub fn closest_seg_seg(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> ClosestPoints 
         s: s.to_f32()
         t: t.to_f32()
     }
+}
+
+/// Pack closed-box point tests into bits, low bit first within each byte.
+/// The final byte has zero padding. Mismatched axes or insufficient space
+/// return false before any write. Extra output bytes are preserved.
+pub fn Aabb.contains_mask(b: Aabb, x: [f32], y: [f32], z: [f32], mut mask: [u8]) -> bool {
+    let n = x.len()
+    let groups = n / 8
+    let tail = n % 8
+    if y.len() != n || z.len() != n || mask.len() < groups + (if tail == 0 { 0u64 } else { 1u64 }) { return false }
+    for g in 0..groups {
+        let i = g * 8
+        let px = std.simd.f32x8.load_slice(x, i)
+        let in_x = (px >= std.simd.f32x8.splat(b.min.x)) & (px <= std.simd.f32x8.splat(b.max.x))
+        let py = std.simd.f32x8.load_slice(y, i)
+        let in_y = (py >= std.simd.f32x8.splat(b.min.y)) & (py <= std.simd.f32x8.splat(b.max.y))
+        let pz = std.simd.f32x8.load_slice(z, i)
+        let in_z = (pz >= std.simd.f32x8.splat(b.min.z)) & (pz <= std.simd.f32x8.splat(b.max.z))
+        mask[g] = (in_x & in_y & in_z).bitmask().to_u8()
+    }
+    if tail != 0 {
+        let bits: u8 = 0
+        for j in 0..tail {
+            let i = groups * 8 + j
+            if b.contains(Vec3.new(x[i], y[i], z[i])) { bits |= 1u8 << j.to_u8() }
+        }
+        mask[groups] = bits
+    }
+    true
 }

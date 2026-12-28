@@ -56,3 +56,16 @@ let model = math.Transform.from_scale_rotation_translation(
 )
 let clip = proj.mul(view).mul_vec4(model.transform_point3(math.Vec3.X).extend(1.0))
 ```
+
+## Batch operations for games
+
+`m.transform_points3(mut x, mut y, mut z)` applies the same affine transform
+as `m.transform_point3` to parallel coordinate arrays in place. It returns
+false for unequal lengths and leaves all coordinates unchanged.
+
+`box.contains_mask(x, y, z, mut mask)` packs the closed-box test for point
+`i` into bit `i % 8` of byte `i / 8`. Supply one byte for every eight
+points, rounding up. Unused high bits of the last byte are zero and extra
+bytes are untouched. A short output or mismatched coordinate lengths
+returns false without writing. Both routines use eight lanes per full batch
+and handle remaining points individually.

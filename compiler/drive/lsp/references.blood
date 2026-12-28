@@ -1,0 +1,245 @@
+namespace blood.drive;
+
+/// A name alone is never sufficient to select a reference or an edit.
+@derive(Copy, Eq)
+priv enum LspSymbol {
+    Decl(u64)
+    Local(u64)
+    Field { owner: u64, lo: u64 }
+}
+
+priv fn lsp_word_span(t: blood.LexToken) -> blood.lsp.ByteSpan {
+    blood.lsp.ByteSpan.new(t.span.lo.to_u64(), t.span.hi.to_u64())
+}
+
+priv fn lsp_identifier(text: str) -> bool {
+    if text.len() == 0 || text.len() > 128 || text == "_" || text == "main" || text == "Self" { return false }
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9')) { return false }
+    }
+    let ts = try { blood.parse_lex(text)? } catch { blood.Rejected { .. } => return false }
+    ts.len() > 0 && ts[0].kind is .Word && ts[0].text == text
+}
+
+priv fn lsp_symbol_at(be: LspBackend, nav: LspDocNav, ts: Vec<blood.LexToken>, i: u64) -> Option<LspSymbol> {
+    if i >= ts.len() { return .None }
+    let sp = lsp_word_span(ts[i])
+    let rel = nav.origin.rel
+    if be.defs_by_path.get_view_str(rel) is .Some(ds) {
+        for id in ds {
+            let d = be.defs[id]
+            if d.selection_span == sp { return .Some(.Decl(id)) }
+            if d.span.lo > sp.lo || d.span.hi < sp.hi { continue }
+            if be.members.fields.get_view(id) is .Some(fields) {
+                for f in fields {
+                    if f.span == sp { return .Some(.Field { owner: id, lo: sp.lo }) }
+                }
+            }
+        }
+    }
+    if lsp_doc_nav_lookup(nav, sp.lo) is .Some(hit) && hit.span == sp {
+        match hit.target {
+            .Local { span } => return .Some(.Local(span.lo))
+            .Def { def_index } => return .Some(.Decl(def_index))
+        }
+    }
+    for hit in nav.spans {
+        if hit.target is .Local { span } && span == sp { return .Some(.Local(sp.lo)) }
+    }
+    if i + 2 < ts.len() && ts[i + 1].text == ":"
+        && nav.initializers.get_view(ts[i + 2].span.lo.to_u64()) is .Some(init)
+        && !init.2 && init.1 == ts[i].text && be.members.fields.get_view(init.0) is .Some(fields) {
+        for f in fields {
+            if f.name == init.1 { return .Some(.Field { owner: init.0, lo: f.span.lo }) }
+        }
+    }
+    if i > 0 && ts[i - 1].text == "." {
+        if lsp_member_receiver(be, nav, ts, i - 1) is .Some(recv) {
+            for f in lsp_fields_for(be, nav, recv) {
+                if f.name == ts[i].text { return .Some(.Field { owner: recv.owner, lo: f.span.lo }) }
+            }
+        }
+    }
+    // A call span may include its arguments. Only the head of that
+    // expression (possibly qualified) can refer to its resolved slot.
+    let file = be.semantic.files.get_view_str(rel) ?? return .None
+    let head = i
+    while head >= 2 && ts[head - 1].text == "." { head -= 2 }
+    for link in file.links {
+        if link.0.hi < sp.hi || (link.0.lo != sp.lo && link.0.lo != ts[head].span.lo.to_u64()) { continue }
+        if link.1 < be.defs.len() && be.defs[link.1].name == ts[i].text { return .Some(.Decl(link.1)) }
+    }
+    .None
+}
+
+priv fn lsp_is_declaration(be: LspBackend, sym: LspSymbol, rel: str, lo: u64) -> bool {
+    match sym {
+        .Local(pos) => lo == pos
+        .Field { owner, lo: pos } => be.defs[owner].path == rel && lo == pos
+        .Decl(id) => be.defs[id].path == rel && lo == be.defs[id].selection_span.lo
+    }
+}
+
+priv fn lsp_reference_text(be: LspBackend, rel: str, uri: str) -> Option<str> needs { std.os.Libc } {
+    if be.open_docs.get_view_str(uri) is .Some(doc) { return .Some(doc.text.clone()) }
+    if blood.drive_core.pkg_external_dir(rel) { return .None }
+    let .Bytes { bytes } = checkout_read_under(be.cfg.root, rel, .None) else { return .None }
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// Validate simultaneous edits against the complete workspace without
+/// installing a speculative snapshot in the client's navigation index.
+priv fn lsp_validate_rename(be: LspBackend, drafts: Vec<blood.lsp.OpenDoc>) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let probe = lsp_backend_new(be.cfg.clone())
+    defer lsp_backend_close(mut probe)
+    probe.open_docs = be.open_docs.clone()
+    probe.inspect_workspace = true
+    for draft in drafts { probe.open_docs.insert(draft.uri.clone(), draft.clone()) }
+    let report = lsp_refresh(mut probe)
+    if !probe.semantic.fresh || probe.open_docs.len() != probe.uri_by_rel.len() { return false }
+    let .Diagnostics { batch, .. } = report else { return false }
+    !batch.any({ b => b.diagnostics.any({ diag => (diag.severity ?? 1u32) == 1u32 }) })
+}
+
+/// Renames are conservative. Require a clean, fresh workspace and resolve
+/// every spelling before returning any edits. The server never writes files.
+priv fn lsp_symbol_uses(
+    mut be: LspBackend, doc: blood.lsp.OpenDoc, at: u64, include_decl: bool, new_name: Option<str>,
+) -> blood.lsp.SymbolUseResult needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let rename = new_name is .Some
+    let replacement = new_name ?? ""
+    if rename && !lsp_identifier(replacement) { return .Refused("Choose a non-keyword identifier.") }
+    if doc.text.len() > 1048576 || at > doc.text.len() { return .Refused("Invalid document or position.") }
+    be.inspect_workspace = true
+    let report = lsp_refresh(mut be)
+    be.inspect_workspace = false
+    if !be.semantic.fresh || be.open_docs.len() != be.uri_by_rel.len() {
+        return .Refused("Refresh the project and resolve duplicate or external documents.")
+    }
+    let .Diagnostics { batch, .. } = report else { return .Refused("No current analysis.") }
+    if rename && batch.any({ b => b.diagnostics.any({ diag => (diag.severity ?? 1u32) == 1u32 }) }) {
+        return .Refused("Resolve project errors before renaming.")
+    }
+    let snap = be.snapshots.get_cloned(doc.uri) ?? return .Refused("No indexed document.")
+    if snap.text != doc.text { return .Refused("Document changed.") }
+    let nav = be.nav_by_uri.get_view_str(doc.uri) ?? return .Refused("No current bindings.")
+    let ts = try { blood.parse_lex(doc.text)? } catch { blood.Rejected { .. } => return .Refused("Cannot read the identifier.") }
+    let ix = for k in 0u64..ts.len() {
+        let s = lsp_word_span(ts[k])
+        if s.lo <= at && at <= s.hi && ts[k].kind is .Word | .Context { break k }
+    } else { return .Refused("Select an identifier.") }
+    let sym = lsp_symbol_at(be, nav, ts, ix) ?? return .Refused("Cannot resolve this symbol.")
+    let old = ts[ix].text
+    let local_scope: Option<blood.lsp.ByteSpan> = .None
+    if rename {
+        if old == replacement || !lsp_identifier(old) { return .Refused("Choose a different ordinary identifier.") }
+        if sym is .Decl(id) {
+            let d = be.defs[id]
+            let supported = d.tag == "fn" || d.tag == "struct" || d.tag == "enum" || d.tag == "const" || d.tag == "trait"
+            if !supported || d.name != old || !d.has_span || d.is_upstream_std || blood.drive_core.pkg_external_dir(d.path) {
+                return .Refused("Select an ordinary workspace declaration.")
+            }
+        } else if sym is .Field { owner, .. } {
+            let d = be.defs[owner]
+            if d.tag != "struct" || !d.has_span || d.is_upstream_std || blood.drive_core.pkg_external_dir(d.path) {
+                return .Refused("Select a workspace struct field.")
+            }
+        } else if sym is .Local(pos) {
+            let rows = be.defs_by_path.get_view_str(nav.origin.rel) ?? return .Refused("No binding scope.")
+            for row in rows {
+                let d = be.defs[row]
+                if d.tag == "fn" && d.span.contains(pos) && d.span.contains(lsp_word_span(ts[ix]).lo) {
+                    if local_scope is .Some { return .Refused("Ambiguous binding scope.") }
+                    local_scope = .Some(d.span)
+                }
+            }
+        }
+    }
+    let paths: Vec<str> = [p.clone() for p in be.defs_by_path.keys_view()]
+    paths.sort()
+    let results: Vec<blood.lsp.Location> = []
+    let changes: Vec<blood.lsp.RenameDocument> = []
+    let drafts: Vec<blood.lsp.OpenDoc> = []
+    let declarations = 0u64
+    for path in paths {
+        if blood.drive_core.pkg_external_dir(path) || (sym is .Local && path != nav.origin.rel) { continue }
+        let uri = lsp_uri_for_rel(be, be.uri_by_rel, path) ?? return .Refused("No workspace URI.")
+        let text = lsp_reference_text(be, path, uri) ?? return .Refused("Workspace file unavailable.")
+        if !text.contains(old) && !(rename && text.contains(replacement)) { continue }
+        if text.len() > 1048576 { return .Refused("Source is too large to inspect safely.") }
+        let tokens = try { blood.parse_lex(text)? } catch { blood.Rejected { .. } => return .Refused("A source file cannot be indexed.") }
+        let pkg = be.semantic.packages.get_cloned_str(path) ?? return .Refused("Unknown package.")
+        let local = lsp_build_doc_nav(LspNavOrigin { rel: path.clone(), pkg }, text, be.members.resolver)
+        if local.origin.rel != path { return .Refused("A file has no valid binding index.") }
+        let idx = blood.lsp.LineIndex.build(text)
+        let edits: Vec<blood.lsp.RenameEdit> = []
+        let rewritten = ""
+        let last = 0u64
+        for j in 0u64..tokens.len() {
+            let t = tokens[j]
+            if local_scope is .Some(scope) && !scope.contains(t.span.lo.to_u64()) { continue }
+            if !(t.kind is .Word | .Context) {
+                if rename && t.text.contains(old) && t.text.contains("{") { return .Refused("Check interpolated references first.") }
+                continue
+            }
+            if rename && t.text == replacement { return .Refused("The new name is already used in this scope or workspace.") }
+            if t.text != old { continue }
+            let found = lsp_symbol_at(be, local, tokens, j)
+            // Shorthand is both a field label and a value. Resolve
+            // the label by its constructor and the value lexically.
+            let rewrite = replacement.clone()
+            if sym is .Field { owner, .. } {
+                if local.initializers.get_view(t.span.lo.to_u64()) is .Some(init)
+                    && init.2 && init.0 == owner && init.1 == old {
+                    if !(found is .Some(.Local(_))) { return .Refused("Unresolved shorthand value.") }
+                    found = .Some(sym)
+                    rewrite = "$replacement: $old"
+                } else if found is .Some(.Field { owner: other, .. }) && owner != other {
+                    continue
+                } else if found is .Some(.Local(_)) {
+                    continue
+                }
+            } else if sym is .Local && found is .Some(.Field { .. }) {
+                continue
+            } else if sym is .Local && found == .Some(sym)
+                && local.initializers.get_view(t.span.lo.to_u64()) is .Some(init)
+                && init.2 && init.1 == old {
+                rewrite = "$old: $replacement"
+            }
+            if found != .Some(sym) {
+                if rename { return .Refused("An occurrence is shadowed, ambiguous or unresolved.") }
+                continue
+            }
+            let span = lsp_word_span(t)
+            let declaration = lsp_is_declaration(be, sym, path, span.lo)
+            if declaration { declarations += 1 }
+            if !include_decl && declaration { continue }
+            let range = span.to_range(idx, text, be.encoding)
+            if rename {
+                if text[span.lo..span.hi] != old { return .Refused("Escaped identifiers cannot be renamed.") }
+                rewritten.push(text[last..span.lo])
+                rewritten.push(rewrite)
+                last = span.hi
+                edits.push(blood.lsp.RenameEdit { range, new_text: rewrite.clone() })
+            } else {
+                results.push(blood.lsp.Location { uri: uri.clone(), range })
+            }
+        }
+        if edits.len() > 0 {
+            let version: Option<i64> = match be.open_docs.get_view_str(uri) {
+                .Some(live) => .Some(live.version)
+                .None => .None
+            }
+            rewritten.push(text[last..text.len()])
+            let index = blood.lsp.LineIndex.build(rewritten)
+            drafts.push(blood.lsp.OpenDoc { uri: uri.clone(), language_id: "blood", version: version ?? 0, text: rewritten, index })
+            let ident = blood.lsp.EditDocument { uri, version }
+            changes.push(blood.lsp.RenameDocument { text_document: ident, edits })
+        }
+    }
+    if !rename { return .Locations(results) }
+    if declarations != 1 { return .Refused("No unique writable declaration.") }
+    if !lsp_validate_rename(be, drafts) { return .Refused("The renamed workspace did not pass validation.") }
+    .Edits(blood.lsp.RenameWorkspace { document_changes: changes })
+}

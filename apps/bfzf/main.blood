@@ -1584,7 +1584,11 @@ priv fn filter_chunk(
     let sep: u8 = if o.read0 { 0 } else { '\n' }
     let term_byte: u8 = if o.print0 { 0 } else { '\n' }
     let n: u64 = text.len()
-    let may_par: bool = o.sort && o.threads > 1 && n >= PAR_MIN_BYTES && !(limit is .Some(0u64))
+    // Two workers amortize startup for medium Windows fuzzy top-k queries.
+    // Keep exact searches, unlimited output and large files on the original policy.
+    let medium = std.os.target() is .Windows && !o.exact && n >= 1_572_864u64 && n < PAR_MIN_BYTES
+        && (limit is .Some(k) && k > 0 && k <= 64)
+    let may_par: bool = o.sort && o.threads > 1 && (medium || n >= PAR_MIN_BYTES) && !(limit is .Some(0u64))
     let plan = compile_query_probe(needle, o.mode, sep, text, o.exact,
         if may_par { .Defer } else { .Scan })
     if plan.impossible { return 0u64 }
@@ -1609,8 +1613,10 @@ priv fn filter_chunk(
     let (score_high, count, pos, par_done) = (0i64, 0u64, 0u64, false)
     if may_par {
         let needs_probe: bool = plan.has_any_sk || !std.bytes.is_ascii(needle)
-        let width: u64 = if has_at_least_bytes(text, sep, PAR_MIN_RECORDS) {
-            std.num.min(o.threads, std.tasks.Tasks.width())
+        let min_records = if medium { 16_384u64 } else { PAR_MIN_RECORDS }
+        let workers = if medium { std.num.min(o.threads, 2u64) } else { o.threads }
+        let width: u64 = if has_at_least_bytes(text, sep, min_records) {
+            std.num.min(workers, std.tasks.Tasks.width())
         } else { 1u64 }
         let parts = if width > 1 { split_records(text, sep, width) } else { [] }
         if parts.len() >= 2 {

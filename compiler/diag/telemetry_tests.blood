@@ -4,15 +4,9 @@
 /// and reads the line back.
 namespace blood.diag;
 
-/// POSIX `setenv`: the only way a test points `BLOOD_CALLS` at its own file.
-pub extern service TelEnv {
-    fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
-}
-
+/// Use the driver binding for this host, including the Windows CRT.
 priv fn tel_set(name: str, value: str) {
-    provide { TelEnv } {
-        let _rc: i32 = TelEnv.setenv(name, value, 1)
-    }
+    provide { std.os.Libc } { blood.drive_core.host_setenv(name, value) }
 }
 
 priv fn tel_id() -> blood.emit.BinaryIdentity fails { blood.emit.EmitFault } {
@@ -41,7 +35,7 @@ priv fn tel_bad_src() -> str { "namespace demo;\nfn bad() -> u64 {\n    true\n}\
 
 test "telemetry: a load appends one record naming its verb, exit, wall and counts" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-record")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-record")?
         let calls = "$dir/calls.jsonl"
         let proj = "$dir/proj"
         let db = "$dir/st"
@@ -79,7 +73,7 @@ test "telemetry: a load appends one record naming its verb, exit, wall and count
 
 test "telemetry: BLOOD_CALLS=off appends nothing" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-off")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-off")?
         let calls = "$dir/calls.jsonl"
         let proj = "$dir/proj"
         let db = "$dir/st"
@@ -112,7 +106,7 @@ test "telemetry: BLOOD_CALLS=off appends nothing" {
 
 test "telemetry: a rejected load keeps its record, with the exit code and counts" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-reject")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-reject")?
         let calls = "$dir/calls.jsonl"
         let proj = "$dir/proj"
         let db = "$dir/st"
@@ -176,8 +170,7 @@ priv fn tel_fault_json(faults: Vec<CallTally>) -> str {
 /// rechecked definitions and why the fast path fell back; other commands omit all of them.
 test "telemetry: a query record names rebuilds, seal_hit, rechecked and fallback_reason" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let tmp = tel_get_env("TMPDIR")
-        let dir = std.os.temp_dir(if tmp != "" { tmp } else { "/tmp" }, "b2-call-query-outcome")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-query-outcome")?
         let old_calls = tel_get_env("BLOOD_CALLS")
         defer {
             tel_set("BLOOD_CALLS", if old_calls == "" { "off" } else { old_calls })
@@ -263,7 +256,7 @@ test "telemetry: crashes and timeouts serialize under their own keys beside fail
 /// line a forked store keeps in `<store>/.b2-session`.
 test "telemetry: an empty environment reads the turn from the store's .b2-session" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-session")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-session")?
         let old_calls = tel_get_env("BLOOD_CALLS")
         let old_oc = tel_get_env("OPENCODE_SESSION_ID")
         let old_bs = tel_get_env("BLOOD_SESSION")
@@ -293,7 +286,7 @@ test "telemetry: an empty environment reads the turn from the store's .b2-sessio
 /// `BLOOD_SESSION` names the turn before the store's stamped file does, so an explicit export wins.
 test "telemetry: BLOOD_SESSION names the turn before the store's stamped file" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-session-env")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-session-env")?
         let old_calls = tel_get_env("BLOOD_CALLS")
         let old_oc = tel_get_env("OPENCODE_SESSION_ID")
         let old_bs = tel_get_env("BLOOD_SESSION")
@@ -325,7 +318,7 @@ priv fn tel_get_env(name: str) -> str {
 
 test "telemetry: env array records non-default verifier, cache, and sanitizer flags and omits when default" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-env")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-env")?
         let old_calls = tel_get_env("BLOOD_CALLS")
         let old_v = tel_get_env("BLOOD_VERIFY")
         let old_c = tel_get_env("BLOOD_OBJ_CACHE")
@@ -401,8 +394,7 @@ test "windows diag: call_parent_dir_in handles Windows paths" {
 
 test "telemetry: a refused std-store records std_store_refused" {
     provide { std.os.Libc } {
-        let tmp = tel_get_env("TMPDIR")
-        let dir = std.os.temp_dir(if tmp != "" { tmp } else { "/tmp" }, "b2-call-std-store")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-std-store")?
         let old_calls = tel_get_env("BLOOD_CALLS")
         defer {
             tel_set("BLOOD_CALLS", if old_calls == "" { "off" } else { old_calls })
@@ -419,7 +411,7 @@ test "telemetry: a refused std-store records std_store_refused" {
 
 test "telemetry: env array normalizes full, dirty, off, unknown, and empty BLOOD_VERIFY" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-verify-ssot")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-verify-ssot")?
         let old_calls = tel_get_env("BLOOD_CALLS")
         let old_blood_v = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_VERIFY") } ?? ""
         let old_c = tel_get_env("BLOOD_OBJ_CACHE")
@@ -583,7 +575,7 @@ test "telemetry: CallTelemetry.begin is off by default and requires opt-in" {
                     Option.None => blood.drive_core.host_unsetenv("HOME")
                 }
             }
-            let home = std.os.temp_dir("/tmp", "b2-call-home")?
+            let home = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-home")?
             defer { let _ = try std.os.remove_all(home) }
             tel_set("HOME", home)
             let live = CallTelemetry.begin(["status"], "status", "st", "main", true)
@@ -600,7 +592,7 @@ test "telemetry: call_redact_argv_for redacts direct script args without --" {
 
 test "telemetry: CallTelemetry.begin redacts its own argv for enabled and disabled sinks" {
     provide { std.os.Libc } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-begin-redact")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-begin-redact")?
         let calls = "$dir/calls.jsonl"
         let old_calls = tel_get_env("BLOOD_CALLS")
         defer {
@@ -643,7 +635,7 @@ test "telemetry: call_record_json redacts direct CallRecord argv after --" {
 
 test "telemetry: a recorded run redacts argv after -- in the written record" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-redact")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-redact")?
         let calls = "$dir/calls.jsonl"
         let old_calls = tel_get_env("BLOOD_CALLS")
         defer {
@@ -664,7 +656,7 @@ test "telemetry: a recorded run redacts argv after -- in the written record" {
 
 test "telemetry: call_append creates a 0600 record file" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-mode-fresh")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-mode-fresh")?
         defer { let _ = try std.os.remove_all(dir) }
         let path = "$dir/calls.jsonl"
         call_append(path, "hello\n")
@@ -679,7 +671,7 @@ test "telemetry: call_append creates a 0600 record file" {
 test "telemetry: call_append tightens wider modes and never widens narrower ones" {
     if !telt_posix_modes() { return }
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-mode-tight")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-mode-tight")?
         let p644 = "$dir/w644.jsonl"
         let p755 = "$dir/w755.jsonl"
         let p200 = "$dir/w200.jsonl"
@@ -708,7 +700,7 @@ test "telemetry: call_append tightens wider modes and never widens narrower ones
 test "telemetry: call_append refuses symlinked and dangling records without touching targets" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-symlink")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-symlink")?
         defer { let _ = try std.os.remove_all(dir) }
         let target = "$dir/target.jsonl"
         let link = "$dir/link.jsonl"
@@ -788,7 +780,7 @@ test "telemetry: call_dest_path_ok_in rejects invalid destinations on POSIX and 
 test "telemetry: call_append leaves no lock or directory for trailing separators, dots, or non-regular destinations" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-dest")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-dest")?
         defer { let _ = try std.os.remove_all(dir) }
         let real_dir = "$dir/real"
         let symdir = "$dir/symdir"
@@ -853,7 +845,7 @@ test "telemetry: call_append leaves no lock or directory for trailing separators
 test "telemetry: call_append_capped rotates to .1 and replaces the backup on later rotations" {
     if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-rotate")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-rotate")?
         defer { let _ = try std.os.remove_all(dir) }
         let p = "$dir/cap.jsonl"
         let b1 = "$p.1"
@@ -883,7 +875,7 @@ test "telemetry: call_append_capped rotates to .1 and replaces the backup on lat
 test "telemetry: rotation replaces a symlinked backup without touching its target" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-rotate-symlink")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-rotate-symlink")?
         defer { let _ = try std.os.remove_all(dir) }
         let p = "$dir/calls.jsonl"
         let backup = "$p.1"
@@ -905,7 +897,7 @@ test "telemetry: rotation replaces a symlinked backup without touching its targe
 
 test "telemetry: blocked rotation drops the append instead of growing past the cap" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-rotate-blocked")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-rotate-blocked")?
         defer { let _ = try std.os.remove_all(dir) }
         let b = "$dir/blocked.jsonl"
         let backup = "$b.1"
@@ -919,7 +911,7 @@ test "telemetry: blocked rotation drops the append instead of growing past the c
 
 test "telemetry: call_append_capped rejects an oversized single record without touching file or backup" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-oversize")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-oversize")?
         defer { let _ = try std.os.remove_all(dir) }
         let p = "$dir/capped.jsonl"
         let backup = "$p.1"
@@ -964,7 +956,7 @@ test "telemetry: call_same_file requires matching FileId values" {
 test "telemetry: call_append refuses a symlinked lock file without touching lock target or record" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-lock-symlink")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-lock-symlink")?
         defer { let _ = try std.os.remove_all(dir) }
         let target = "$dir/target.lock"
         let path = "$dir/calls.jsonl"
@@ -989,7 +981,7 @@ test "telemetry: call_append refuses a symlinked lock file without touching lock
 test "telemetry: call_append tightens the sibling lock file mode and keeps the lock file" {
     if !telt_posix_modes() { return }
     provide { std.os.Libc, std.sys.SystemFs } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-lock-mode")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-lock-mode")?
         defer { let _ = try std.os.remove_all(dir) }
         let path = "$dir/calls.jsonl"
         let lock = "$path.lock"
@@ -1004,7 +996,7 @@ test "telemetry: call_append tightens the sibling lock file mode and keeps the l
 test "telemetry: concurrent call_append_capped serializes rotation and near-cap appends" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = std.os.temp_dir("/tmp", "b2-call-conc")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-conc")?
         defer { let _ = try std.os.remove_all(dir) }
         let path = "$dir/calls.jsonl"
         let backup = "$path.1"

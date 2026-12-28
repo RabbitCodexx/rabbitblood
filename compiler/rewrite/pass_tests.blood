@@ -22,6 +22,7 @@ test "Pass registry resolves canonical names and rejects unknown names" {
     assert Pass.from_name("leading-dot") is .Some(.LeadingDot)
     assert Pass.from_name("callable-type") is .Some(.CallableType)
     assert Pass.from_name("attribute-syntax") is .Some(.AttributeSyntax)
+    assert Pass.from_name("drop-batches") is .Some(.DropBatches)
     assert Pass.from_name("namespace-semi") is .None
     assert Pass.from_name("explicit-vis") is .None
     assert Pass.from_name("flip-vis") is .None
@@ -34,6 +35,10 @@ test "Pass registry resolves canonical names and rejects unknown names" {
     assert Pass.LeadingDot.name() == "leading-dot"
     assert Pass.CallableType.name() == "callable-type"
     assert Pass.AttributeSyntax.name() == "attribute-syntax"
+    assert Pass.DropBatches.name() == "drop-batches"
+    assert Pass.DropBatches.is_manifest() && !Pass.DropBatches.needs_resolve()
+    assert !Pass.LeadingDot.is_manifest() && !Pass.AttributeSyntax.is_manifest()
+    assert (try Pass.DropBatches.run("not valid {{{")) is .Err(Error { kind: .Resolve, .. })
     let want = std.text.join([
         "namespace-semicolon",
         "explicit-visibility",
@@ -41,9 +46,10 @@ test "Pass registry resolves canonical names and rejects unknown names" {
         "leading-dot",
         "callable-type",
         "attribute-syntax",
+        "drop-batches",
     ], ", ")
     assert Pass.names() == want
-    assert Pass.all().len() == 6 && !Pass.all().contains(.FlipVisibility)
+    assert Pass.all().len() == 7 && !Pass.all().contains(.FlipVisibility)
 }
 
 test "Pass.NamespaceSemicolon strips trailing semicolons on top-level namespace lines" {
@@ -120,4 +126,108 @@ test "apply_span_edits sorts, rejects invalid or overlapping spans, and splices 
 
     let mid_utf8 = splice("é", [SpanEdit { lo: 1, hi: 1, after: "x" }])
     assert mid_utf8 is .Err(Error { kind: .InvalidSpan, .. })
+}
+
+test "pointwise loops preserve the serial path and are idempotent" {
+    let src = "namespace v\npub fn mix(mut x: [f32], y: [f32], a: f32) needs { std.tasks.Tasks } {\n    if y.len() != x.len() { return }\n    for i in 0..x.len() { x[i] = (x[i] * a) + y[i] }\n}\n"
+    let out = parallel_loops(src) ?? ""
+    assert out.contains("par_for_chunks_mut")
+    assert out.contains("if y.len() != x.len() { return }")
+    assert out.contains("for i in 0..x.len() { x[i] = (x[i] * a) + y[i] }")
+    assert out.contains("y[rb_lane_base + rb_lane_j]")
+    assert (parallel_loops(out) ?? "") == out
+    let mask = "pub fn mask(mut x: [u32], m: u32) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] ^ m } }"
+    assert (parallel_loops(mask) ?? "").contains("par_for_chunks_mut")
+}
+
+test "leave dependent, potentially aliased, effectful and unchecked loops alone" {
+    for body in ["x[i] = x[i - 1] + a", "x[i] = sample(x[i]) + a", "x[i] = x[i] + a; x[0] = a", "a = a + x[i]", "x[i] = x[i] / a"] {
+        let src = "pub fn f(mut x: [f64], a: f64) needs { std.tasks.Tasks } { for i in 0..x.len() { $body } }"
+        assert (parallel_loops(src) ?? "") == src
+    }
+    for src in [
+        "pub fn f(mut x: [f32], y: [f32]) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] + y[i] } }",
+        "pub fn f(mut x: [u32], mut y: [u32]) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] ^ y[i] } }",
+        "pub fn f(mut x: [u32]) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] + 1 } }",
+        "pub fn f(mut x: [f32]) { for i in 0..x.len() { x[i] = x[i] + 1.0 } }",
+    ] {
+        assert (parallel_loops(src) ?? "") == src
+    }
+}
+
+test "calibrated grain changes only after pointwise safety checks" {
+    assert lane_grain("f32", 6) == 16384
+    assert lane_grain("f32", 7) == 8192
+    assert lane_grain("f64", 2) == 8192
+    let src = "pub fn mix(mut x: [f32], y: [f32], a: f32) needs { std.tasks.Tasks } { if y.len() != x.len() { return }\nfor i in 0..x.len() { x[i] = x[i] * a + y[i] } }"
+    let out = rabbitdm_loops(src) ?? ""
+    assert out.contains("mut x, 16384,")
+    assert out.contains("rb_lane_part * 16384")
+    assert (rabbitdm_loops(out) ?? "") == out
+    let bad = "pub fn mix(mut x: [f64], y: [f64], a: f64) needs { std.tasks.Tasks } { if y.len() != x.len() { return }\nfor i in 0..x.len() { x[i] = x[i - 1] * a + y[i] } }"
+    assert (rabbitdm_loops(bad) ?? "") == bad
+}
+
+test "calibrated loops check missing lengths before dispatch and preserve compound assignment order" {
+    let src = "pub fn mix(mut x: [f32], y: [f32], z: [f32], a: f32) needs { std.tasks.Tasks } {\nfor i in 0..x.len() { x[i] -= y[i] * a + z[i] }\n}"
+    let out = rabbitdm_loops(src) ?? ""
+    assert out.contains("y.len() < x.len() || z.len() < x.len() || std.tasks.Tasks.width()")
+    assert out.contains("rb_lane_chunk[rb_lane_j] - (y[rb_lane_base + rb_lane_j] * a + z[rb_lane_base + rb_lane_j])")
+    assert out.contains("for i in 0..x.len() { x[i] -= y[i] * a + z[i] }")
+    assert (rabbitdm_loops(out) ?? "") == out
+    assert (parallel_loops(src) ?? "") == src
+    let unary = "pub fn scale(mut x: [f64], a: f64) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] = x[i] * a + a } }"
+    assert (rabbitdm_loops(unary) ?? "").contains("mut x, 8192,")
+    for body in ["x[i] += y[i - 1] * a", "x[i] *= f(y[i]) + a", "x[i] += y[i] * a; x[i] = a"] {
+        let bad = "pub fn mix(mut x: [f32], y: [f32], a: f32) needs { std.tasks.Tasks } { for i in 0..x.len() { $body } }"
+        assert (rabbitdm_loops(bad) ?? "") == bad
+    }
+}
+
+test "RabbitDM schedules unsigned masks and rejects arithmetic and dependent reads" {
+    for ty in ["u32", "u64"] {
+        let head = "pub fn mask(mut x: [$ty], y: [$ty], a: $ty) needs { std.tasks.Tasks } { for i in 0..x.len() { "
+        let src = "${head}x[i] = (x[i] & a) ^ y[i] } }"
+        let out = rabbitdm_loops(src) ?? ""
+        assert out.contains("y.len() < x.len()")
+        assert out.contains("par_for_chunks_mut")
+        assert out.contains("(rb_lane_chunk[rb_lane_j] & a) ^ y[rb_lane_base + rb_lane_j]")
+        assert (rabbitdm_loops(out) ?? "") == out
+        for op in ["x[i] = x[i] & a", "x[i] = (x[i] + a) ^ y[i]", "x[i] += y[i] & a",
+                   "x[i] = x[i - 1] | (y[i] & a)", "x[i] = f(x[i]) ^ (y[i] & a)"] {
+            let bad = "$head$op } }"
+            assert (rabbitdm_loops(bad) ?? "") == bad
+        }
+    }
+}
+
+test "RabbitDM pure kernels consume complete vectors and retain scalar tails" {
+    for ty in ["f32", "f64", "u32"] {
+        let op = if ty == "u32" { "^" } else { "*" }
+        let src = "pub fn scale(mut x: [$ty], y: [$ty], a: $ty) { for i in 0..x.len() { x[i] = y[i] $op a } }"
+        let out = rabbitdm_loops(src) ?? ""
+        let lanes = if ty == "f64" { 2u64 } else { 4u64 }
+        assert out.contains("std.simd.${ty}x${lanes}.load_slice(y, rb_lane_at)")
+        assert out.contains("y.len() < x.len()")
+        assert out.contains("for i in (rb_lane_count * $lanes)..x.len()")
+        assert !out.contains("std.tasks")
+        assert (rabbitdm_loops(out) ?? "") == out
+        assert (parallel_loops(src) ?? "") == src
+    }
+    let scale = "pub fn scale(mut x: [f32], a: f32) needs { std.tasks.Tasks } { for i in 0..x.len() { x[i] *= a } }"
+    assert (rabbitdm_loops(scale) ?? "").contains("par_for_chunks_mut")
+    for line in ["x[i] = x[i - 1] * a", "x[i] = f(a) * a", "x[i] *= 2.0", "x[i] *= a; x[i] += a"] {
+        let bad = "pub fn bad(mut x: [f32], a: f32) { for i in 0..x.len() { $line } }"
+        assert (rabbitdm_loops(bad) ?? "") == bad
+    }
+}
+
+test "RabbitDM preserves helpers around an eligible loop" {
+    let before = "pub fn format(a: u32) -> u32 { a + 2 }\n"
+    let after = "\npub fn bump(mut a: [u32]) { a[0] += 1 }"
+    let kernel = "pub fn scale(mut x: [f32], y: [f32], a: f32) { for i in 0..x.len() { x[i] = y[i] * a } }"
+    let out = rabbitdm_loops("${before}${kernel}${after}") ?? ""
+    assert out.starts_with(before) && out.ends_with(after)
+    assert out.contains("std.simd.f32x4.load_slice")
+    assert (rabbitdm_loops("${before}${after}") ?? "") == "${before}${after}"
 }

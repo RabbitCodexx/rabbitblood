@@ -12,6 +12,7 @@ priv fn lsp_catalog_user_decls(
     files: [blood.drive_core.ManifestFile],
     upstream_paths: Set<str>,
     upstream_pkgs: Set<str>,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
 ) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
     let paths: Vec<str> = []
     for f in files {
@@ -22,6 +23,7 @@ priv fn lsp_catalog_user_decls(
     qv2_catalog_lazy_collect<V2Decl>(
         cache_dir, slot, digest, paths.view_of(), upstream_pkgs,
         |move d| -> V2Decl { move d },
+        std_backing,
     )
 }
 
@@ -45,15 +47,20 @@ priv fn lsp_single_fault_reply(
 
 priv fn lsp_clear_index(mut be: LspBackend) {
     be.defs = []
+    be.signature_sources = Map.new()
     be.defs_by_path = Map.new()
     be.expr_targets = Map.new()
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.nav_by_uri = Map.new()
+    be.members = LspMembers {}
+    be.semantic = LspSemantic {}
     be.uri_by_rel = Map.new()
     be.has_indexed = false
 }
 
 priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    be.semantic.fresh = false
+    be.clean = false
     lsp_ensure_roots(mut be)
     if be.open_docs.len() == 0u64 {
         lsp_clear_index(mut be)
@@ -90,7 +97,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
 
     let disk = blood.drive_core.system_disk()
-    let found = query_v2_discover_with_overlays(mut disk, be.cfg.root, true, open_rels.view_of())
+    let found = query_v2_discover_with_overlays(mut disk, be.cfg.root, true, open_rels.view_of(), qv2_discover_image(be.cfg.identity, false, qv2_cache_mode()))
     let program = match found {
         .Ok(p) => p
         .Err(why) => {
@@ -207,7 +214,11 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                         restore_ok = checkout_text_load_paths(request.cache_dir, ix.policy, catalog_key, source_files, untouched, mut ce_sites)
                     }
                     if restore_ok && ce_decls.len() == 0u64 {
-                        match lsp_catalog_user_decls(request.cache_dir, ce_sites.reuse_slot, catalog_key, program.files.view_of(), upstream_paths, upstream_pkgs) {
+                        match lsp_catalog_user_decls(
+                            request.cache_dir, ce_sites.reuse_slot, catalog_key,
+                            program.files.view_of(), upstream_paths, upstream_pkgs,
+                            query_std_backing(be.std_lib),
+                        ) {
                             .Some(user_decls) => {
                                 ce_decls = move user_decls
                                 ce_lazy = true
@@ -352,7 +363,9 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     let open_products: Vec<blood_core.Product> = [
         blood.query.member_product(d.id, .Access)
         for d in be.defs
-        if !d.is_upstream_std && uri_by_rel.contains_str(d.path) && (d.id.hi != 0u64 || d.id.lo != 0u64)
+        if !d.is_upstream_std && (uri_by_rel.contains_str(d.path)
+            || (be.inspect_workspace && d.has_span && !blood.drive_core.pkg_external_dir(d.path)))
+            && (d.id.hi != 0u64 || d.id.lo != 0u64)
     ]
     if open_products.len() == 0u64 {
         let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
@@ -396,6 +409,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
     lsp_enrich_implicit_variants(mut be, mut cs, read, uri_by_rel, by_uri)
     blood.query.QuerySession.into_resident(move cs, mut be.resident)
+    be.clean = by_uri.len() == 0
     lsp_build_diag_reply(be.open_docs, by_uri)
 }
 
@@ -518,6 +532,12 @@ priv fn lsp_resolve_definition(
     byte_offset: u64,
 ) -> Option<blood.lsp.Location> needs { std.sys.Fs } {
     let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
+    if snap.text == doc.text && lsp_field_hit(be, doc, byte_offset) is .Some(hit) {
+        let target = be.defs[hit.0].clone()
+        target.selection_span = hit.1.span
+        let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
+        return lsp_def_location_for_doc(be, snap, doc, target, mut cache)
+    }
     let query_off = if snap.text == doc.text {
         byte_offset
     } else {
@@ -568,6 +588,12 @@ priv fn lsp_resolve_hover(
 ) -> Option<blood.lsp.Hover> {
     let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
     let is_live = snap.text == doc.text
+    if is_live && lsp_local_type(be, doc, byte_offset) is .Some(t) {
+        return blood.lsp.build_hover(t.1, "", "", .Some(t.0), snap.line_index, snap.text, be.encoding)
+    }
+    if is_live && lsp_field_hit(be, doc, byte_offset) is .Some(hit) {
+        return blood.lsp.build_hover(hit.1.detail, "", "", .Some(hit.2), snap.line_index, snap.text, be.encoding)
+    }
     let query_off = if is_live {
         byte_offset
     } else {
@@ -593,6 +619,15 @@ priv fn lsp_resolve_hover(
     }
     // Prefer a strictly tighter navigation definition span (such as an explicit type reference,
     // `Self`, trait/impl header, or generic argument), matching `lsp_resolve_definition`.
+    if is_live && lsp_expression_type(be, doc.uri, byte_offset) is .Some(t) {
+        let local = lsp_lookup_nav(be, doc.uri, byte_offset)
+        let encloses_local = local is .Some(h) && h.target is .Local && h.span.len() < t.0.len() && h.span.contains(byte_offset)
+        let tighter = !(expr_hit is .Some(e) && e.0.len() <= t.0.len())
+            && !(nav_hit is .Some(n) && n.0.len() <= t.0.len()) && !encloses_local
+        if tighter {
+            return blood.lsp.build_hover(t.1, "", "", .Some(t.0), snap.line_index, snap.text, be.encoding)
+        }
+    }
     let (span, ti) = match (expr_hit, nav_hit) {
         (.Some((esp, eti)), .Some((nsp, nti))) => if nsp.len() < esp.len() { (nsp, nti) } else { (esp, eti) }
         (.None, .Some(nh)) => nh
@@ -648,7 +683,11 @@ priv fn lsp_backend_handle(
             lsp_refresh(mut be)
         }
         .DidChange { doc } => {
+            // Duplicate full-text notifications still advance the version.
+            // Never suppress an error, a save, or a reference/rename refresh.
+            let same = be.clean && be.semantic.fresh && be.open_docs.get_view_str(doc.uri) is .Some(prev) && prev.text == doc.text
             be.open_docs.insert(doc.uri.clone(), doc)
+            if same { return lsp_build_diag_reply(be.open_docs, Map.new()) }
             lsp_refresh(mut be)
         }
         .DidSave { .. } => lsp_refresh(mut be)
@@ -685,6 +724,13 @@ priv fn lsp_backend_handle(
                 lsp_resolve_definition(be, doc, byte_offset)
             }
             .Definition { id, result, token }
+        }
+        .SymbolUses { id, doc, byte_offset, include_decl, new_name, token } => {
+            let result = lsp_symbol_uses(mut be, doc, byte_offset, include_decl, new_name)
+            .SymbolUses { id, result, token }
+        }
+        .Completion { id, doc, byte_offset, token } => {
+            .Completion { id, result: lsp_complete_live(be, doc, byte_offset), token }
         }
         .DocumentSymbols { id, doc, token } => {
             lsp_ensure_roots(mut be)
@@ -784,4 +830,57 @@ priv fn lsp_run_stdio(move cfg: LspBackendConfig) -> u8 {
             }
         }
     }
+}
+
+/// Complete an identifier at its end in the live buffer, including drafts
+/// which lex but do not yet parse. Never consult disk or another document.
+/// Limit both lexer input and result count on this synchronous request path.
+priv fn lsp_completions(text: str, at: u64) -> Vec<blood.lsp.CompletionItem> {
+    if at == 0 || at > text.len() || text.len() > 262144 { return [] }
+    let tokens = try { blood.parse_lex(text)? } catch { blood.Rejected { .. } => return [] }
+    let prefix = for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.span.hi.to_u64() != at { continue }
+        if !(t.kind is .Word | .Context) { return [] }
+        if i > 0 && tokens[i - 1].text == "." { return [] }
+        break t.text.clone()
+    } else { "" }
+    if prefix == "" { return [] }
+    lsp_complete_tokens(tokens, prefix)
+}
+
+priv fn lsp_complete_tokens(tokens: Vec<blood.LexToken>, prefix: str) -> Vec<blood.lsp.CompletionItem> {
+    let out: Vec<blood.lsp.CompletionItem> = []
+    let seen: Set<str> = Set.new()
+    // CompletionItemKind values from LSP 3.17. Only suggest file-scope
+    // declarations. Member access requires a resolved receiver type.
+    let depth = 0u64
+    for i in 1u64..tokens.len() {
+        let prev = tokens[i - 1].text
+        if prev == "{" { depth += 1; continue }
+        if prev == "}" { if depth > 0 { depth -= 1 }; continue }
+        if depth != 0 { continue }
+        let kind: u32 = match prev {
+            "fn" => 3
+            "struct" => 22
+            "enum" => 13
+            "trait" | "service" => 8
+            "const" => 21
+            _ => continue
+        }
+        let name = tokens[i]
+        if !(name.kind is .Word | .Context) || name.text == prefix || !name.text.starts_with(prefix) { continue }
+        if i + 1 < tokens.len() && tokens[i + 1].text == "." { continue }
+        if seen.insert(name.text.clone()) {
+            out.push(blood.lsp.CompletionItem { label: name.text.clone(), kind })
+            if out.len() == 64 { return out }
+        }
+    }
+    for word in ["assert", "break", "catch", "const", "continue", "else", "enum", "fail", "fails", "fn", "for", "if", "impl", "let", "loop", "match", "move", "mut", "namespace", "needs", "priv", "provide", "pub", "return", "service", "struct", "test", "trait", "try", "type", "view", "while"] {
+        if word != prefix && word.starts_with(prefix) && seen.insert(word.clone()) {
+            out.push(blood.lsp.CompletionItem { label: word.clone(), kind: 14 })
+            if out.len() == 64 { break }
+        }
+    }
+    out
 }

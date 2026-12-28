@@ -32,9 +32,10 @@ pub enum Pass {
     LeadingDot
     CallableType
     AttributeSyntax
+    DropBatches
 }
 
-priv const PASSES: [(Pass, str); 7] = [
+priv const PASSES: [(Pass, str); 8] = [
     (.NamespaceSemicolon, "namespace-semicolon"),
     (.ExplicitVisibility, "explicit-visibility"),
     (.FlipVisibility, "flip-visibility"),
@@ -42,6 +43,7 @@ priv const PASSES: [(Pass, str); 7] = [
     (.LeadingDot, "leading-dot"),
     (.CallableType, "callable-type"),
     (.AttributeSyntax, "attribute-syntax"),
+    (.DropBatches, "drop-batches"),
 ]
 
 /// Look up a built-in pass by its kebab-case CLI name.
@@ -87,18 +89,24 @@ pub fn Pass.needs_resolve(pass: Pass) -> bool {
     pass is .LeadingDot
 }
 
+/// Whether `pass` rewrites `package.blood` manifests using workspace file discovery (and therefore
+/// cannot run standalone via `Pass.run`).
+pub fn Pass.is_manifest(pass: Pass) -> bool {
+    pass is .DropBatches
+}
+
 /// Run a syntax-only built-in rewrite pass on one file's UTF-8 source text.
-/// Fails closed with `Error.Kind.Resolve` (before parsing) when `pass.needs_resolve()`, or
-/// `Error.Kind.Syntax` if the source does not parse cleanly.
+/// Fails closed with `Error.Kind.Resolve` (before parsing) when `pass.needs_resolve()` or
+/// `pass.is_manifest()`, or `Error.Kind.Syntax` if the source does not parse cleanly.
 pub fn Pass.run(pass: Pass, text: str) -> Vec<SpanEdit> fails { Error } {
-    if pass.needs_resolve() { fail resolve_required_error(pass) }
+    if pass.needs_resolve() || pass.is_manifest() { fail resolve_required_error(pass) }
     let tree = parse_surface(text)?
     match pass {
         .NamespaceSemicolon => strip_namespace_semicolons(text, tree)
         .ExplicitVisibility => rewrite_visibility(text, tree, .Explicit)
         .FlipVisibility => rewrite_visibility(text, tree, .Flip)
         .BareMatchVariant => strip_bare_match_variants(text, tree)?
-        .LeadingDot => fail resolve_required_error(pass)
+        .LeadingDot | .DropBatches => fail resolve_required_error(pass)
         .CallableType => rewrite_callable_types(text, tree)?
         .AttributeSyntax => rewrite_attribute_syntax(text, tree)?
     }
@@ -137,7 +145,12 @@ priv fn syntax_error() -> Error {
 }
 
 priv fn resolve_required_error(pass: Pass) -> Error {
-    Error { kind: .Resolve, message: "pass `${pass.name()}` requires workspace resolution and cannot run via Pass.run" }
+    let message = if pass.is_manifest() {
+        "pass `${pass.name()}` is a manifest pass requiring the workspace driver and cannot run via Pass.run"
+    } else {
+        "pass `${pass.name()}` requires workspace resolution and cannot run via Pass.run"
+    }
+    Error { kind: .Resolve, message }
 }
 
 priv fn parse_surface(text: str) -> blood.Surface fails { Error } {
@@ -284,4 +297,228 @@ priv fn strip_namespace_semicolons(text: str, tree: blood.Surface) -> Vec<SpanEd
         push_namespace_semi_edit(text, bytes, scope.span, mut edits)
     }
     edits
+}
+
+/// Restricted pointwise kernel grammar. Use parsed top-level function boundaries
+/// and the compiler lexer. Unsupported constructs fall back to the exact input.
+priv fn lane_take(ts: [blood.LexToken], mut at: u64, word: str) -> bool {
+    if at >= ts.len() || ts[at].text != word { return false }
+    at += 1
+    true
+}
+
+priv fn lane_name(ts: [blood.LexToken], mut at: u64) -> Option<str> {
+    if at >= ts.len() || !(ts[at].kind is .Word) { return .None }
+    let name = ts[at].text.clone()
+    if name.starts_with("rb_lane_") || name == "std" || name == "_" { return .None }
+    at += 1
+    .Some(name)
+}
+
+priv fn lane_index(ts: [blood.LexToken], mut at: u64, idx: str) -> bool {
+    lane_take(ts, mut at, "[") && lane_take(ts, mut at, idx) && lane_take(ts, mut at, "]")
+}
+
+priv fn lane_len(ts: [blood.LexToken], mut at: u64, name: str) -> bool {
+    lane_take(ts, mut at, name) && lane_take(ts, mut at, ".") && lane_take(ts, mut at, "len")
+        && lane_take(ts, mut at, "(") && lane_take(ts, mut at, ")")
+}
+
+/// A single assignment. Every memory access must use the loop index verbatim.
+/// Calls, conversions, reductions, integer arithmetic and index offsets fail closed.
+/// Unsigned words only admit bitwise operators, which cannot overflow.
+priv fn lane_rhs(
+    ts: [blood.LexToken], mut at: u64, idx: str, dst: str, ty: str, inputs: Vec<str>, scalars: Vec<str>, vector: str,
+) -> Option<(str, u64)> {
+    let rhs = ""
+    let depth: u64 = 0
+    let operand = true
+    let ops: u64 = 0
+    while at < ts.len() && ts[at].text != "}" && ts[at].text != ";" {
+        if operand {
+            if lane_take(ts, mut at, "(") { depth += 1; rhs.push("("); continue }
+            if ts[at].kind is .Number {
+                // A literal's inferred type may depend on a scalar subexpression.
+                if vector != "" { return .None }
+                rhs.push(ts[at].text)
+                at += 1
+            } else {
+                let name = lane_name(ts, mut at) ?? return .None
+                if name == dst || inputs.contains(name) {
+                    if !lane_index(ts, mut at, idx) { return .None }
+                    if vector != "" { rhs.push("${vector}.load_slice($name, rb_lane_at)") }
+                    else if name == dst { rhs.push("rb_lane_chunk[rb_lane_j]") }
+                    else { rhs.push("${name}[rb_lane_base + rb_lane_j]") }
+                } else if scalars.contains(name) {
+                    if vector != "" { rhs.push("${vector}.splat($name)") } else { rhs.push(name) }
+                }
+                else { return .None }
+            }
+            operand = false
+        } else if lane_take(ts, mut at, ")") {
+            if depth == 0 { return .None }
+            depth -= 1
+            rhs.push(")")
+        } else {
+            let op = ts[at].text
+            if ty == "f32" || ty == "f64" {
+                if op != "+" && op != "-" && op != "*" { return .None }
+            } else if op != "&" && op != "|" && op != "^" { return .None }
+            rhs.push(" $op ")
+            ops += 1
+            at += 1
+            operand = true
+        }
+    }
+    if operand || depth != 0 { return .None }
+    .Some((move rhs, ops))
+}
+
+/// Distilled from six RabbitDM utility profiles on Windows x64. Short f32
+/// expressions favor 64 KiB of output per chunk. Heavy f32 work and f64
+/// favor smaller iteration counts. The model never decides eligibility.
+priv fn lane_grain(ty: str, ops: u64) -> u64 {
+    if (ty == "f32" || ty == "u32") && ops <= 6 { 16384 } else { 8192 }
+}
+
+priv fn lane_edit(src: str, offset: u64, ts: [blood.LexToken], tuned: bool) -> Option<SpanEdit> {
+    let at: u64 = 0
+    if !lane_take(ts, mut at, "pub") { let _ = lane_take(ts, mut at, "priv") }
+    if !lane_take(ts, mut at, "fn") { return .None }
+    let _ = lane_name(ts, mut at) ?? return .None
+    if !lane_take(ts, mut at, "(") { return .None }
+    let dst = ""
+    let ty = ""
+    let inputs: Vec<str> = []
+    let scalars: Vec<str> = []
+    while !lane_take(ts, mut at, ")") {
+        let writable = lane_take(ts, mut at, "mut")
+        let name = lane_name(ts, mut at) ?? return .None
+        if name == dst || scalars.contains(name) || inputs.contains(name) || !lane_take(ts, mut at, ":") { return .None }
+        let slice = lane_take(ts, mut at, "[")
+        if at >= ts.len() { return .None }
+        if ty == "" { ty = ts[at].text.clone() }
+        if ty != "f32" && ty != "f64" && ty != "u32" && ty != "u64" { return .None }
+        if !lane_take(ts, mut at, ty) || (slice && !lane_take(ts, mut at, "]")) { return .None }
+        if writable {
+            if !slice || dst != "" { return .None }
+            dst = name
+        } else if slice { inputs.push(name) }
+        else { scalars.push(name) }
+        if !lane_take(ts, mut at, ",") {
+            if !lane_take(ts, mut at, ")") { return .None }
+            break
+        }
+    }
+    if dst == "" { return .None }
+    // Pure kernels stay pure. Only task-capable functions may spawn workers.
+    let pure = tuned && lane_take(ts, mut at, "{")
+    let lanes = if ty == "f64" { 2u64 } else { 4u64 }
+    let vector = if pure { "std.simd.${ty}x$lanes" } else { "" }
+    if pure {
+        if ty == "u64" { return .None }
+    } else {
+        for token in ["needs", "{", "std", ".", "tasks", ".", "Tasks", "}", "{"] {
+            if !lane_take(ts, mut at, token) { return .None }
+        }
+    }
+    // Retain the guards in the caller. Every read-only input covers the
+    // entire output before a worker can be launched.
+    let short_input = ""
+    for name in inputs {
+        // A missing guard is safe only with a runtime length check. On a
+        // short input execute the original body, including its first fault.
+        if tuned && at < ts.len() && ts[at].text == "for" {
+            short_input.push("${name}.len() < ${dst}.len() || ")
+            continue
+        }
+        if !lane_take(ts, mut at, "if") || !lane_len(ts, mut at, name) { return .None }
+        if !lane_take(ts, mut at, "!=") && !lane_take(ts, mut at, "<") { return .None }
+        if !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{")
+            || !lane_take(ts, mut at, "return") || !lane_take(ts, mut at, "}") { return .None }
+    }
+    let begin = at
+    if !lane_take(ts, mut at, "for") { return .None }
+    let idx = lane_name(ts, mut at) ?? return .None
+    if idx == dst || inputs.contains(idx) || scalars.contains(idx) { return .None }
+    if !lane_take(ts, mut at, "in") || !lane_take(ts, mut at, "0") { return .None }
+    let tail_from = ts[at - 1].span.hi.to_u64()
+    if !lane_take(ts, mut at, "..")
+        || !lane_len(ts, mut at, dst) || !lane_take(ts, mut at, "{") || !lane_take(ts, mut at, dst)
+        || !lane_index(ts, mut at, idx) { return .None }
+    let combine = ""
+    if !lane_take(ts, mut at, "=") {
+        if !tuned { return .None }
+        // The lexer emits the arithmetic token and '=' separately.
+        if lane_take(ts, mut at, "+") { combine = "+" }
+        else if lane_take(ts, mut at, "-") { combine = "-" }
+        else if lane_take(ts, mut at, "*") { combine = "*" }
+        else { return .None }
+        if !lane_take(ts, mut at, "=") { return .None }
+    }
+    let (rhs, ops) = lane_rhs(ts, mut at, idx, dst, ty, inputs, scalars, vector) ?? return .None
+    if combine != "" {
+        if ty == "u32" || ty == "u64" { return .None }
+        let read = if pure { "${vector}.load_slice($dst, rb_lane_at)" } else { "rb_lane_chunk[rb_lane_j]" }
+        rhs = "$read $combine ($rhs)"
+        ops += 1
+    }
+    if ops == 0 || (tuned && !pure && ops < 2 && (ty == "u32" || ty == "u64")) { return .None }
+    let grain = if tuned { lane_grain(ty, ops) } else { 32768u64 }
+    let _ = lane_take(ts, mut at, ";")
+    if !lane_take(ts, mut at, "}") { return .None }
+    let lo = ts[begin].span.lo.to_u64()
+    let hi = ts[at - 1].span.hi.to_u64()
+    if !lane_take(ts, mut at, "}") || at != ts.len() { return .None }
+    let old = src[lo..hi]
+    if pure {
+        // Same-index loads and a single disjoint store. Round down so no
+        // vector touches a partial tail. Short inputs retain the first trap.
+        let out = "if ${short_input}${dst}.len() < $lanes {\n        $old\n    } else {\n"
+        out.push("        let rb_lane_count = ${dst}.len() / $lanes\n")
+        out.push("        for rb_lane_k in 0..rb_lane_count {\n            let rb_lane_at = rb_lane_k * $lanes\n")
+        out.push("            let rb_lane_v = $rhs\n            ${vector}.store_slice(rb_lane_v, mut $dst, rb_lane_at)\n        }\n")
+        out.push("        for $idx in (rb_lane_count * $lanes)${src[tail_from..hi]}\n    }")
+        return .Some(SpanEdit { lo: offset + lo, hi: offset + hi, after: move out })
+    }
+    let out = "if ${dst}.len() < 131072 || ${short_input}std.tasks.Tasks.width() <= 1 {\n        $old\n    } else {\n"
+    out.push("        std.tasks.par_for_chunks_mut(mut $dst, $grain, |rb_lane_part: u64, mut rb_lane_chunk: [$ty]| -> () {\n")
+    if inputs.len() > 0 { out.push("            let rb_lane_base = rb_lane_part * $grain\n") }
+    out.push("            for rb_lane_j in 0..rb_lane_chunk.len() {\n                rb_lane_chunk[rb_lane_j] = $rhs\n            }\n        })\n    }")
+    .Some(SpanEdit { lo: offset + lo, hi: offset + hi, after: move out })
+}
+
+/// Opt-in source optimization for independent pointwise kernels that already
+/// request Tasks. No additional capability is granted. Reparse before returning.
+pub fn parallel_loops(text: str) -> str fails { Error } {
+    pointwise_loops(text, false)?
+}
+
+/// Apply SIMD to pure pointwise loops and calibrated scheduling to task loops.
+pub fn rabbitdm_loops(text: str) -> str fails { Error } {
+    pointwise_loops(text, true)?
+}
+
+priv fn pointwise_loops(text: str, tuned: bool) -> str fails { Error } {
+    let tree = parse_surface(text)?
+    let edits: Vec<SpanEdit> = []
+    for item in tree.items {
+        if !(item.kind is .Fn) || item.attrs.len() != 0 || item.contracts.len() != 0 { continue }
+        let lo = item.head.to_u64()
+        let hi = item.span.hi.to_u64()
+        if lo >= hi || hi > text.len() || hi - lo > 16384 { continue }
+        let src = text[lo..hi]
+        // All accepted kernels have a mutable destination and an indexed
+        // for loop. Skip the second lexer for unrelated helpers. A substring
+        // hit (including a comment) still needs the complete grammar below.
+        if !src.contains("for") || !src.contains("mut") { continue }
+        // Match exact operator spellings. The parser-only lexer elides punctuation text.
+        let toks = try { blood.parse_lex(src)? } catch { blood.Rejected { .. } => fail syntax_error() }
+        let n = non_end_len(toks.view_of())
+        if lane_edit(src, lo, toks.view_of()[0..n], tuned) is .Some(edit) { edits.push(edit) }
+    }
+    if edits.len() == 0 { return text.clone() }
+    let out = apply_span_edits(text, move edits)?
+    let _ = parse_surface(out)?
+    out
 }

@@ -393,6 +393,45 @@ priv fn foreign_syntax_tokens(src: str, at: u64, tokens: [LexToken]) -> str {
     let line = fs_line_before(src, at)
     let (in_type_decl, in_param_list, param_open, in_for, prev_cond_kw) = fs_scan_context_tokens(at, tokens)
     let is_for = if tokens.len() > 0u64 { in_for } else { fs_in_for(line) }
+    // The parser points at the second operator for an absent right
+    // operand. Require an operand on the right so Vec<> stays a type error.
+    if at > 0 && (b == '*' || b == '>') {
+        let left = src.byte(at - 1)
+        let rhs = fs_byte(src, fs_skip_ws(src, at + 1))
+        if fs_wordy(rhs) || rhs == '(' || rhs == '-' {
+            if b == '*' && left == '*' { return "for a square write `x * x`. Floating-point powers use `x.pow(y)`" }
+            if b == '>' && left == '<' { return "compare for inequality with `x != y`" }
+        }
+    }
+    if b == '+' && next == '+' && fs_ident_start(fs_byte(src, at + 2)) {
+        let target = fs_word(src, at + 2)
+        return "increment with a separate statement, `$target += 1`"
+    }
+    if b == ':' && next != ':' && next != '=' {
+        let open = fs_back(src, back - prior.len())
+        if open > 0 && src.byte(open - 1) == '[' && fs_word_before(src, open - 1) != "" {
+            return "slice with `xs[start..end]`. The end index is excluded"
+        }
+    }
+    if word == "async" && fs_word(src, fs_skip_ws(src, at + 5)) == "fn" {
+        return "declare a regular `fn`. Use `std.tasks` for concurrent work"
+    }
+    if word == "fn" && fs_byte(src, fs_skip_ws(src, at + 2)) == '(' && (before == '=' || before == '(' || before == ',') {
+        return "pass a closure with `{ x => x }` or declare a named function"
+    }
+    if word == "catch" && before == '}' && fs_byte(src, fs_skip_ws(src, at + 5)) == '(' {
+        return "match failures in a block, `catch { Error.Bad => 0, _ => ? }`"
+    }
+    if (prior == "case" && word != "" && fs_byte(src, fs_skip_ws(src, at + word.len())) == ':') ||
+        (prior == "default" && b == ':' && next != ':' && next != '=') {
+        return "write a match arm as `1 => value` and a fallback as `_ => other`"
+    }
+    if prior != "" && next == '=' && (b == '+' || b == '-') {
+        let open = fs_back(src, back - prior.len())
+        if open > 0 && src.byte(open - 1) == '{' && fs_word_before(src, open - 1) == "do" {
+            return "for a condition tested after the body use `loop { work(); if !condition { break } }`"
+        }
+    }
     if line == "" && word != "" {
         let margin = at == 0 || (at < src.len && src.byte(at - 1) == '\n')
         let after_let = fs_byte(src, fs_skip_ws(src, at + 3u64))

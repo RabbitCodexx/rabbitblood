@@ -1,0 +1,282 @@
+namespace blood.drive;
+
+/// A nominal declaration and the resolved heads of its type arguments.
+/// Keys in the navigation table are exact binder offsets, never bare names.
+priv struct LspReceiver {
+    owner: u64
+    traits: Vec<u64> = []
+    args: Vec<Option<u64>> = []
+}
+
+@derive(Copy)
+priv enum LspHead { Def(u64), Param(u64), Unknown }
+
+priv struct LspField {
+    name: str
+    span: blood.lsp.ByteSpan
+    detail: str
+    head: LspHead
+    args: Vec<LspHead>
+    hidden: bool
+}
+
+priv struct LspMembers {
+    layout: Vec<str> = []
+    methods: Map<u64, Vec<(str, u64)>> = Map.new()
+    resolver: LspTypeResolver = LspTypeResolver {}
+    fields: Map<u64, Vec<LspField>> = Map.new()
+    names: Map<str, Vec<u64>> = Map.new()
+}
+
+/// A companion is callable through a value only when its first parameter
+/// names the same owner. Constructors and unrelated static functions stay out.
+priv fn lsp_collect_method(mut members: LspMembers, r: LspTypeResolver, origin: LspNavOrigin, ns: str, id: u64, source: str) {
+    if source.len() > 262144 { return }
+    let .Ok(surf) = (try blood.resolve.parse_for_path(origin.rel, source)) else { return }
+    for item in surf.items {
+        let .Fn { params, .. } = item.kind else { continue }
+        if params.len() == 0 { continue }
+        let dot = k2_last_dot(item.name) ?? continue
+        let owner = lsp_type_resolver_resolve(r, origin, ns, item.name[0..dot]) ?? continue
+        let ctx = LspNavCtx { origin: origin.clone(), resolver: r, raw: [] }
+        let .Some(first) = lsp_nav_resolve_type_head(ctx, surf, ns, params[0].ty) else { continue }
+        if owner != first { continue }
+        let label = item.name[dot + 1..item.name.len()].clone()
+        members.methods.push_entry<u64, (str, u64)>(owner, (label, id))
+    }
+}
+
+priv fn lsp_receiver_type(ctx: LspNavCtx, surf: blood.Surface, ns: str, ty: blood.SurfaceTyId) -> Option<LspReceiver> {
+    let owner = lsp_nav_resolve_type_head(ctx, surf, ns, ty) ?? return .None
+    let out = LspReceiver { owner }
+    let t = ty
+    for _ in 0..LSP_NAV_MAX_DEPTH {
+        match surf.types[blood.Ordinal.index(t)].kind {
+            .View { elem } => { t = elem; continue }
+            .Path { args, .. } => {
+                for arg in args { out.args.push(lsp_nav_resolve_type_head(ctx, surf, ns, arg)) }
+            }
+            _ => ()
+        }
+        break
+    }
+    .Some(out)
+}
+
+priv fn lsp_receiver_value(ctx: LspNavCtx, surf: blood.Surface, ns: str, value: blood.SurfaceExprId) -> Option<LspReceiver> {
+    let i = blood.Ordinal.index(value)
+    if i >= surf.exprs.len() { return .None }
+    match surf.exprs[i].kind {
+        .Path { name } => {
+            let sp = lsp_nav_lookup_local(ctx, name) ?? return .None
+            ctx.types.get_cloned(sp.lo)
+        }
+        .Construct { head, .. } => {
+            let hi = blood.Ordinal.index(head)
+            if hi >= surf.exprs.len() { return .None }
+            let .Path { name } = surf.exprs[hi].kind else { return .None }
+            let owner = lsp_nav_resolve_name(ctx, ns, name) ?? return .None
+            .Some(LspReceiver { owner })
+        }
+        _ => .None
+    }
+}
+
+priv fn lsp_field_head(r: LspTypeResolver, origin: LspNavOrigin, ns: str, item: blood.SurfaceItem, name: str) -> LspHead {
+    for i in 0u64..item.generics.len() {
+        if item.generics[i].name == name { return .Param(i) }
+    }
+    let id = lsp_type_resolver_resolve(r, origin, ns, name) ?? return .Unknown
+    .Def(id)
+}
+
+/// Read each struct from the same indexed source as its definition. Map
+/// declaration-local spans back over the synthetic namespace prefix.
+priv fn lsp_collect_fields(
+    mut members: LspMembers, r: LspTypeResolver, origin: LspNavOrigin, ns: str,
+    id: u64, def: LspDefInfo, source: str, prefix: u64,
+) {
+    if source.len() > 262144 || prefix > source.len() { return }
+    let .Ok(surf) = (try blood.resolve.parse_for_path(origin.rel, source)) else { return }
+    let raw = std.bytes.of_str(source)
+    for item in surf.items {
+        let .Struct { fields } = item.kind else { continue }
+        if item.name != def.name { continue }
+        for f in fields {
+            let end = f.span.hi.to_u64()
+            if end > raw.len() || f.span.lo.to_u64() < prefix { continue }
+            let pos = lsp_nav_skip_ws_comments(raw.view_of(), f.span.lo.to_u64(), end)
+            if f.vis_span is .Some(vis) && vis.hi.to_u64() > pos && vis.hi.to_u64() <= end {
+                pos = lsp_nav_skip_ws_comments(raw.view_of(), vis.hi.to_u64(), end)
+            }
+            let sp = lsp_nav_read_ident_span(raw.view_of(), pos, end) ?? continue
+            if !lsp_nav_ident_matches(raw.view_of(), sp, f.name) { continue }
+            let lo = def.span.lo + (sp.lo - prefix)
+            let span = blood.lsp.ByteSpan.new(lo, lo + sp.len())
+            if span.hi > def.span.hi { continue }
+            let ty = surf.types[blood.Ordinal.index(f.ty)]
+            let detail = "${f.name}: ${source[ty.span.lo.to_u64()..ty.span.hi.to_u64()]}"
+            let head = LspHead.Unknown
+            let params: Vec<LspHead> = []
+            if ty.kind is .Path { name, args } {
+                head = lsp_field_head(r, origin, ns, item, name)
+                for a in args {
+                    if surf.types[blood.Ordinal.index(a)].kind is .Path { name: an, .. } {
+                        params.push(lsp_field_head(r, origin, ns, item, an))
+                    } else { params.push(.Unknown) }
+                }
+            }
+            members.fields.push_entry<u64, LspField>(id, LspField {
+                name: f.name.clone(), span, detail, head, args: move params, hidden: f.private,
+            })
+        }
+        return
+    }
+}
+
+priv fn lsp_field_owner(head: LspHead, recv: LspReceiver) -> Option<u64> {
+    match head {
+        .Def(i) => .Some(i)
+        .Param(i) => if i < recv.args.len() { recv.args[i] } else { .None }
+        .Unknown => .None
+    }
+}
+
+priv fn lsp_fields_for(be: LspBackend, nav: LspDocNav, recv: LspReceiver) -> Vec<LspField> {
+    if recv.owner >= be.defs.len() { return [] }
+    let fields = be.members.fields.get_view(recv.owner) ?? return []
+    let local = be.defs[recv.owner].path == nav.origin.rel
+    [f.clone() for f in fields if local || !f.hidden]
+}
+
+/// Prefer checked and inferred expression types, then use lexical bindings
+/// for a repaired draft. Never reuse a receiver from an older document.
+priv fn lsp_member_receiver(be: LspBackend, nav: LspDocNav, tokens: Vec<blood.LexToken>, dot: u64) -> Option<LspReceiver> {
+    if dot == 0 || dot >= tokens.len() || tokens[dot].text != "." { return .None }
+    if be.semantic.fresh && be.semantic.files.get_view_str(nav.origin.rel) is .Some(file) {
+        if file.receivers.get_cloned(tokens[dot - 1].span.hi.to_u64()) is .Some(r) { return .Some(r) }
+    }
+    lsp_lexical_receiver(be, nav, tokens, dot)
+}
+
+priv fn lsp_lexical_receiver(be: LspBackend, nav: LspDocNav, tokens: Vec<blood.LexToken>, dot: u64) -> Option<LspReceiver> {
+    if dot == 0 || dot >= tokens.len() { return .None }
+    let start = dot - 1
+    while start >= 2 && tokens[start - 1].text == "." {
+        if dot - start > 64 { return .None }
+        start -= 2
+    }
+    let root = tokens[start]
+    if !(root.kind is .Word | .Context) { return .None }
+    let hit = lsp_doc_nav_lookup(nav, root.span.lo.to_u64()) ?? return .None
+    let .Local { span } = hit.target else { return .None }
+    if hit.span.lo != root.span.lo.to_u64() || hit.span.hi != root.span.hi.to_u64() { return .None }
+    let recv = nav.types.get_cloned(span.lo) ?? return .None
+    let i = start + 2
+    while i < dot {
+        let fields = lsp_fields_for(be, nav, recv)
+        let field = for f in fields {
+            if f.name == tokens[i].text { break f.clone() }
+        } else { return .None }
+        let owner = lsp_field_owner(field.head, recv) ?? return .None
+        let args = [lsp_field_owner(a, recv) for a in field.args]
+        recv = LspReceiver { owner, args }
+        i += 2
+    }
+    .Some(recv)
+}
+
+priv fn lsp_field_hit(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Option<(u64, LspField, blood.lsp.ByteSpan)> {
+    if at > doc.text.len() || doc.text.len() > 262144 { return .None }
+    let nav = be.nav_by_uri.get_view_str(doc.uri) ?? return .None
+    let tokens = try { blood.parse_lex(doc.text)? } catch { blood.Rejected { .. } => return .None }
+    for i in 1u64..tokens.len() {
+        let t = tokens[i]
+        if t.span.lo.to_u64() > at { break }
+        if t.span.hi.to_u64() < at || tokens[i - 1].text != "." { continue }
+        let recv = lsp_member_receiver(be, nav, tokens, i - 1) ?? return .None
+        for f in lsp_fields_for(be, nav, recv) {
+            if f.name == t.text {
+                return .Some((recv.owner, f.clone(), blood.lsp.ByteSpan.new(t.span.lo.to_u64(), t.span.hi.to_u64())))
+            }
+        }
+    }
+    .None
+}
+
+/// A dangling dot may prevent the first successful parse of the file.
+/// Analyze a repaired overlay without changing diagnostics or last-good
+/// navigation. Keep the inexpensive binder path for ordinary field access.
+priv fn lsp_complete_live(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Vec<blood.lsp.CompletionItem> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let items = lsp_complete_doc(be, doc, at)
+    if items.len() > 0 || at == 0 || at > doc.text.len() || doc.text.len() > 262144 || doc.text.byte(at - 1) != '.' { return items }
+    let tokens = try { blood.parse_lex(doc.text)? } catch { blood.Rejected { .. } => return [] }
+    if !tokens.any({ t => t.text == "." && t.span.hi.to_u64() == at }) { return [] }
+    let text = "${doc.text[0..at]}placeholder${doc.text[at..doc.text.len()]}"
+    let probe = lsp_backend_new(be.cfg.clone())
+    defer lsp_backend_close(mut probe)
+    probe.open_docs = be.open_docs.clone()
+    probe.encoding = be.encoding
+    let index = blood.lsp.LineIndex.build(text)
+    let draft = blood.lsp.OpenDoc { uri: doc.uri.clone(), language_id: "blood", version: doc.version, text, index }
+    probe.open_docs.insert(doc.uri.clone(), draft.clone())
+    let _ = lsp_refresh(mut probe)
+    if !probe.semantic.fresh { return [] }
+    lsp_complete_doc(probe, draft, at)
+}
+
+priv fn lsp_complete_doc(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Vec<blood.lsp.CompletionItem> {
+    let text = doc.text
+    if at == 0 || at > text.len() || text.len() > 262144 { return [] }
+    let nav = be.nav_by_uri.get_view_str(doc.uri) ?? return lsp_completions(text, at)
+    let tokens = try { blood.parse_lex(text)? } catch { blood.Rejected { .. } => return [] }
+    let i = for k in 0u64..tokens.len() {
+        if tokens[k].span.hi.to_u64() == at { break k }
+    } else { return [] }
+    let t = tokens[i]
+    let bare = t.text == "."
+    if !bare && !(t.kind is .Word | .Context) { return [] }
+    let prefix = if bare { "" } else { t.text.clone() }
+    if bare || (i > 0 && tokens[i - 1].text == ".") {
+        let dot = if bare { i } else { i - 1 }
+        // A dangling dot cannot parse. Complete just that expression in a
+        // scratch tree, preserving binder and receiver offsets before it.
+        let recv = if !be.semantic.fresh || !(be.snapshots.get_cloned(doc.uri) is .Some(snap) && snap.text == text) {
+            let repaired = "${text[0..at]}placeholder${text[at..text.len()]}"
+            let live = lsp_build_doc_nav(nav.origin, repaired, be.members.resolver)
+            lsp_lexical_receiver(be, live, tokens, dot)
+        } else {
+            lsp_member_receiver(be, nav, tokens, dot)
+        }
+        let .Some(r) = recv else { return [] }
+        let out: Vec<blood.lsp.CompletionItem> = []
+        for f in lsp_fields_for(be, nav, r) {
+            if f.name.starts_with(prefix) && f.name != prefix {
+                out.push(blood.lsp.CompletionItem { label: f.name.clone(), kind: 5, detail: f.detail.clone() })
+                if out.len() == 64 { break }
+            }
+        }
+        if out.len() < 64 && be.members.methods.get_view(r.owner) is .Some(methods) {
+            for m in methods {
+                if !m.0.starts_with(prefix) || m.0 == prefix || out.any({ e => e.label == m.0 }) { continue }
+                out.push(blood.lsp.CompletionItem { label: m.0.clone(), kind: 2, detail: be.defs[m.1].sig.clone() })
+                if out.len() == 64 { break }
+            }
+        }
+        lsp_trait_completions(be, r, prefix, mut out)
+        return out
+    }
+    let out = lsp_complete_tokens(tokens, prefix)
+    if out.len() == 64 { return out }
+    let key = "${nav.origin.pkg}\n${nav.namespace_name}"
+    let ids = be.members.names.get_view_str(key) ?? return out
+    for id in ids {
+        let d = be.defs[id]
+        if d.path == nav.origin.rel || d.name == prefix || !d.name.starts_with(prefix) { continue }
+        if out.any({ entry => entry.label == d.name }) { continue }
+        let kind: u32 = match d.tag { "fn" => 3, "struct" => 22, "enum" => 13, _ => 21 }
+        out.push(blood.lsp.CompletionItem { label: d.name.clone(), kind, detail: d.sig.clone() })
+        if out.len() == 64 { break }
+    }
+    out
+}

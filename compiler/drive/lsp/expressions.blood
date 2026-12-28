@@ -1,0 +1,268 @@
+namespace blood.drive;
+
+/// Expression spans and identity links always belong to the current read.
+priv struct LspSemanticFile {
+    receivers: Map<u64, LspReceiver> = Map.new()
+    receiver_starts: Map<u64, u64> = Map.new()
+    types: Vec<(blood.lsp.ByteSpan, str)> = []
+    bindings: Map<u64, Option<(u64, str)>> = Map.new()
+    links: Vec<(blood.lsp.ByteSpan, u64)> = []
+}
+
+priv struct LspSemantic {
+    packages: Map<str, str> = Map.new()
+    files: Map<str, LspSemanticFile> = Map.new()
+    methods: Map<u64, Vec<(str, u64)>> = Map.new()
+    implementations: Map<u64, Vec<u64>> = Map.new()
+    fresh: bool = false
+}
+
+priv fn lsp_expr_span(d: K2Def, start: u64, e: u64) -> Option<blood.lsp.ByteSpan> {
+    if e >= d.spans.len() { return .None }
+    let s = d.spans[e]
+    blood.lsp.ByteSpan.from_item_rel(start, s.rel_lo.to_u64(), s.len.to_u64())
+}
+
+/// Use the compiler's own dot resolver for incomplete bodies. Only map
+/// unambiguous receivers. A type parameter has its declared bounds only.
+priv fn lsp_infer_receiver(
+    read: K2Read, mut ix: K2DotIndex, mut ctx: K2DefDotCtx,
+    ids: Map<blood_core.DefId, u64>, row: u64, eid: u64,
+) -> Option<LspReceiver> {
+    if eid >= read.defs[row].def.exprs.len() { return .None }
+    let value = k2_expr_val(read.defs, read.by_id, mut ix, mut ctx, eid, 0)
+    match k2_val_to_head(read.defs, read.by_id, row, value) {
+        .Nominal { id, .. } => {
+            let owner = ids.get_cloned(id) ?? return .None
+            .Some(LspReceiver { owner })
+        }
+        .TypeParam { row: home, index } => {
+            if home >= read.defs.len() { return .None }
+            let bounds: Vec<blood_core.DefId> = []
+            k2_collect_typeparam_traits(read.defs, read.by_id, home, index.to_u64(), mut bounds)
+            let traits: Vec<u64> = []
+            for b in bounds { if ids.get_cloned(b) is .Some(t) { traits.push(t) } }
+            if traits.len() == 0 { return .None }
+            .Some(LspReceiver { owner: std.u64.MAX, traits })
+        }
+        _ => .None
+    }
+}
+
+priv fn lsp_semantic_index(mut read: K2Read, rows: Vec<u64>, defs: Vec<LspDefInfo>, open: Map<str, str>, all_files: bool) -> LspSemantic {
+    let out = LspSemantic {}
+    let ids = lsp_build_def_id_index(defs.view_of())
+    let ix = k2_take_or_build_dot_index(mut read)
+    for i in 0u64..rows.len() {
+        let info = defs[i]
+        if info.is_upstream_std || !info.has_span || blood.drive_core.pkg_external_dir(info.path) { continue }
+        let row = rows[i]
+        let d = read.defs[row]
+        if !d.loaded { continue }
+        if d.def.kind is .Trait { ops, .. } && !d.private {
+            for op in ops {
+                if op.private || op.params.len() == 0 { continue }
+                let inner = k2_peel_view_mut(d.def.types, k2_binder_ty_id(op.params[0].binder)) ?? continue
+                if k2_ty_is_self_node(d.def, inner) {
+                    out.methods.push_entry<u64, (str, u64)>(i, (op.name.clone(), i))
+                }
+            }
+        }
+        if ix.impl_traits.get_view(k2_owner_nominal(d.id)) is .Some(impls) {
+            for it in impls {
+                let tr = ids.get_cloned(it.trait_id) ?? continue
+                // A generic specialization needs proof of its arguments.
+                let .Impl { self_type, type_params, .. } = read.defs[it.impl_row].def.kind else { continue }
+                if type_params.len() > 0 { continue }
+                let types = read.defs[it.impl_row].def.types
+                if self_type.id >= types.len() || !(types[self_type.id] is .Named { args, .. } && args.len() == 0) { continue }
+                out.implementations.push_entry<u64, u64>(i, tr)
+            }
+        }
+        if d.def.exprs.len() == 0 { continue }
+        let file = out.files.remove(info.path) ?? LspSemanticFile {}
+        let live = all_files || open.contains_str(info.path)
+        let wants = Set.new<u64>()
+        for e in 0u64..d.def.exprs.len() {
+            let node = d.def.exprs[e]
+            if live && node is .Field { base, .. } { let _ = wants.insert(base.id) }
+            if live && node is .Call | .Index | .StructInit | .Field { let _ = wants.insert(e) }
+            let target = lsp_expr_slot_id(d, node) ?? continue
+            let di = ids.get_cloned(target) ?? continue
+            if di >= defs.len() || defs[di].is_upstream_std { continue }
+            let span = lsp_expr_span(d, info.span.lo, e) ?? continue
+            file.links.push((span, di))
+        }
+        if wants.len() > 0 {
+            let ctx = k2_prepare_def_ctx(read.defs, read.by_id, read.by_stem, row)
+            for e in wants.items_view() {
+                let span = lsp_expr_span(d, info.span.lo, e) ?? continue
+                let recv = lsp_infer_receiver(read, mut ix, mut ctx, ids, row, e) ?? continue
+                file.receivers.insert(span.hi, recv)
+                file.receiver_starts.insert(span.hi, span.lo)
+            }
+        }
+        out.files.insert(info.path.clone(), move file)
+    }
+    read.dot_index = .Some(move ix)
+    out.fresh = true
+    out
+}
+
+/// Checked temporaries take priority over speculative heads. Do not infer
+/// from a definition index in a different snapshot.
+priv fn lsp_checked_receivers(
+    mut cs: blood.query.QuerySession, mut ctx: LspImplicitCtx, g: blood.cfg.Cfg,
+    d: K2Def, start: u64, ids: Map<blood_core.DefId, u64>, names: blood.drive_core.SlotNames, mut file: LspSemanticFile,
+) needs { std.sys.Fs } {
+    let owners: Map<u32, Option<blood_core.DefId>> = Map.new()
+    let inferred: Map<u32, Option<blood.TyId>> = Map.new()
+    // The sealed expression uses de Bruijn names. Replay the compiler's
+    // scoped presentation slots so sibling and shadowed locals cannot mix.
+    let total = d.def.exprs.len() + d.def.pats.len()
+    if d.tag == "fn" && d.sidecar.locals.len() > 0 && total <= 1_000_000
+        && blood.scoped_pres_locals(d.def, 512, total * 16 + 16384) is .Some(slots) {
+        let local_types: Map<u32, Option<blood.TyId>> = Map.new()
+        for loc in g.locals.rows {
+            let p = loc.pres_local ?? continue
+            if p.to_u64() >= d.sidecar.locals.len() { continue }
+            if local_types.contains(p) { local_types.insert(p, .None) }
+            else { local_types.insert(p, .Some(loc.ty)) }
+        }
+        for j in 0u64..d.def.exprs.len() {
+            if !(d.def.exprs[j] is .Local) { continue }
+            let p = slots.expr_at(j) ?? continue
+            if local_types.get_cloned(p) is .Some(.Some(ty)) {
+                inferred.insert(j.to_u32(), .Some(ty))
+            }
+        }
+    }
+    for oi in 0u64..g.ops.rows.len() {
+        if oi >= g.spans.rows.len() { break }
+        let eid = g.spans.rows[oi] ?? continue
+        let dst = g.ops.rows[oi].defined_temp() ?? continue
+        if blood.Ordinal.index(dst) >= g.temps.rows.len() { continue }
+        let ty = g.temp_ty(dst)
+        if inferred.get_cloned(eid) is .Some(prev) {
+            if prev != .Some(ty) { inferred.insert(eid, .None) }
+        } else { inferred.insert(eid, .Some(ty)) }
+        let ti = lsp_cfg_peel_view_mut(g.types, g.temp_ty(dst)) ?? continue
+        let .Named { slot, .. } = g.types.nodes[ti] else { continue }
+        let id = lsp_cfg_resolve_slot_path(mut cs, mut ctx, slot) ?? continue
+        lsp_cfg_record_expr_owner(mut owners, eid, id)
+    }
+    // Multiple temporaries may share an expression. Only show a type on
+    // agreement, using the same bounded renderer as compiler diagnostics.
+    let labels: Map<u64, Option<str>> = Map.new()
+    for eid in inferred.keys_view() {
+        let .Some(.Some(ty)) = inferred.get_cloned(eid) else { continue }
+        let span = lsp_expr_span(d, start, eid.to_u64()) ?? continue
+        let key = blood.Ordinal.index(ty)
+        if !labels.contains(key) {
+            labels.insert(key, blood.drive_core.spell_ty(blood.detach_ty(g.types, ty), names))
+        }
+        if labels.get_cloned(key) is .Some(.Some(label)) && label != "" && !label.contains("~priv:") {
+            if eid.to_u64() < d.def.exprs.len() && d.def.exprs[eid.to_u64()] is .Local {
+                if file.bindings.contains(span.lo) { file.bindings.insert(span.lo, .None) }
+                else { file.bindings.insert(span.lo, .Some((span.hi, label.clone()))) }
+            }
+            file.types.push((span, label))
+        }
+    }
+    for eid in owners.keys_view() {
+        let .Some(.Some(id)) = owners.get_cloned(eid) else { continue }
+        let owner = ids.get_cloned(id) ?? continue
+        let span = lsp_expr_span(d, start, eid.to_u64()) ?? continue
+        file.receivers.insert(span.hi, LspReceiver { owner })
+        file.receiver_starts.insert(span.hi, span.lo)
+    }
+}
+
+/// Attribute the initializer's checked result only to its own lexical
+/// binder. A child temporary or a surrounding call cannot describe it.
+priv fn lsp_local_type(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Option<(blood.lsp.ByteSpan, str)> {
+    if !be.semantic.fresh { return .None }
+    let nav = be.nav_by_uri.get_view_str(doc.uri) ?? return .None
+    let (binder, use_span) = if lsp_doc_nav_lookup(nav, at) is .Some(hit) && hit.target is .Local { span } {
+        (span.lo, hit.span)
+    } else {
+        for h in nav.spans {
+            if h.target is .Local { span } && span.contains(at) { break (span.lo, span) }
+        } else { return .None }
+    }
+    if nav.annotations.get_cloned(binder) is .Some(a) && a.lo < a.hi && a.hi <= doc.text.len() && a.len() <= 1024 {
+        let label: view str = doc.text[a.lo..a.hi]
+        return .Some((use_span, label.to_owned()))
+    }
+    let file = be.semantic.files.get_view_str(nav.origin.rel) ?? return .None
+    let label: Option<str> = .None
+    // A place or block can have no standalone temporary. Match checked
+    // reads by their exact lexical binder, never by source spelling.
+    for h in nav.spans {
+        let .Local { span } = h.target else { continue }
+        if span.lo != binder { continue }
+        let .Some(.Some(read)) = file.bindings.get_view(h.span.lo) else { continue }
+        if read.0 != h.span.hi { continue }
+        if label is .Some(prev) && prev != read.1 { return .None }
+        label = .Some(read.1.clone())
+    }
+    if label is .Some(checked) { return .Some((use_span, checked.clone())) }
+    let rhs = nav.values.get_cloned(binder) ?? return .None
+    for t in file.types {
+        if t.0 != rhs { continue }
+        if label is .Some(old) && old != t.1 { return .None }
+        label = .Some(t.1.clone())
+    }
+    if label is .Some(text) { return .Some((use_span, text.clone())) }
+    // Indexing can yield a place with no standalone temporary. Its
+    // resolved head is exact for a non-generic nominal declaration.
+    if file.receiver_starts.get_cloned(rhs.hi) != .Some(rhs.lo) { return .None }
+    let recv = file.receivers.get_cloned(rhs.hi) ?? return .None
+    if recv.owner >= be.defs.len() { return .None }
+    let owner = be.defs[recv.owner]
+    if !(owner.tag == "struct" || owner.tag == "enum") || owner.sig.contains("<") { return .None }
+    .Some((use_span, owner.display.clone()))
+}
+
+priv fn lsp_expression_type(be: LspBackend, uri: str, at: u64) -> Option<(blood.lsp.ByteSpan, str)> {
+    if !be.semantic.fresh { return .None }
+    let nav = be.nav_by_uri.get_view_str(uri) ?? return .None
+    let file = be.semantic.files.get_view_str(nav.origin.rel) ?? return .None
+    let best = std.u64.MAX
+    let hit: Option<(blood.lsp.ByteSpan, str)> = .None
+    for t in file.types {
+        if at < t.0.lo || at >= t.0.hi || t.0.len() > best { continue }
+        if t.0.len() == best {
+            if hit is .Some(prior) && prior.1 != t.1 { hit = .None }
+            continue
+        }
+        best = t.0.len()
+        hit = .Some(t.clone())
+    }
+    hit
+}
+
+priv fn lsp_trait_completions(be: LspBackend, recv: LspReceiver, prefix: str, mut out: Vec<blood.lsp.CompletionItem>) {
+    if out.len() >= 64 { return }
+    let traits = be.semantic.implementations.get_cloned(recv.owner) ?? recv.traits.clone()
+    let candidates: Map<str, u64> = Map.new()
+    let order: Vec<str> = []
+    for tr in traits {
+        let methods = be.semantic.methods.get_view(tr) ?? continue
+        for m in methods {
+            if !m.0.starts_with(prefix) || m.0 == prefix { continue }
+            if candidates.get_cloned_str(m.0) is .Some(prev) {
+                if prev != tr { candidates.insert(m.0.clone(), std.u64.MAX) }
+            } else {
+                candidates.insert(m.0.clone(), tr)
+                order.push(m.0.clone())
+            }
+        }
+    }
+    for name in order {
+        let id = candidates.get_cloned_str(name) ?? continue
+        if id >= be.defs.len() || out.any({ item => item.label == name }) { continue }
+        out.push(blood.lsp.CompletionItem { label: name.clone(), kind: 2, detail: "trait ${be.defs[id].display}.$name" })
+        if out.len() == 64 { break }
+    }
+}

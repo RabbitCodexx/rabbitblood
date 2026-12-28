@@ -1179,7 +1179,7 @@ priv fn lsp_collect_implicit_candidates(
             } else {
                 (Map.new(), Set.new())
             }
-            if expr_wants.len() > 0 || pat_eids.len() > 0 {
+            if expr_wants.len() > 0 || pat_eids.len() > 0 || read.defs[ri].def.exprs.len() > 0 {
                 candidates.push(LspImplicitCandidate {
                     def_idx: di,
                     read_row: ri,
@@ -1307,6 +1307,43 @@ priv fn lsp_enrich_candidate(
     }
     ctx.owner_id = .Some(id)
     ctx.slot_lineages = move slot_lineages
+    let info = be.defs[cand.def_idx]
+    if be.semantic.files.remove(info.path) is .Some(file) {
+        let record = read.defs[cand.read_row]
+        // Dot resolution can reorder or extend the slots in checked
+        // bodies. Render direct types in the same space as deep paths.
+        let slots: Vec<str> = Vec.with_capacity(ctx.slot_lineages.len())
+        for lineage in ctx.slot_lineages {
+            let name = match lineage {
+                .Some(lin) => {
+                    let target = blood.query.as_id(lin)
+                    k2_name_at(read.by_id_names, target) ?? query_binding_name(mut cs, mut ctx.diag_cache, target)
+                }
+                .None => ""
+            }
+            slots.push(name)
+        }
+        let names = blood.drive_core.slot_names_of(.Some(blood.Presentation {
+            name: record.display.clone(), docs: "", locals: [], slots,
+            type_params: record.sidecar.type_params.clone()
+        }))
+        // A call result may name a type reachable only through the
+        // callee's signature. Resolve that path in this checked snapshot.
+        for node in cfg.types.nodes {
+            let .Named { slot, .. } = node else { continue }
+            if slot.slots.len() < 2 { continue }
+            let key = blood.drive_core.slot_key(slot) ?? continue
+            if names.deep.contains(key) { continue }
+            let target = lsp_cfg_resolve_slot_path(mut cs, mut ctx, slot) ?? continue
+            let label = k2_name_at(read.by_id_names, target) ?? continue
+            if label != "" { names.deep.insert(key, label) }
+        }
+        lsp_checked_receivers(mut cs, mut ctx, cfg, record, info.span.lo, def_id_to_idx, names, mut file)
+        for op_cfg in ops {
+            lsp_checked_receivers(mut cs, mut ctx, op_cfg, record, info.span.lo, def_id_to_idx, names, mut file)
+        }
+        be.semantic.files.insert(info.path.clone(), move file)
+    }
     if cand.expr_wants.len() > 0 {
         let hits = LspExprHits {}
         lsp_cfg_collect_implicit_exprs(mut cs, mut ctx, cfg, cand.expr_wants, mut hits, 0)

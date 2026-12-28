@@ -854,6 +854,9 @@ priv fn loop_pure_value_op_ok(
         .Const | .Unary | .Binary | .MathUnary | .CarryArith | .Cast
         | .LaneSplat | .LaneBinary | .LaneGet
         | .ContractBegin | .ContractEnd | .TraceFail => iown is .None
+        .LoadConstDef { dst, .. } =>
+            iown is .None && dst.to_u64() < nr
+                && idiom_is_unit_bool_scalar(m, f.reg_types[dst.to_u64()])
         .Copy { dst, src } =>
             idiom_copy_own_ok(inst, dst, src) && dst.to_u64() < nr
                 && tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0)
@@ -1647,4 +1650,56 @@ pub fn plan_triangular_noalias(
         insts[k] = TriInstAlias { inst: cur_inst, md: cur_md }
     }
     TriangularNoaliasPlan { preheaders, insts }
+}
+
+/// RabbitDM dual-view calibration for AVX2 byte products. Zero leaves LLVM's
+/// cost model in control. Only the measured 16-lane route is enabled here.
+priv fn rabbitdm_byte_width(sc: BirScalar) -> u32 {
+    match sc {
+        .I8 => 16,
+        .U8 => 16,
+        _ => 0
+    }
+}
+
+/// Look only at small, single-loop kernels. A width hint conveys no alias,
+/// overflow or independence facts. LLVM still proves vectorization legality.
+priv fn byte_product_width(m: BirModule, op: BirOp, ty: u32) -> u32 {
+    if op is BirOp.Cast { src_ty, dst_ty, kind, .. } && dst_ty == ty
+        && m.types[src_ty.to_u64()] is BirTypeNode.Scalar { scalar } {
+        if (scalar is BirScalar.I8 && kind is BirCastKind.IntExtendSigned)
+            || (scalar is BirScalar.U8 && kind is BirCastKind.IntExtendUnsigned) {
+            return rabbitdm_byte_width(scalar)
+        }
+    }
+    0
+}
+
+priv fn byte_dot_hint(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>) -> Option<(u32, u32)> {
+    if blocks.len() < 2 || blocks.len() > 24 || ops.len() > 96 { return .None }
+    for i in 0..ops.len() {
+        let BirOp.Binary { op: bin, lhs, rhs, dst, operand_ty } = ops[i] else { continue }
+        if !(bin is BirBinOp.IntMulWrap || bin is BirBinOp.IntMulNoWrap) { continue }
+        if !(m.types[operand_ty.to_u64()] is BirTypeNode.Scalar { scalar: .I32 }) { continue }
+        let edges = backedges(blocks)
+        if edges.len() != 1 { return .None }
+        let edge = edges[0]
+        let body = loop_body(blocks, edge.header, [edge.latch])
+        let start = block_starts(f)
+        let .Some(a) = def_in(ops, start, f, body, lhs) else { return .None }
+        let .Some(b) = def_in(ops, start, f, body, rhs) else { return .None }
+        let width = byte_product_width(m, a, operand_ty)
+        if width == 0 || width != byte_product_width(m, b, operand_ty) { return .None }
+        for j in 0..blocks.len() {
+            if !body.get(j) || !in_block(start, f, j, i) { continue }
+            for k in (i + 1)..(start.get(j) + f.blocks[j].insts.len()) {
+                if ops[k] is BirOp.Binary { op: add, lhs: x, rhs: y, .. }
+                    && (x == dst || y == dst) && (add is BirBinOp.IntAddWrap || add is BirBinOp.IntAddNoWrap) {
+                    return .Some((edge.header, width))
+                }
+            }
+        }
+        return .None
+    }
+    .None
 }

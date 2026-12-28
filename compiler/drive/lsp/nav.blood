@@ -56,6 +56,12 @@ priv struct LspImplicitPat {
 
 /// Sorted interval table of explicit type and lexical-local navigation spans for one snapshot.
 priv struct LspDocNav {
+    priv annotations: Map<u64, blood.lsp.ByteSpan> = Map.new()
+    priv values: Map<u64, blood.lsp.ByteSpan> = Map.new()
+    priv initializers: Map<u64, (u64, str, bool)> = Map.new()
+    priv types: Map<u64, LspReceiver> = Map.new()
+    priv origin: LspNavOrigin = LspNavOrigin { rel: "", pkg: "" }
+    priv namespace_name: str = ""
     spans: Vec<LspNavSpan> = []
     max_hi: Vec<u64> = []
     priv implicit_pats: Vec<LspImplicitPat> = []
@@ -95,6 +101,10 @@ priv struct LspTypeEntry {
 
 /// Lexical scope stack for parameter/local bindings and enclosing generic type parameters.
 priv struct LspNavCtx {
+    priv annotations: Map<u64, blood.lsp.ByteSpan> = Map.new()
+    priv values: Map<u64, blood.lsp.ByteSpan> = Map.new()
+    priv initializers: Map<u64, (u64, str, bool)> = Map.new()
+    priv types: Map<u64, LspReceiver> = Map.new()
     origin: LspNavOrigin
     raw: Vec<u8>
     priv resolver: view LspTypeResolver
@@ -409,6 +419,13 @@ priv fn lsp_nav_implicit_head_span(raw: [u8], span: blood.TextSpan) -> Option<bl
     let r = lsp_nav_skip_ws_comments(raw, p + 1, lim)
     let seg = lsp_nav_read_ident_span(raw, r, lim) ?? return .None
     .Some(blood.lsp.ByteSpan.new(head_lo, seg.hi))
+}
+
+priv fn lsp_note_annotation(mut ctx: LspNavCtx, surf: blood.Surface, binder: u64, ty: blood.SurfaceTyId) {
+    let i = blood.Ordinal.index(ty)
+    if i >= surf.types.len() { return }
+    let s = surf.types[i].span
+    ctx.annotations.insert(binder, blood.lsp.ByteSpan.new(s.lo.to_u64(), s.hi.to_u64()))
 }
 
 priv fn lsp_nav_bind_local(mut ctx: LspNavCtx, name: str, span: blood.lsp.ByteSpan) {
@@ -1012,6 +1029,21 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
         }
         .Construct { head, fields, update } => {
             lsp_nav_walk_expr(mut ctx, surf, item_ns, head, next)
+            // Bind the field label through the constructor's type
+            // and the exact start of its value. Shorthand also names a
+            // local, so keep both roles for a preserving rewrite.
+            let hi = blood.Ordinal.index(head)
+            if hi < surf.exprs.len() && surf.exprs[hi].kind is .Path { name }
+                && lsp_nav_lookup_local(ctx, name) is .None
+                && lsp_nav_resolve_name(ctx, item_ns, name) is .Some(owner) {
+                lsp_nav_emit_target(mut ctx, .Some(owner), surf.exprs[hi].span)
+                for field in fields {
+                    let vi = blood.Ordinal.index(field.value)
+                    if vi < surf.exprs.len() {
+                        ctx.initializers.insert(surf.exprs[vi].span.lo.to_u64(), (owner, field.name.clone(), field.shorthand))
+                    }
+                }
+            }
             for f in fields {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, f.value, next)
             }
@@ -1058,6 +1090,21 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
             // Walk RHS before binding `name` so `let x = x + 1` resolves RHS `x` to the prior `x`.
             lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
             if lsp_nav_let_binder_span(ctx.raw.view_of(), expr.span, name) is .Some(sp) {
+                let receiver = match ty {
+                    .Some(t) => lsp_receiver_type(ctx, surf, item_ns, t)
+                    .None => lsp_receiver_value(ctx, surf, item_ns, value)
+                }
+                if receiver is .Some(r) { ctx.types.insert(sp.lo, r) }
+                if ty is .Some(t) {
+                    lsp_note_annotation(mut ctx, surf, sp.lo, t)
+                } else if blood.Ordinal.index(value) < surf.exprs.len() {
+                    let v = surf.exprs[blood.Ordinal.index(value)]
+                    ctx.values.insert(sp.lo, blood.lsp.ByteSpan.new(v.span.lo.to_u64(), v.span.hi.to_u64()))
+                    if v.kind is .Path { name: alias } && lsp_nav_lookup_local(ctx, alias) is .Some(prev) {
+                        if ctx.annotations.get_cloned(prev.lo) is .Some(a) { ctx.annotations.insert(sp.lo, a) }
+                        if ctx.values.get_cloned(prev.lo) is .Some(init) { ctx.values.insert(sp.lo, init) }
+                    }
+                }
                 lsp_nav_bind_local(mut ctx, name, sp)
             }
             cur = body
@@ -1210,9 +1257,11 @@ priv fn lsp_nav_walk_params(
     }
 }
 
-priv fn lsp_nav_bind_params(mut ctx: LspNavCtx, params: Vec<blood.SurfaceParam>) {
+priv fn lsp_nav_bind_params(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, params: Vec<blood.SurfaceParam>) {
     for p in params {
         if lsp_nav_param_name_span(ctx.raw.view_of(), p.span, p.name) is .Some(sp) {
+            if lsp_receiver_type(ctx, surf, item_ns, p.ty) is .Some(r) { ctx.types.insert(sp.lo, r) }
+            lsp_note_annotation(mut ctx, surf, sp.lo, p.ty)
             lsp_nav_bind_local(mut ctx, p.name, sp)
         }
     }
@@ -1255,7 +1304,7 @@ priv fn lsp_nav_walk_item(
             }
             lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             for c in item.contracts {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, c.cond, next)
             }
@@ -1271,7 +1320,7 @@ priv fn lsp_nav_walk_item(
             }
             lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             for c in item.contracts {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, c.cond, next)
             }
@@ -1298,7 +1347,7 @@ priv fn lsp_nav_walk_item(
         .Test { params, body, guard, .. } => {
             lsp_nav_walk_params(mut ctx, surf, item_ns, params, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             if guard is .Some(g) { lsp_nav_walk_expr(mut ctx, surf, item_ns, g, next) }
             lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
             lsp_nav_truncate_locals(mut ctx, loc_mark)
@@ -1331,7 +1380,7 @@ priv fn lsp_nav_walk_item(
             }
             lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             let op_members: Vec<blood.SurfaceMemberId> = []
             for mid in members {
                 let mi = blood.Ordinal.index(mid)
@@ -1422,7 +1471,9 @@ priv fn lsp_build_doc_nav(origin: LspNavOrigin, text: str, resolver: LspTypeReso
         lsp_nav_walk_item(mut ctx, surf, surf.ns, it, false, 0u32)
     }
     let (dedup, max_hi) = lsp_nav_finalize_spans(move ctx.out)
-    LspDocNav { spans: dedup, max_hi, implicit_pats: move ctx.implicit_pats }
+    LspDocNav { spans: dedup, max_hi, implicit_pats: move ctx.implicit_pats, initializers: move ctx.initializers,
+        annotations: move ctx.annotations, values: move ctx.values,
+        types: move ctx.types, origin: origin.clone(), namespace_name: surf.ns.clone() }
 }
 
 /// Sorts, drops empty spans, deduplicates identical entries, and builds prefix `max_hi`.

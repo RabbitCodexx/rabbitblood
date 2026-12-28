@@ -45,7 +45,7 @@ pub const EMIT_FN_RELEASE_SINGLE_MAX_WOPS: u64 = 6000
 pub const EMIT_FN_SPLIT_ID_FACTOR: u32 = 4
 /// Per-class `ShardBucket.index` is a `u8` with no reserved value: `0..=255`.
 pub const EMIT_FN_BUCKET_ID_LIMIT: u32 = 256
-/// Fixed primary `ShardClass.StdArchive` bucket count for monomorphic `std` units
+/// Default primary `ShardClass.StdArchive` bucket count for monomorphic `std` units
 /// so `std` shards stay identical across
 /// projects regardless of local unit count or local callers.
 pub const EMIT_FN_STD_SHARD_COUNT: u32 = 16
@@ -173,8 +173,9 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
         }
         _ => { anchors = emit_fn_anchors(units, anchor_eligible, is_std) }
     }
-    let k: u32 = if n_body == 0u64 { 0u32 } else if use_rel { emit_release_shard_count(n_body, body_wops) } else { emit_fn_shard_count(n_body, purpose) }
-    let is_cold: std.BitSet = if use_rel && k >= 8u32 { emit_fn_cold_units(units, anchors, dep.label_by_id) } else { std.BitSet.new() }
+    let std_count = standard_buckets(table.target, purpose)
+    let k: u32 = if n_body == 0u64 { 0u32 } else if use_rel { if use_lto_classes { emit_release_shard_count(n_body, body_wops) } else { release_body_buckets(table.target, n_body, body_wops) } } else { emit_fn_shard_count(n_body, purpose) }
+    let is_cold: std.BitSet = if use_rel && k >= 4u32 { emit_fn_cold_units(units, anchors, dep.label_by_id) } else { std.BitSet.new() }
     if !is_cold.is_empty() {
         if use_lto_classes {
             let masked = std.BitSet.with_capacity(units.len)
@@ -184,6 +185,9 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
             is_cold.difference_with(is_std)
         }
     }
+    // The four-bucket optimization only applies to a homogeneous body.
+    // Preserve the existing six hot / two cold split for mixed programs.
+    if k == 4u32 && !is_cold.is_empty() { k = 8u32 }
     let k_cold: u32 = if !is_cold.is_empty() {
         if use_lto_classes {
             emit_fn_cold_bucket_count(k, is_cold, [if u_class[j] == ShardClass.Body { u_wops[j] } else { 0u64 } for j in 0..units.len])
@@ -232,14 +236,14 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
                 } else if co == 2u64 {
                     prim_by_key[ck] = compiler.shard_index(uniq_keys[ki], EMIT_FN_STD_MONO_SHARD_COUNT)
                 } else {
-                    prim_by_key[ck] = compiler.shard_index(uniq_keys[ki], EMIT_FN_STD_SHARD_COUNT)
+                    prim_by_key[ck] = compiler.shard_index(uniq_keys[ki], std_count)
                 }
             } else {
                 if k > 1u32 {
                     prim_by_key[ck] = compiler.shard_index(uniq_keys[ki], k_hot)
                     if k_cold > 0u32 { cold_prim_by_key[ki] = k_hot + compiler.shard_index(uniq_keys[ki], k_cold) }
                 }
-                if has_std { std_prim_by_key[ki] = compiler.shard_index(uniq_keys[ki], EMIT_FN_STD_SHARD_COUNT) }
+                if has_std { std_prim_by_key[ki] = compiler.shard_index(uniq_keys[ki], std_count) }
             }
         }
     }
@@ -268,7 +272,7 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
         let rep = if p > 1u32 { if use_rel { emit_cohort_rep(units, anchor_eligible, rel_parent, keys_id.view_of(), pn, pb_w, pw, j, per, mut path) } else { j } } else { anchors[j] }
         match cls {
             ShardClass.StdArchive => {
-                let pb = if p > 1u32 { compiler.shard_index("${uniq_keys[ki]}/${compiler.shard_index(units[rep].fname, p)}", EMIT_FN_STD_SHARD_COUNT) } else if use_lto_classes { prim_by_key[ck] } else { std_prim_by_key[ki] }
+                let pb = if p > 1u32 { compiler.shard_index("${uniq_keys[ki]}/${compiler.shard_index(units[rep].fname, p)}", std_count) } else if use_lto_classes { prim_by_key[ck] } else { std_prim_by_key[ki] }
                 prim.push(pb); split_rep.push(rep)
             }
             ShardClass.StdMono => {
@@ -297,7 +301,7 @@ priv fn emit_fn_shards_from_units_core(table: EmitFrozenTable, move label_by_id:
     let local_bu: u64 = local_max_b.to_u64()
     let hub_bu: u64 = if use_lto_classes && has_hub { EMIT_FN_HUB_SHARD_COUNT.to_u64() } else { 0u64 }
     let mono_bu: u64 = if use_lto_classes && has_std_mono { EMIT_FN_STD_MONO_SHARD_COUNT.to_u64() } else { 0u64 }
-    let std_bu: u64 = if has_std { EMIT_FN_STD_SHARD_COUNT.to_u64() } else { 0u64 }
+    let std_bu: u64 = if has_std { std_count.to_u64() } else { 0u64 }
     let hub_off: u64 = local_bu
     let mono_off: u64 = hub_off + hub_bu
     let std_off: u64 = mono_off + mono_bu
@@ -455,7 +459,7 @@ priv fn emit_build_fn_shards(move prog: blood.query.ClosedBundle, move all_refs:
     if !(prog.rt_mode is compiler.RtMode.Shared) { shards.push(ShardSpec { kind: ShardKind.RtShard, spec_digest: blood.Hash.of_def(rt_key), members: [] }) }
     for cb: u32 in 0..EMIT_CONST_SHARD_COUNT { if const_digests.get_cloned(cb.to_u8()) is Option.Some(cdig) { shards.push(ShardSpec { kind: ShardKind.ConstShard { bucket: cb.to_u8() }, spec_digest: cdig, members: [] }) } }
     for fs in move fn_shards { shards.push(move fs) }
-    if fn_units.len() > 0 { for gb: u32 in 0..EMIT_GLUE_SHARD_COUNT { shards.push(ShardSpec { kind: ShardKind.GlueShard { bucket: gb.to_u8() }, spec_digest: blood.zero_hash(), members: [] }) } }
+    if fn_units.len() > 0 { for gb: u32 in 0..direct_glue_count(table.target) { shards.push(ShardSpec { kind: ShardKind.GlueShard { bucket: gb.to_u8() }, spec_digest: blood.zero_hash(), members: [] }) } }
     let metadata_kind = if prog.entry_abi is compiler.EntryAbi.Library { ShardKind.ConstShard { bucket: EMIT_LIBRARY_META_BUCKET } } else { ShardKind.EntryShard }
     shards.push(ShardSpec { kind: metadata_kind, spec_digest: blood.Hash.of_def(entry_key), members: [] })
     (fn_units, shards, shared_rt, fn_rows, dep, save_stamps)

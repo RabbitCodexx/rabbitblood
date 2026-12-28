@@ -26,6 +26,29 @@ are fallible via `fails { blas.Error }`:
 | Level 2 | `sgemv`, `dgemv` | `y := alpha * op(A) * x + beta * y` (`A` is `m x n`) |
 | Level 3 | `sgemm`, `dgemm` | `C := alpha * op(A) * op(B) + beta * C` (`C` is `m x n`, inner dim `k`) |
 
+## CPU kernels
+
+The fused update helper processes contiguous f32 vectors eight values at
+a time. With a non-transposed right-hand matrix, `Ref.sgemm` accumulates
+independent columns in SIMD lanes. It shares a tile of B across four
+output rows and uses a wider column loop for leftover rows. Each dot
+product still adds in increasing order of the inner dimension. The scalar
+path covers transposed B and narrow tails. No packing buffer is required.
+
+For contiguous particle or activation updates, callers can combine an
+AXPY and scale into one pass through the destination.
+
+```blood
+blas.saxpy_scale(n, dt, acceleration, damping, mut velocity)?
+```
+
+This helper operates on the first `n` elements of two f32 slices. It
+validates both lengths before writing and leaves any suffix unchanged.
+It applies the same arithmetic as unit-stride `Ref.saxpy` followed by
+`Ref.sscal`. A zero AXPY coefficient skips the input read. Scaling by
+one leaves the result of the update unchanged. The helper is independent
+of the `Blas` service and adds no provider requirement.
+
 ## Contract
 
 - **Validation (shared with `blas.cblas`):**
@@ -51,23 +74,27 @@ are fallible via `fails { blas.Error }`:
   - In `sscal` and `dscal`, `x[i * incx] = alpha * x[i * incx]` (with `alpha == 1.0` returning
     early).
 - **Euclidean norm (`snrm2`, `dnrm2`):** `blas.Ref` uses scaled sum-of-squares accumulation
-  (`f64` scaled accumulation for `snrm2`, plus a one-sided `std.f64.fma` overflow-boundary
-  refinement in `dnrm2`) so very large magnitudes (such as `1e30` in `f32` or `1e200` in `f64`) do
-  not spuriously overflow, `f32` vectors do not stall in `f32` `ssq` accumulation (they accumulate
-  in `f64`, though extreme lengths hitting `f64` `ssq` precision can still round), and
+  (`f64` scaled accumulation for `snrm2`, and Blue's three-bucket exact power-of-two scaling with
+  Neumaier-compensated sum-of-squares accumulation and a Newton-refined square root for `dnrm2`) so very
+  large magnitudes (such as `1e30` in `f32` or `1e200` in `f64`) do not spuriously overflow, `f32`
+  vectors do not stall in `f32` `ssq` accumulation (they accumulate in `f64`, though extreme lengths
+  hitting `f64` `ssq` precision can still round, and `snrm2` does not guarantee 0-ULP rounding near
+  `f32.MAX`), small squared terms are not silently dropped when added after a larger element, and
   tiny/subnormal magnitudes (such as `1e-30` in `f32` or `1e-200` in `f64`) do not underflow to
-  zero. The `dnrm2` refinement is one-sided (invoked only when `scale * ssq.sqrt()` overflows to
-  `+Inf`) and refines `scale * sqrt(ssq)` from the already-rounded `f64` `ssq`; together with
-  scaled accumulation, this avoids intermediate squaring overflow/underflow and improves the
-  equal-element overflow boundary, rather than guaranteeing correctly-rounded (0-ULP) output for
-  inputs within ~1 ULP of `f32.MAX` / `f64.MAX` (matching standard BLAS floating-point rounding
-  tolerances). Returns `0.0` for `n == 0`, `NaN` if any element is `NaN`, and `+Inf` if any
-  element is infinite and none is `NaN`.
+  zero. Because each `dnrm2` bucket accumulates already-rounded `y * y` (renormalized via
+  FastTwoSum, keeping the guard window valid for `n <= 2^52`), ordinary normal inputs can still
+  differ by 1 ULP from the correctly-rounded norm (and subnormals can double-round). When the big
+  bucket lands within a few ULPs of the overflow boundary (`DNRM2_OVF_WIN_LO..=DNRM2_OVF_WIN_HI`),
+  a cold, order-independent 192-bit fixed-point re-sum (`std.u64.mul_wide` and `std.u64.add_carry`,
+  stepping down in 128-bit windows if truncated tail bits could carry) compares against the exact
+  squared round-to-nearest-even midpoints `(2^1024 - k * 2^970)^2` for `k = 1, 3, 5` (which can
+  produce a 1-ULP non-monotonic step across `DNRM2_OVF_WIN_LO`).
+  Returns `+0.0` for `n == 0` or all-zero inputs, quiet `NaN` if any element is `NaN`, and `+Inf`
+  if any element is infinite and none is `NaN`.
 - **Precision:** `blas.Ref` is a straightforward reference implementation accumulating in each
   operation's element type (`f32` or `f64`), except `snrm2` (which accumulates its scaled sum of
-  squares in `f64`) and `dnrm2`'s cold, one-sided overflow-boundary check (invoked only when
-  `scale * ssq.sqrt()` overflows to `+Inf`, refining `scale * sqrt(ssq)` from the already-rounded
-  `f64` `ssq` via `std.f64.fma`, without guaranteeing 0-ULP rounding near `f64.MAX`). Optimized
+  squares in `f64`) and `dnrm2` (which accumulates three power-of-two-scaled Neumaier-compensated
+  buckets with a cold exact 192-bit fixed-point overflow-boundary re-sum and zero heap allocation). Optimized
   providers such as `blas.cblas.Live` may reassociate floating-point sums and use fused
   multiply-add, so results agree within standard floating-point rounding tolerances rather than
   bit-for-bit.
@@ -82,3 +109,22 @@ provide { blas.Ref } {
     blas.Blas.dgemm(.NoTrans, .NoTrans, 2, 2, 2, 1.0, a, 2, b, 2, 0.0, mut c, 2)?
 }
 ```
+
+## Packed inference and parallel matrix products
+
+`blas.q8_matvec(rows, cols, weights, x, scales, bias, mut out)` evaluates a
+symmetric signed INT8 layer with zero point zero. Store each weight row
+contiguously. Supply one combined input and weight scale and one bias per
+row. The result is `f32(dot_i32(weights[row], x)) * scales[row] + bias[row]`.
+The maximum supported width is 131071, which keeps every possible partial
+sum representable as `i32`. A larger width fails with `DimensionOverflow`.
+The function validates all slices before writing and requires no workspace.
+
+`blas.sgemm_parallel(m, n, k, alpha, a, b, beta, mut c)` computes the
+non-transposed product with packed row strides of k, n and n. Supply
+`std.tasks.Tasks` at the call site. For example, a native application can
+provide `std.tasks.PoolTasks`. The package itself acquires no scheduler
+capability. One worker, fewer than eight rows, or at most 131072 scalar
+products selects the serial path. Larger jobs divide the output into
+disjoint groups of rows, preserving the serial accumulation order.
+Use `Blas.sgemm` for arbitrary strides or transpose flags.

@@ -328,3 +328,32 @@ test "k2 check accepts self-referential Ptr/MutPtr @repr(C, union) and rejects n
         }
     }
 }
+
+test "batched binding admission preserves names, handles duplicate keys and keeps edits visible" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let src = ""
+            for i in 0..24 { src.push("struct Shape$i { x: u64 }\n") }
+            let cold = real_check(src, req)?
+            let ids = shell_ids(mut cold)
+            let batch: Vec<blood_core.DefId> = Vec.new()
+            for i in 0..24 { batch.push(ids.get_cloned("Shape$i") ?? fail NotFound {}) }
+            batch.push(batch[0])
+            let warm = real_check(src, req)?
+            warm.prefetch_bindings(batch.view_of())
+            warm.prefetch_bindings(batch.view_of())
+            for i in 0u64..24u64 {
+                let name = warm.binding(batch[i]) ?? fail NotFound {}
+                assert name.label == "Shape$i"
+            }
+            src.push("struct Extra { y: bool }\n")
+            let edited = real_check(src, req)?
+            edited.prefetch_bindings(batch.view_of())
+            assert shell_ids(mut edited).contains("Extra")
+        }
+    }
+}

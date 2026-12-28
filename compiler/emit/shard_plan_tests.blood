@@ -4181,3 +4181,24 @@ test "dev and test plans at k=256 use Body indices 240..=255 alongside monomorph
         assert total_members == body_count + 1
     }
 }
+
+test "Windows release coalescing preserves small, overflow and other target plans" {
+    let win = "x86_64-pc-windows-msvc"
+    let linux = "x86_64-unknown-linux-gnu"
+    assert release_body_buckets(win, 1, 1) == 1
+    assert release_body_buckets(win, 200, 32001) == 8
+    assert release_body_buckets(win, 200, 64001) == 16
+    assert release_body_buckets(linux, 200, 64001) == 32
+    assert release_body_buckets(win, 200, 9999999) == EMIT_FN_SHARD_COUNT
+    assert standard_buckets(win, .Release) == 8
+    assert standard_buckets(linux, .Release) == EMIT_FN_STD_SHARD_COUNT
+}
+
+test "small Windows release bodies use four shards within the work budget" {
+    let win = "x86_64-pc-windows-msvc"
+    assert release_body_buckets(win, 10, 6000) == 1
+    assert release_body_buckets(win, 10, 6001) == 4
+    assert release_body_buckets(win, 10, 16000) == 4
+    assert release_body_buckets(win, 10, 16001) == 8
+    assert release_body_buckets("aarch64-pc-windows-msvc", 10, 16000) == 8
+}

@@ -355,8 +355,23 @@ priv fn backedges_with_reach(blocks: Vec<DebugBlock>) -> (Vec<Backedge>, buf<u8>
     }
     (result, gray)
 }
+/// A strict increase on every edge proves acyclicity. A backward edge
+/// alone is inconclusive, including in a disconnected component.
+priv fn forward_only(blocks: Vec<DebugBlock>) -> bool {
+    let b = blocks.len()
+    while b > 0 {
+        b -= 1
+        for s in blocks[b].edges {
+            if s.to_u64() <= b { return false }
+        }
+    }
+    true
+}
 /// The DFS stack is explicit: only an edge to a gray (still on stack) successor is a latch.
-pub fn backedges(blocks: Vec<DebugBlock>) -> Vec<Backedge> { backedges_with_reach(blocks).0 }
+pub fn backedges(blocks: Vec<DebugBlock>) -> Vec<Backedge> {
+    if forward_only(blocks) { return Vec.new() }
+    backedges_with_reach(blocks).0
+}
 /// Groups DFS backedges by header in `O(nb + edges.len())` CSR layout `(counts, latches)`,
 /// preserving each header's latch order from `edges` and skipping headers `>= nb`.
 priv fn group_backedges_by_header(nb: u64, edges: Vec<Backedge>) -> (buf<u64>, buf<u32>) {
@@ -379,10 +394,10 @@ priv fn group_backedges_by_header(nb: u64, edges: Vec<Backedge>) -> (buf<u64>, b
     }
     (counts, latches)
 }
-pub fn loop_attachments(mut md: ModuleMetadata, sp: u64, blocks: Vec<DebugBlock>, unroll: Set<u32>) -> buf<str> {
+pub fn loop_attachments(mut md: ModuleMetadata, sp: u64, blocks: Vec<DebugBlock>, unroll: Set<u32>, dot: Option<(u32, u32)> = .None) -> buf<str> {
     let nb = blocks.len()
     let suffix = std.buf.filled(nb, "")
-    if !md.debug && unroll.is_empty() { return suffix }
+    if !md.debug && unroll.is_empty() && dot is .None { return suffix }
     let edges = backedges(blocks)
     if edges.len() == 0 { return suffix }
     let (h_counts, h_latches) = group_backedges_by_header(nb, edges)
@@ -391,7 +406,8 @@ pub fn loop_attachments(mut md: ModuleMetadata, sp: u64, blocks: Vec<DebugBlock>
         let e1 = h_counts.get(h + 1)
         if e0 == e1 { continue }
         let full = unroll.contains(h.to_u32())
-        if !md.debug && !full { continue }
+        let width = match dot { .Some((head, lanes)) if head.to_u64() == h => lanes, _ => 0u32 }
+        if !md.debug && !full && width == 0 { continue }
         let branches: bool = for k in e0..e1 {
             if !blocks[h_latches.get(k).to_u64()].branch { break false }
         } else { true }
@@ -399,6 +415,10 @@ pub fn loop_attachments(mut md: ModuleMetadata, sp: u64, blocks: Vec<DebugBlock>
             let parts: str = ""
             if md.debug { parts.push(", !${debug_location_col(mut md, sp, blocks[h].loop_line, blocks[h].loop_col)}") }
             if full { let ask = shared_node(mut md, "!{!\"llvm.loop.unroll.full\"}"); parts.push(", !$ask") }
+            if !full && width > 0 {
+                let ask = shared_node(mut md, "!{!\"llvm.loop.vectorize.width\", i32 $width}")
+                parts.push(", !$ask")
+            }
             let id = next_node(md)
             md.nodes.push("distinct !{!$id$parts}")
             for k in e0..e1 { suffix.set(h_latches.get(k).to_u64(), ", !llvm.loop !$id") }
