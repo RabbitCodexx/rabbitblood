@@ -663,6 +663,15 @@ priv fn lsp_workspace_companions(mut read: K2Read, rows: Vec<u64>, upstream: Set
             if arg >= d.def.exprs.len() || arg >= ctx.local_binds.len() { return false }
             let known = match d.def.exprs[arg] {
                 .Param | .StructInit => true
+                // A direct call with a bound callee cannot change its
+                // target when more method candidates are loaded. Only
+                // accept a concrete, non-generic return signature.
+                .Call { has_member: false, .. } => {
+                    let callee = lsp_expr_slot_id(d, d.def.exprs[arg]) ?? return false
+                    let ri = read.by_id.get_cloned(callee) ?? return false
+                    ri < read.defs.len() && read.defs[ri].loaded
+                        && read.defs[ri].def.kind is .Fn { func } && func.type_params.len() == 0
+                }
                 .Local => match ctx.local_binds[arg] {
                     .Typed => true
                     .Let { expr } => !k2_has_open_flag(ctx.open_flags, expr, K2_OPEN_LET)

@@ -49,7 +49,7 @@ priv fn lsp_symbol_at(be: LspBackend, nav: LspDocNav, ts: Vec<blood.LexToken>, i
     }
     if i + 2 < ts.len() && ts[i + 1].text == ":"
         && nav.initializers.get_view(ts[i + 2].span.lo.to_u64()) is .Some(init)
-        && init.1 == ts[i].text && be.members.fields.get_view(init.0) is .Some(fields) {
+        && !init.2 && init.1 == ts[i].text && be.members.fields.get_view(init.0) is .Some(fields) {
         for f in fields {
             if f.name == init.1 { return .Some(.Field { owner: init.0, lo: f.span.lo }) }
         }
@@ -186,6 +186,27 @@ priv fn lsp_symbol_uses(
             if rename && t.text == replacement { return .Refused("The new name is already used in this scope or workspace.") }
             if t.text != old { continue }
             let found = lsp_symbol_at(be, local, tokens, j)
+            // Shorthand is both a field label and a value. Resolve
+            // the label by its constructor and the value lexically.
+            let rewrite = replacement.clone()
+            if sym is .Field { owner, .. } {
+                if local.initializers.get_view(t.span.lo.to_u64()) is .Some(init)
+                    && init.2 && init.0 == owner && init.1 == old {
+                    if !(found is .Some(.Local(_))) { return .Refused("Unresolved shorthand value.") }
+                    found = .Some(sym)
+                    rewrite = "$replacement: $old"
+                } else if found is .Some(.Field { owner: other, .. }) && owner != other {
+                    continue
+                } else if found is .Some(.Local(_)) {
+                    continue
+                }
+            } else if sym is .Local && found is .Some(.Field { .. }) {
+                continue
+            } else if sym is .Local && found == .Some(sym)
+                && local.initializers.get_view(t.span.lo.to_u64()) is .Some(init)
+                && init.2 && init.1 == old {
+                rewrite = "$old: $replacement"
+            }
             if found != .Some(sym) {
                 if rename { return .Refused("An occurrence is shadowed, ambiguous or unresolved.") }
                 continue
@@ -198,9 +219,9 @@ priv fn lsp_symbol_uses(
             if rename {
                 if text[span.lo..span.hi] != old { return .Refused("Escaped identifiers cannot be renamed.") }
                 rewritten.push(text[last..span.lo])
-                rewritten.push(replacement)
+                rewritten.push(rewrite)
                 last = span.hi
-                edits.push(blood.lsp.RenameEdit { range, new_text: replacement.clone() })
+                edits.push(blood.lsp.RenameEdit { range, new_text: rewrite.clone() })
             } else {
                 results.push(blood.lsp.Location { uri: uri.clone(), range })
             }

@@ -5,6 +5,7 @@ priv struct LspSemanticFile {
     receivers: Map<u64, LspReceiver> = Map.new()
     receiver_starts: Map<u64, u64> = Map.new()
     types: Vec<(blood.lsp.ByteSpan, str)> = []
+    bindings: Map<u64, Option<(u64, str)>> = Map.new()
     links: Vec<(blood.lsp.ByteSpan, u64)> = []
 }
 
@@ -116,26 +117,22 @@ priv fn lsp_checked_receivers(
 ) needs { std.sys.Fs } {
     let owners: Map<u32, Option<blood_core.DefId>> = Map.new()
     let inferred: Map<u32, Option<blood.TyId>> = Map.new()
-    // Reads can lower to a place without a temporary. Use the local's
-    // checked type only when the presentation has a unique binder.
-    if d.tag == "fn" && d.sidecar.locals.len() > 0 {
-        let local_types: Map<str, Option<blood.TyId>> = Map.new()
-        let seen = Set.new<str>()
-        let shadowed = Set.new<str>()
-        for name in d.sidecar.locals {
-            if !seen.insert(name.clone()) { let _ = shadowed.insert(name.clone()) }
-        }
+    // The sealed expression uses de Bruijn names. Replay the compiler's
+    // scoped presentation slots so sibling and shadowed locals cannot mix.
+    let total = d.def.exprs.len() + d.def.pats.len()
+    if d.tag == "fn" && d.sidecar.locals.len() > 0 && total <= 1_000_000
+        && blood.scoped_pres_locals(d.def, 512, total * 16 + 16384) is .Some(slots) {
+        let local_types: Map<u32, Option<blood.TyId>> = Map.new()
         for loc in g.locals.rows {
             let p = loc.pres_local ?? continue
             if p.to_u64() >= d.sidecar.locals.len() { continue }
-            let name = d.sidecar.locals[p.to_u64()]
-            if shadowed.contains_str(name) { continue }
-            if local_types.contains_str(name) { local_types.insert(name.clone(), .None) }
-            else { local_types.insert(name.clone(), .Some(loc.ty)) }
+            if local_types.contains(p) { local_types.insert(p, .None) }
+            else { local_types.insert(p, .Some(loc.ty)) }
         }
         for j in 0u64..d.def.exprs.len() {
-            let .Local { name } = d.def.exprs[j] else { continue }
-            if local_types.get_cloned_str(name) is .Some(.Some(ty)) {
+            if !(d.def.exprs[j] is .Local) { continue }
+            let p = slots.expr_at(j) ?? continue
+            if local_types.get_cloned(p) is .Some(.Some(ty)) {
                 inferred.insert(j.to_u32(), .Some(ty))
             }
         }
@@ -165,6 +162,10 @@ priv fn lsp_checked_receivers(
             labels.insert(key, blood.drive_core.spell_ty(blood.detach_ty(g.types, ty), names))
         }
         if labels.get_cloned(key) is .Some(.Some(label)) && label != "" && !label.contains("~priv:") {
+            if eid.to_u64() < d.def.exprs.len() && d.def.exprs[eid.to_u64()] is .Local {
+                if file.bindings.contains(span.lo) { file.bindings.insert(span.lo, .None) }
+                else { file.bindings.insert(span.lo, .Some((span.hi, label.clone()))) }
+            }
             file.types.push((span, label))
         }
     }
@@ -193,9 +194,20 @@ priv fn lsp_local_type(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Optio
         let label: view str = doc.text[a.lo..a.hi]
         return .Some((use_span, label.to_owned()))
     }
-    let rhs = nav.values.get_cloned(binder) ?? return .None
     let file = be.semantic.files.get_view_str(nav.origin.rel) ?? return .None
     let label: Option<str> = .None
+    // A place or block can have no standalone temporary. Match checked
+    // reads by their exact lexical binder, never by source spelling.
+    for h in nav.spans {
+        let .Local { span } = h.target else { continue }
+        if span.lo != binder { continue }
+        let .Some(.Some(read)) = file.bindings.get_view(h.span.lo) else { continue }
+        if read.0 != h.span.hi { continue }
+        if label is .Some(prev) && prev != read.1 { return .None }
+        label = .Some(read.1.clone())
+    }
+    if label is .Some(checked) { return .Some((use_span, checked.clone())) }
+    let rhs = nav.values.get_cloned(binder) ?? return .None
     for t in file.types {
         if t.0 != rhs { continue }
         if label is .Some(old) && old != t.1 { return .None }

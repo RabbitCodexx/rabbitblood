@@ -5208,8 +5208,18 @@ test "lsp semantic completion resolves traits and validates cross-file edits" {
         let hint = lsp_resolve_hover(be, other, local)
         assert hint is .Some(h) && h.contents.value.contains("Station")
         assert hint is .Some(h) && h.range is .Some(r) && r.end.character == r.start.character + 1
+        let shorthand = "namespace app\npub fn make(latitude: u64) -> u64 { Station { latitude }.latitude }\n"
+        let constructed = lt_doc(uri.clone(), 8, shorthand.clone())
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: constructed.clone() })
+        let access = lt_find_byte(shorthand, ".latitude") + 1
+        let field_edit = lsp_symbol_uses(mut be, constructed, access, true, .Some("north"))
+        assert field_edit is .Edits(ws) && ws.document_changes.any({ c => c.edits.any({ e => e.new_text == "north: latitude" }) })
+        let param = lt_find_byte(shorthand, "latitude:")
+        let local_edit = lsp_symbol_uses(mut be, constructed, param, true, .Some("degrees"))
+        assert local_edit is .Edits(ws) && ws.document_changes.len() == 1
+        assert local_edit is .Edits(ws) && ws.document_changes[0].edits.any({ e => e.new_text == "latitude: degrees" })
         let draft = src.replace("latitude", "ta")
-        let live = lt_doc(uri.clone(), 8, draft.clone())
+        let live = lt_doc(uri.clone(), 9, draft.clone())
         let _ = lsp_backend_handle(mut be, .DidChange { doc: live.clone() })
         let items = lsp_complete_doc(be, live, lt_find_byte(draft, ".ta") + 3)
         assert items.len() == 1 && items[0].label == "tag" && items[0].kind == 2

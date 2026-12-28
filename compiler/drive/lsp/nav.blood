@@ -58,7 +58,7 @@ priv struct LspImplicitPat {
 priv struct LspDocNav {
     priv annotations: Map<u64, blood.lsp.ByteSpan> = Map.new()
     priv values: Map<u64, blood.lsp.ByteSpan> = Map.new()
-    priv initializers: Map<u64, (u64, str)> = Map.new()
+    priv initializers: Map<u64, (u64, str, bool)> = Map.new()
     priv types: Map<u64, LspReceiver> = Map.new()
     priv origin: LspNavOrigin = LspNavOrigin { rel: "", pkg: "" }
     priv namespace_name: str = ""
@@ -103,7 +103,7 @@ priv struct LspTypeEntry {
 priv struct LspNavCtx {
     priv annotations: Map<u64, blood.lsp.ByteSpan> = Map.new()
     priv values: Map<u64, blood.lsp.ByteSpan> = Map.new()
-    priv initializers: Map<u64, (u64, str)> = Map.new()
+    priv initializers: Map<u64, (u64, str, bool)> = Map.new()
     priv types: Map<u64, LspReceiver> = Map.new()
     origin: LspNavOrigin
     raw: Vec<u8>
@@ -1029,9 +1029,9 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
         }
         .Construct { head, fields, update } => {
             lsp_nav_walk_expr(mut ctx, surf, item_ns, head, next)
-            // Bind an explicit field label through the constructor's type
+            // Bind the field label through the constructor's type
             // and the exact start of its value. Shorthand also names a
-            // local, so a single-token rewrite would be ambiguous.
+            // local, so keep both roles for a preserving rewrite.
             let hi = blood.Ordinal.index(head)
             if hi < surf.exprs.len() && surf.exprs[hi].kind is .Path { name }
                 && lsp_nav_lookup_local(ctx, name) is .None
@@ -1039,8 +1039,8 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
                 lsp_nav_emit_target(mut ctx, .Some(owner), surf.exprs[hi].span)
                 for field in fields {
                     let vi = blood.Ordinal.index(field.value)
-                    if !field.shorthand && vi < surf.exprs.len() {
-                        ctx.initializers.insert(surf.exprs[vi].span.lo.to_u64(), (owner, field.name.clone()))
+                    if vi < surf.exprs.len() {
+                        ctx.initializers.insert(surf.exprs[vi].span.lo.to_u64(), (owner, field.name.clone(), field.shorthand))
                     }
                 }
             }
