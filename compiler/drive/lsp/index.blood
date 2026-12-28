@@ -642,6 +642,54 @@ priv fn lsp_hydrate_std_dots_with(
     true
 }
 
+/// A sealed library cannot introduce a companion on a workspace type.
+/// For a known nominal receiver the resolver considers traits only when
+/// the visible companion tier is empty. Prove this for every open site
+/// before bypassing library hydration. Never reuse a previous edit's rows.
+priv fn lsp_workspace_companions(mut read: K2Read, rows: Vec<u64>, upstream: Set<str>) -> bool {
+    let ix = k2_take_or_build_dot_index(mut read)
+    let found = false
+    for row in rows {
+        let d = read.defs[row]
+        if !d.open.any({ o => o is .DotCall }) { continue }
+        let ctx = k2_prepare_def_ctx(read.defs, read.by_id, read.by_stem, row)
+        if ctx.pinned_dots.len() != 0 { return false }
+        for site in ctx.dot_exprs {
+            let e = site.0.to_u64()
+            if e >= d.def.exprs.len() || site.1 == "to_owned" { return false }
+            let .Call { args, has_member: false, .. } = d.def.exprs[e] else { return false }
+            if args.len() == 0 { return false }
+            let arg = args[0].value.id
+            if arg >= d.def.exprs.len() || arg >= ctx.local_binds.len() { return false }
+            let known = match d.def.exprs[arg] {
+                .Param | .StructInit => true
+                .Local => match ctx.local_binds[arg] {
+                    .Typed => true
+                    .Let { expr } => !k2_has_open_flag(ctx.open_flags, expr, K2_OPEN_LET)
+                    _ => false
+                }
+                _ => false
+            }
+            if !known { return false }
+            let val = k2_expr_val(read.defs, read.by_id, mut ix, mut ctx, arg, 0)
+            let .Nominal { id, .. } = k2_val_to_head(read.defs, read.by_id, row, val) else { return false }
+            let target = read.by_id.get_cloned(id) ?? return false
+            if target >= read.defs.len() || upstream.contains_str(read.defs[target].name.pkg) { return false }
+            let candidates: Vec<K2MethodCand> = []
+            k2_append_key_cands(read.defs, ix, ctx, k2_owner_nominal(id), site.1, .CompanionOnly, mut candidates)
+            // The routed call and declaration index can both name the
+            // same row. Distinct targets still require full resolution.
+            if candidates.len() == 0 { return false }
+            let selected = candidates[0].m_row
+            if selected >= read.defs.len() || upstream.contains_str(read.defs[selected].name.pkg)
+                || candidates.any({ c => c.m_row != selected }) { return false }
+            found = true
+        }
+    }
+    if found { read.dot_index = .Some(move ix) }
+    found
+}
+
 /// Rebuilds `be.defs`, `be.defs_by_path`, `be.expr_targets`, `be.snapshots`, and `be.uri_by_rel`
 /// atomically from a freshly prepared `K2Read`. Leaves `be.*` untouched if any `k2_need` or
 /// catalog read fails.
@@ -703,7 +751,7 @@ priv fn lsp_index_from_read(
     }
     if open_members.len() > 0u64 {
         let used_targeted = false
-        if upstream_pkgs.len() > 0u64 {
+        if upstream_pkgs.len() > 0u64 && !lsp_workspace_companions(mut read, open_rows, upstream_pkgs) {
             let hydrated = if lsp_ensure_std_cache(mut be) {
                 match be.std_cache {
                     .Some(LspStdCache { memo, nav: .Some(nav) }) => lsp_hydrate_std_dots_with(

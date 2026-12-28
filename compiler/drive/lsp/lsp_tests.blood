@@ -4648,8 +4648,11 @@ test "lsp_backend: hover resolves nav_by_uri type refs, Self, headers, generics,
         let field_color = lt_find_byte(src, "pub primary: Color") + 13
         let field_hover = lt_hover_at(mut be, uri, 1, src, field_color)
         assert field_hover is .Some(h) && h.range is .Some(r) && r.start.line == r.end.line && r.end.character - r.start.character == 5
-        // Lexical local uses do not invent a definition hover.
-        assert lt_hover_at(mut be, uri, 1, src, lt_find_byte(src, "let _ = x") + 8) is .None
+        // The local's annotation is available without inheriting the
+        // declaration's documentation or its enclosing expression range.
+        let local = lt_hover_at(mut be, uri, 1, src, lt_find_byte(src, "let _ = x") + 8)
+        assert local is .Some(h) && h.contents.value.contains("Color") && !h.contents.value.contains("A color enum.")
+        assert local is .Some(h) && h.range is .Some(r) && r.end.character == r.start.character + 1
         // Last-good snapshot preserves unchanged nav hover (without stale range) and skips edits.
         let broken = "${src}pub fn broken(\n"
         let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, broken.clone()) })
@@ -5192,6 +5195,19 @@ test "lsp semantic completion resolves traits and validates cross-file edits" {
         assert changed is .Edits(ws) && ws.document_changes.any({ c => c.text_document.uri == uri && c.text_document.version == .Some(7) })
         assert lsp_symbol_uses(mut be, doc, at, true, .Some("readStation")) is .Refused
         assert lsp_symbol_uses(mut be, doc, at, true, .Some("fn")) is .Refused
+        let field = lt_find_byte(src, "latitude")
+        let rename = lsp_symbol_uses(mut be, doc, field, true, .Some("north"))
+        assert rename is .Edits(work) && work.document_changes.len() == 2
+        assert rename is .Edits(work) && work.document_changes.any({ c => c.text_document.uri == peer && c.edits.len() == 3 })
+        let type_at = lt_find_byte(lib, "Station")
+        let other = lt_doc(peer.clone(), 3, lib.clone())
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: other.clone() })
+        let nominal = lsp_symbol_uses(mut be, other, type_at, true, .Some("Town"))
+        assert nominal is .Edits(work) && work.document_changes.len() == 1 && work.document_changes[0].edits.len() == 5
+        let local = lt_find_byte(lib, "s.latitude")
+        let hint = lsp_resolve_hover(be, other, local)
+        assert hint is .Some(h) && h.contents.value.contains("Station")
+        assert hint is .Some(h) && h.range is .Some(r) && r.end.character == r.start.character + 1
         let draft = src.replace("latitude", "ta")
         let live = lt_doc(uri.clone(), 8, draft.clone())
         let _ = lsp_backend_handle(mut be, .DidChange { doc: live.clone() })

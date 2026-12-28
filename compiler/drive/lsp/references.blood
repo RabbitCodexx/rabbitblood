@@ -47,6 +47,13 @@ priv fn lsp_symbol_at(be: LspBackend, nav: LspDocNav, ts: Vec<blood.LexToken>, i
     for hit in nav.spans {
         if hit.target is .Local { span } && span == sp { return .Some(.Local(sp.lo)) }
     }
+    if i + 2 < ts.len() && ts[i + 1].text == ":"
+        && nav.initializers.get_view(ts[i + 2].span.lo.to_u64()) is .Some(init)
+        && init.1 == ts[i].text && be.members.fields.get_view(init.0) is .Some(fields) {
+        for f in fields {
+            if f.name == init.1 { return .Some(.Field { owner: init.0, lo: f.span.lo }) }
+        }
+    }
     if i > 0 && ts[i - 1].text == "." {
         if lsp_member_receiver(be, nav, ts, i - 1) is .Some(recv) {
             for f in lsp_fields_for(be, nav, recv) {
@@ -124,14 +131,30 @@ priv fn lsp_symbol_uses(
     } else { return .Refused("Select an identifier.") }
     let sym = lsp_symbol_at(be, nav, ts, ix) ?? return .Refused("Cannot resolve this symbol.")
     let old = ts[ix].text
+    let local_scope: Option<blood.lsp.ByteSpan> = .None
     if rename {
         if old == replacement || !lsp_identifier(old) { return .Refused("Choose a different ordinary identifier.") }
         if sym is .Decl(id) {
             let d = be.defs[id]
-            if d.tag != "fn" || d.name != old || !d.has_span || d.is_upstream_std || blood.drive_core.pkg_external_dir(d.path) {
-                return .Refused("Rename supports simple workspace functions and local bindings.")
+            let supported = d.tag == "fn" || d.tag == "struct" || d.tag == "enum" || d.tag == "const" || d.tag == "trait"
+            if !supported || d.name != old || !d.has_span || d.is_upstream_std || blood.drive_core.pkg_external_dir(d.path) {
+                return .Refused("Select an ordinary workspace declaration.")
             }
-        } else if !(sym is .Local) { return .Refused("Field rename requires constructor and pattern support.") }
+        } else if sym is .Field { owner, .. } {
+            let d = be.defs[owner]
+            if d.tag != "struct" || !d.has_span || d.is_upstream_std || blood.drive_core.pkg_external_dir(d.path) {
+                return .Refused("Select a workspace struct field.")
+            }
+        } else if sym is .Local(pos) {
+            let rows = be.defs_by_path.get_view_str(nav.origin.rel) ?? return .Refused("No binding scope.")
+            for row in rows {
+                let d = be.defs[row]
+                if d.tag == "fn" && d.span.contains(pos) && d.span.contains(lsp_word_span(ts[ix]).lo) {
+                    if local_scope is .Some { return .Refused("Ambiguous binding scope.") }
+                    local_scope = .Some(d.span)
+                }
+            }
+        }
     }
     let paths: Vec<str> = [p.clone() for p in be.defs_by_path.keys_view()]
     paths.sort()
@@ -155,6 +178,7 @@ priv fn lsp_symbol_uses(
         let last = 0u64
         for j in 0u64..tokens.len() {
             let t = tokens[j]
+            if local_scope is .Some(scope) && !scope.contains(t.span.lo.to_u64()) { continue }
             if !(t.kind is .Word | .Context) {
                 if rename && t.text.contains(old) && t.text.contains("{") { return .Refused("Check interpolated references first.") }
                 continue

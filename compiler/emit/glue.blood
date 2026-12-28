@@ -12,6 +12,13 @@ namespace blood.emit;
 /// one of them trails a parallel libLLVM batch. A bucket is a `ShardKind.GlueShard { bucket: u8 }`.
 pub const EMIT_GLUE_SHARD_COUNT: u32 = 16
 
+/// The Windows clang driver pays process startup for each object. Keep
+/// two independent direct glue jobs there. The wire format and archive
+/// builder retain all sixteen slots. The choice depends only on target.
+priv fn direct_glue_count(target: str) -> u32 {
+    if target == "x86_64-pc-windows-msvc" { 2u32 } else { EMIT_GLUE_SHARD_COUNT }
+}
+
 /// One body a shard's `b2.shard.glue-index.v1` names: its symbol and the `b2.shard.glue-def.v2`
 /// key its packed `IrGlueDef` is stored under, so a helper every shard hoists is stored once.
 @derive(Eq, bind.Pack)

@@ -459,7 +459,7 @@ priv fn emit_build_fn_shards(move prog: blood.query.ClosedBundle, move all_refs:
     if !(prog.rt_mode is compiler.RtMode.Shared) { shards.push(ShardSpec { kind: ShardKind.RtShard, spec_digest: blood.Hash.of_def(rt_key), members: [] }) }
     for cb: u32 in 0..EMIT_CONST_SHARD_COUNT { if const_digests.get_cloned(cb.to_u8()) is Option.Some(cdig) { shards.push(ShardSpec { kind: ShardKind.ConstShard { bucket: cb.to_u8() }, spec_digest: cdig, members: [] }) } }
     for fs in move fn_shards { shards.push(move fs) }
-    if fn_units.len() > 0 { for gb: u32 in 0..EMIT_GLUE_SHARD_COUNT { shards.push(ShardSpec { kind: ShardKind.GlueShard { bucket: gb.to_u8() }, spec_digest: blood.zero_hash(), members: [] }) } }
+    if fn_units.len() > 0 { for gb: u32 in 0..direct_glue_count(table.target) { shards.push(ShardSpec { kind: ShardKind.GlueShard { bucket: gb.to_u8() }, spec_digest: blood.zero_hash(), members: [] }) } }
     let metadata_kind = if prog.entry_abi is compiler.EntryAbi.Library { ShardKind.ConstShard { bucket: EMIT_LIBRARY_META_BUCKET } } else { ShardKind.EntryShard }
     shards.push(ShardSpec { kind: metadata_kind, spec_digest: blood.Hash.of_def(entry_key), members: [] })
     (fn_units, shards, shared_rt, fn_rows, dep, save_stamps)

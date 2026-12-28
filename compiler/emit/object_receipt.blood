@@ -283,7 +283,7 @@ pub fn obj_receipt_glue_spec(prefix: [u8], support_digest: blood.Hash, bucket: u
 
 /// Key of a workspace-local `.glueset` memo for `prefix` and the unordered, deduplicated set of
 /// non-empty function-shard `.k2g` digests.
-priv fn obj_receipt_glue_set_key(prefix: [u8], glue_blobs: [blood.Hash]) -> blood.Hash {
+priv fn obj_receipt_glue_set_key(prefix: [u8], glue_blobs: [blood.Hash], count: u32 = EMIT_GLUE_SHARD_COUNT) -> blood.Hash {
     let sorted: Vec<blood.Hash> = Vec.with_capacity(glue_blobs.len())
     for blob in glue_blobs { sorted.push(blob) }
     // cache-key: order-independent: merged glue buckets depend only on the unique set of .k2g blobs
@@ -297,7 +297,7 @@ priv fn obj_receipt_glue_set_key(prefix: [u8], glue_blobs: [blood.Hash]) -> bloo
     let buf: Vec<u8> = []
     bind.Pack.pack(GlueDigestKind.SetKey, mut buf.items)
     bind.Pack.pack(OBJ_RECEIPT_VERSION, mut buf.items)
-    bind.Pack.pack(EMIT_GLUE_SHARD_COUNT, mut buf.items)
+    bind.Pack.pack(count, mut buf.items)
     bind.Pack.pack(prefix.len(), mut buf.items)
     buf.push_bytes(prefix)
     bind.Pack.pack(unique, mut buf.items)

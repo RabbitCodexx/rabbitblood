@@ -3,6 +3,7 @@ namespace blood.drive;
 /// Expression spans and identity links always belong to the current read.
 priv struct LspSemanticFile {
     receivers: Map<u64, LspReceiver> = Map.new()
+    receiver_starts: Map<u64, u64> = Map.new()
     types: Vec<(blood.lsp.ByteSpan, str)> = []
     links: Vec<(blood.lsp.ByteSpan, u64)> = []
 }
@@ -97,6 +98,7 @@ priv fn lsp_semantic_index(mut read: K2Read, rows: Vec<u64>, defs: Vec<LspDefInf
                 let span = lsp_expr_span(d, info.span.lo, e) ?? continue
                 let recv = lsp_infer_receiver(read, mut ix, mut ctx, ids, row, e) ?? continue
                 file.receivers.insert(span.hi, recv)
+                file.receiver_starts.insert(span.hi, span.lo)
             }
         }
         out.files.insert(info.path.clone(), move file)
@@ -171,7 +173,43 @@ priv fn lsp_checked_receivers(
         let owner = ids.get_cloned(id) ?? continue
         let span = lsp_expr_span(d, start, eid.to_u64()) ?? continue
         file.receivers.insert(span.hi, LspReceiver { owner })
+        file.receiver_starts.insert(span.hi, span.lo)
     }
+}
+
+/// Attribute the initializer's checked result only to its own lexical
+/// binder. A child temporary or a surrounding call cannot describe it.
+priv fn lsp_local_type(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Option<(blood.lsp.ByteSpan, str)> {
+    if !be.semantic.fresh { return .None }
+    let nav = be.nav_by_uri.get_view_str(doc.uri) ?? return .None
+    let (binder, use_span) = if lsp_doc_nav_lookup(nav, at) is .Some(hit) && hit.target is .Local { span } {
+        (span.lo, hit.span)
+    } else {
+        for h in nav.spans {
+            if h.target is .Local { span } && span.contains(at) { break (span.lo, span) }
+        } else { return .None }
+    }
+    if nav.annotations.get_cloned(binder) is .Some(a) && a.lo < a.hi && a.hi <= doc.text.len() && a.len() <= 1024 {
+        let label: view str = doc.text[a.lo..a.hi]
+        return .Some((use_span, label.to_owned()))
+    }
+    let rhs = nav.values.get_cloned(binder) ?? return .None
+    let file = be.semantic.files.get_view_str(nav.origin.rel) ?? return .None
+    let label: Option<str> = .None
+    for t in file.types {
+        if t.0 != rhs { continue }
+        if label is .Some(old) && old != t.1 { return .None }
+        label = .Some(t.1.clone())
+    }
+    if label is .Some(text) { return .Some((use_span, text.clone())) }
+    // Indexing can yield a place with no standalone temporary. Its
+    // resolved head is exact for a non-generic nominal declaration.
+    if file.receiver_starts.get_cloned(rhs.hi) != .Some(rhs.lo) { return .None }
+    let recv = file.receivers.get_cloned(rhs.hi) ?? return .None
+    if recv.owner >= be.defs.len() { return .None }
+    let owner = be.defs[recv.owner]
+    if !(owner.tag == "struct" || owner.tag == "enum") || owner.sig.contains("<") { return .None }
+    .Some((use_span, owner.display.clone()))
 }
 
 priv fn lsp_expression_type(be: LspBackend, uri: str, at: u64) -> Option<(blood.lsp.ByteSpan, str)> {

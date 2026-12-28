@@ -1314,6 +1314,17 @@ priv fn lsp_enrich_candidate(
             name: record.display.clone(), docs: "", locals: [], slots: k2_slot_names(read, record),
             type_params: record.sidecar.type_params.clone()
         }))
+        // A call result may name a type reachable only through the
+        // callee's signature. Resolve that path in this checked snapshot.
+        for node in cfg.types.nodes {
+            let .Named { slot, .. } = node else { continue }
+            if slot.slots.len() < 2 { continue }
+            let key = blood.drive_core.slot_key(slot) ?? continue
+            if names.deep.contains(key) { continue }
+            let target = lsp_cfg_resolve_slot_path(mut cs, mut ctx, slot) ?? continue
+            let label = k2_name_at(read.by_id_names, target) ?? continue
+            if label != "" { names.deep.insert(key, label) }
+        }
         lsp_checked_receivers(mut cs, mut ctx, cfg, record, info.span.lo, def_id_to_idx, names, mut file)
         for op_cfg in ops {
             lsp_checked_receivers(mut cs, mut ctx, op_cfg, record, info.span.lo, def_id_to_idx, names, mut file)

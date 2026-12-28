@@ -211,6 +211,27 @@ test "glue hoists into sixteen buckets and every glue shard compiles at -O1" {
     }
     assert emit_unit_opt_level(unit, release) == 1
 }
+
+test "Windows direct glue uses the same two buckets in cold and receipt builds" {
+    let win = "x86_64-pc-windows-msvc"
+    assert direct_glue_count(win) == 2u32
+    assert direct_glue_count("x86_64-unknown-linux-gnu") == EMIT_GLUE_SHARD_COUNT
+    assert direct_glue_count("aarch64-pc-windows-msvc") == EMIT_GLUE_SHARD_COUNT
+    let refs: Map<str, blood.Hash> = Map.new()
+    for i in 0u64..100u64 { refs.insert("helper_$i", blood.zero_hash()) }
+    let buckets = emit_receipt_partition_glue_refs(refs, win)
+    assert buckets[0].len() > 0 && buckets[1].len() > 0
+    assert buckets[0].len() + buckets[1].len() == refs.len()
+    for i in 0u64..buckets.len() {
+        for j in buckets[i] {
+            assert compiler.shard_index(refs.keys_view()[j], direct_glue_count(win)).to_u64() == i
+        }
+    }
+    let prefix = obj_receipt_glue_prefix(win, egl_emitter()?, .Off)
+    let blobs: Vec<blood.Hash> = [blood.zero_hash()]
+    let prior = obj_receipt_glue_set_key(prefix.view_of(), blobs.view_of())
+    assert !prior.eq(obj_receipt_glue_set_key(prefix.view_of(), blobs.view_of(), direct_glue_count(win)))
+}
 /// An `inlinehint` retain beside a `noinline` one: a legacy-hinted helper and an owning
 /// buffer's glue both hoist while the owning one stays a declare in its caller shard.
 priv fn egl_hint_shard() -> compiler.ShardAssembly fails { compiler.BodyGap } {

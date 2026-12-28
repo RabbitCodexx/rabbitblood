@@ -588,6 +588,9 @@ priv fn lsp_resolve_hover(
 ) -> Option<blood.lsp.Hover> {
     let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
     let is_live = snap.text == doc.text
+    if is_live && lsp_local_type(be, doc, byte_offset) is .Some(t) {
+        return blood.lsp.build_hover(t.1, "", "", .Some(t.0), snap.line_index, snap.text, be.encoding)
+    }
     if is_live && lsp_field_hit(be, doc, byte_offset) is .Some(hit) {
         return blood.lsp.build_hover(hit.1.detail, "", "", .Some(hit.2), snap.line_index, snap.text, be.encoding)
     }

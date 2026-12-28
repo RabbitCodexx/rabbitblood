@@ -49,12 +49,12 @@ priv fn emit_receipt_glue_support_digest_names(want_syms: Set<str>, want_types: 
 
 /// Partition `glue_refs`'s entry indices into `EMIT_GLUE_SHARD_COUNT` buckets in one pass over
 /// `keys_view()`, without hash probes or cloning keys on the calling thread.
-priv fn emit_receipt_partition_glue_refs(glue_refs: Map<str, blood.Hash>) -> Vec<Vec<u64>> {
+priv fn emit_receipt_partition_glue_refs(glue_refs: Map<str, blood.Hash>, target: str) -> Vec<Vec<u64>> {
     let keys = glue_refs.keys_view()
     let bucket_cap = keys.len() / EMIT_GLUE_SHARD_COUNT.to_u64()
     let buckets: Vec<Vec<u64>> = [Vec.with_capacity<u64>(bucket_cap) for _b: u64 in 0..EMIT_GLUE_SHARD_COUNT.to_u64()]
     for i: u64 in 0..keys.len() {
-        let gb = compiler.shard_index(keys[i], EMIT_GLUE_SHARD_COUNT)
+        let gb = compiler.shard_index(keys[i], direct_glue_count(target))
         buckets[gb.to_u64()].push(i)
     }
     buckets
@@ -71,7 +71,7 @@ priv fn emit_receipt_glue_specs(specs: Vec<ShardSpec>, glue_refs: Map<str, blood
         if spec.kind is ShardKind.GlueShard { bucket } { glue_buckets.push(bucket) }
     }
     if glue_buckets.len() == 0u64 { return Map.new<u8, (blood.Hash, Vec<ParGlueRef>)>() }
-    let buckets = emit_receipt_partition_glue_refs(glue_refs)
+    let buckets = emit_receipt_partition_glue_refs(glue_refs, target)
     let prefix = obj_receipt_glue_prefix(target, emitter, locate)
     if glue_buckets.len() == 1u64 {
         let out = Map.with_capacity<u8, (blood.Hash, Vec<ParGlueRef>)>(1u64)
@@ -614,7 +614,7 @@ priv fn emit_receipt_glue_set_key_for(
     blobs: [blood.Hash],
 ) -> blood.Hash {
     let prefix = obj_receipt_glue_prefix(target, emitter, locate)
-    obj_receipt_glue_set_key(prefix.view_of(), blobs)
+    obj_receipt_glue_set_key(prefix.view_of(), blobs, direct_glue_count(target))
 }
 
 /// Canonical strictly ascending `.glueset` bucket entries for every `GlueShard` in `shards`.
