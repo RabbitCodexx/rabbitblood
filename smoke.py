@@ -1,5 +1,5 @@
 from pathlib import Path
-import subprocess,sys,os,hashlib,shutil
+import subprocess,sys,os,hashlib,shutil,json,re
 lab=Path(__file__).resolve().parent
 kit=Path(sys.argv[1]).resolve()
 work=lab/sys.argv[2]
@@ -14,6 +14,24 @@ def call(args,wd,expect=0):
  return r
 if __name__=='__main__':
  call([cc,'--version'],work)
+ topics=json.loads(call([cc,'--json','guide','list'],work).stdout)['topics']
+ assert {'ownership','language','traps','errors'} <= {t['id'] for t in topics}
+ for topic in topics:
+    assert call([cc,'guide',topic['id']],work).stdout.strip()
+ rows=(kit/'share/blood/guide/errors.md').read_text(encoding='utf8').splitlines()
+ codes=[]
+ for row in rows:
+    if not row.startswith('| `'):continue
+    code,reason,fix=row[3:-2].split(' | ')
+    code=code.removesuffix('`')
+    assert re.fullmatch('[a-z][a-z0-9_]*',code) and code not in codes
+    codes.append(code)
+    answer=json.loads(call([cc,'--json','guide',code],work).stdout)
+    assert answer['topic']==code and reason in answer['text'] and fix in answer['text']
+ assert 'type_mismatch' in codes and 'service_wiring' in codes
+ for bad in ('type_mis','../errors','errors.md'):
+    call([cc,'guide',bad],work,2)
+ print('Offline guide verified',len(topics),'topics and',len(codes),'diagnostics')
  for project in ('hello','gui','widgets'):
     env["BLOOD_DB"]=str(work/("db-"+project))
     wd=work/project

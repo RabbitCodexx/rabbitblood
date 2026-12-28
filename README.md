@@ -10,10 +10,14 @@ Run a separate PowerShell 7 process from this directory with a standard x64
 CPython 3.12 installation on PATH, including headers and import libraries.
 
 ```powershell
-pwsh -File .\Build.ps1 -Compiler C:\stage\compiler -LLVM C:\stage\llvm -Checkout C:\src\blood -Build C:\stage\sdk-build
+pwsh -File .\Build.ps1 -Compiler C:\stage\compiler -LLVM C:\stage\llvm -Checkout C:\src\blood -Bdev C:\stage\bdev.exe -Build C:\stage\sdk-build
 ```
 
 The compiler directory must contain blood.exe and its matching std-store.
+Supply a compatible Blood developer tool built from apps/bdev. Packaging uses
+its gen-guide and gen-errors commands to stage offline documentation and
+checks the generated diagnostic reference against the compiler checkout.
+The installed SDK needs no bdev executable or network access to read it.
 Use the tested Windows Clang 21 distribution with clang.exe, lld-link.exe,
 libxml2.dll and libwinpthread-1.dll and a host configuration targeting
 x86_64-pc-windows-msvc. The packaging step writes its own relative
@@ -40,3 +44,35 @@ then compile with backing hits and run successfully. Keep the installation
 directory trusted, including the runtime objects and native toolchain. The
 installer verifies the payload before extraction. The compiler trusts installed
 objects and does not recheck the distribution manifest on every invocation.
+
+## Compare two Windows compilers
+
+Use Python 3.11+ and trusted, local x64 binaries and sources. This runs the
+programs it builds. Pin the application checkout to one upstream commit and
+pair each compiler with its matching standard store. Use an empty destination
+name that does not exist yet. From this repository run the following.
+
+```powershell
+python compare.py --upstream C:\up\blood.exe --std C:\up\std-store --sdk C:\RabbitBlood --checkout C:\blood --app bwc --out C:\results\words
+python compare.py --upstream C:\up\blood.exe --std C:\up\std-store --sdk C:\RabbitBlood --checkout C:\blood --app bsort --out C:\results\sort
+```
+
+Each comparison defaults to six cold builds and 24 process runs per compiler.
+Use even values for `--builds` and `--runs` to keep first position balanced.
+The harness copies identical Blood sources, uses the SDK's Clang, sets
+four jobs and eight threads, and gives each build fresh project and cache
+directories. The OS page cache is left intact. Installed backing objects are
+allowed and counted. Compare both the object counts and the timing spread.
+
+The deterministic input contains 80,000 ASCII rows. Each build must run
+successfully. Every run checks the complete sorted records or the line,
+word and byte counts against Python and requires identical stdout between
+variants. Execution times include process startup and captured output, with
+the independent checks outside the timer. The final executable for each
+variant is used for the runtime trials.
+
+`inputs.json` records hashes and flags. `trials.jsonl` preserves each timing,
+order, compiler label and output hash. Build folders contain raw profiles
+that may include local paths. Use the medians and sample deviations to
+describe these specific compiler distributions and applications. They
+cannot establish a language-wide ranking or isolate a single optimization.

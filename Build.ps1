@@ -1,9 +1,11 @@
 param([Parameter(Mandatory)][string]$Compiler,[Parameter(Mandatory)][string]$LLVM,
+      [Parameter(Mandatory)][string]$Bdev,
       [Parameter(Mandatory)][string]$Checkout,[Parameter(Mandatory)][string]$Build)
 $ErrorActionPreference='Stop'
 $Compiler=(Resolve-Path -LiteralPath $Compiler).Path
 $LLVM=(Resolve-Path -LiteralPath $LLVM).Path
 $Checkout=(Resolve-Path -LiteralPath $Checkout).Path
+$Bdev=(Resolve-Path -LiteralPath $Bdev).Path
 if (Test-Path -LiteralPath $Build) { throw 'Choose a new build folder outside both source trees' }
 $Build=(New-Item -ItemType Directory -Path $Build).FullName
 $python=(Get-Command python.exe).Source
@@ -31,6 +33,17 @@ if($LASTEXITCODE){throw 'CPython bridge failed'}
 Set-Location $Build
 $kit="$Build/RabbitBlood SDK"
 & "$Build/Stage.ps1" -Compiler $Compiler -LLVM $LLVM -Destination $kit
+$guide="$kit/share/blood/guide"
+& $Bdev gen-guide --root $Checkout --out $guide
+if($LASTEXITCODE){throw 'Guide generation failed'}
+& $Bdev gen-errors --root $Checkout --out "$guide/errors.md"
+if($LASTEXITCODE){throw 'Diagnostic reference generation failed'}
+$reference="$Checkout/skills/blood/references/errors.md"
+if((Get-FileHash -LiteralPath "$guide/errors.md").Hash -ne (Get-FileHash -LiteralPath $reference).Hash){
+    throw 'The generated diagnostics differ from the checkout. Verify the bdev version and refresh the reference.'
+}
+# Keep the manifest LF-only, including on Windows. The compiler rejects CR.
+[IO.File]::AppendAllText("$guide/topics.tsv","`nerrors`t131072`tChecker diagnostics`tRun rabbitblood guide CODE for a single explanation and fix`n")
 Copy-Item -LiteralPath "$Checkout/LICENSE","$Checkout/UNICODE-LICENSE.txt" -Destination "$kit/"
 Copy-Item -LiteralPath "$PSScriptRoot/SDK.md" -Destination "$kit/README.md"
 Copy-Item -LiteralPath "$Build/sources/mix.blood" -Destination "$kit/examples/"

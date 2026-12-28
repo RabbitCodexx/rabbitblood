@@ -11,6 +11,23 @@ Double-click Setup for a per-user installation under LocalAppData or use
 There are no system PATH, service or registry changes. To uninstall, close the
 tools and remove the installation folder after saving any work kept there.
 
+## Offline help
+
+From the installed folder in PowerShell, list the topics or look up a code
+from the first line of a compiler error. No project or internet access is required.
+
+```powershell
+.\bin\rabbitblood.exe guide list
+.\bin\rabbitblood.exe guide ownership
+.\bin\rabbitblood.exe guide errors
+.\bin\rabbitblood.exe guide type_mismatch
+.\bin\rabbitblood.exe --json guide service_wiring
+```
+
+The list covers checker diagnostics. For parser examples and runtime
+failures see `guide language` and `guide traps`. For the Windows toolchain
+layout and supported installer commands use this README.
+
 ## First program
 
 In PowerShell from the installed folder, run
