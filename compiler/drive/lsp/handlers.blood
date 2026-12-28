@@ -47,16 +47,20 @@ priv fn lsp_single_fault_reply(
 
 priv fn lsp_clear_index(mut be: LspBackend) {
     be.defs = []
+    be.signature_sources = Map.new()
     be.defs_by_path = Map.new()
     be.expr_targets = Map.new()
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.nav_by_uri = Map.new()
     be.members = LspMembers {}
+    be.semantic = LspSemantic {}
     be.uri_by_rel = Map.new()
     be.has_indexed = false
 }
 
 priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    be.semantic.fresh = false
+    be.clean = false
     lsp_ensure_roots(mut be)
     if be.open_docs.len() == 0u64 {
         lsp_clear_index(mut be)
@@ -359,7 +363,9 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     let open_products: Vec<blood_core.Product> = [
         blood.query.member_product(d.id, .Access)
         for d in be.defs
-        if !d.is_upstream_std && uri_by_rel.contains_str(d.path) && (d.id.hi != 0u64 || d.id.lo != 0u64)
+        if !d.is_upstream_std && (uri_by_rel.contains_str(d.path)
+            || (be.inspect_workspace && d.has_span && !blood.drive_core.pkg_external_dir(d.path)))
+            && (d.id.hi != 0u64 || d.id.lo != 0u64)
     ]
     if open_products.len() == 0u64 {
         let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
@@ -403,6 +409,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
     lsp_enrich_implicit_variants(mut be, mut cs, read, uri_by_rel, by_uri)
     blood.query.QuerySession.into_resident(move cs, mut be.resident)
+    be.clean = by_uri.len() == 0
     lsp_build_diag_reply(be.open_docs, by_uri)
 }
 
@@ -609,6 +616,15 @@ priv fn lsp_resolve_hover(
     }
     // Prefer a strictly tighter navigation definition span (such as an explicit type reference,
     // `Self`, trait/impl header, or generic argument), matching `lsp_resolve_definition`.
+    if is_live && lsp_expression_type(be, doc.uri, byte_offset) is .Some(t) {
+        let local = lsp_lookup_nav(be, doc.uri, byte_offset)
+        let encloses_local = local is .Some(h) && h.target is .Local && h.span.len() < t.0.len() && h.span.contains(byte_offset)
+        let tighter = !(expr_hit is .Some(e) && e.0.len() <= t.0.len())
+            && !(nav_hit is .Some(n) && n.0.len() <= t.0.len()) && !encloses_local
+        if tighter {
+            return blood.lsp.build_hover(t.1, "", "", .Some(t.0), snap.line_index, snap.text, be.encoding)
+        }
+    }
     let (span, ti) = match (expr_hit, nav_hit) {
         (.Some((esp, eti)), .Some((nsp, nti))) => if nsp.len() < esp.len() { (nsp, nti) } else { (esp, eti) }
         (.None, .Some(nh)) => nh
@@ -664,7 +680,11 @@ priv fn lsp_backend_handle(
             lsp_refresh(mut be)
         }
         .DidChange { doc } => {
+            // Duplicate full-text notifications still advance the version.
+            // Never suppress an error, a save, or a reference/rename refresh.
+            let same = be.clean && be.semantic.fresh && be.open_docs.get_view_str(doc.uri) is .Some(prev) && prev.text == doc.text
             be.open_docs.insert(doc.uri.clone(), doc)
+            if same { return lsp_build_diag_reply(be.open_docs, Map.new()) }
             lsp_refresh(mut be)
         }
         .DidSave { .. } => lsp_refresh(mut be)
@@ -702,8 +722,12 @@ priv fn lsp_backend_handle(
             }
             .Definition { id, result, token }
         }
+        .SymbolUses { id, doc, byte_offset, include_decl, new_name, token } => {
+            let result = lsp_symbol_uses(mut be, doc, byte_offset, include_decl, new_name)
+            .SymbolUses { id, result, token }
+        }
         .Completion { id, doc, byte_offset, token } => {
-            .Completion { id, result: lsp_complete_doc(be, doc, byte_offset), token }
+            .Completion { id, result: lsp_complete_live(be, doc, byte_offset), token }
         }
         .DocumentSymbols { id, doc, token } => {
             lsp_ensure_roots(mut be)

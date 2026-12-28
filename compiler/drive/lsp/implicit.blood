@@ -1179,7 +1179,7 @@ priv fn lsp_collect_implicit_candidates(
             } else {
                 (Map.new(), Set.new())
             }
-            if expr_wants.len() > 0 || pat_eids.len() > 0 {
+            if expr_wants.len() > 0 || pat_eids.len() > 0 || read.defs[ri].def.exprs.len() > 0 {
                 candidates.push(LspImplicitCandidate {
                     def_idx: di,
                     read_row: ri,
@@ -1307,6 +1307,19 @@ priv fn lsp_enrich_candidate(
     }
     ctx.owner_id = .Some(id)
     ctx.slot_lineages = move slot_lineages
+    let info = be.defs[cand.def_idx]
+    if be.semantic.files.remove(info.path) is .Some(file) {
+        let record = read.defs[cand.read_row]
+        let names = blood.drive_core.slot_names_of(.Some(blood.Presentation {
+            name: record.display.clone(), docs: "", locals: [], slots: k2_slot_names(read, record),
+            type_params: record.sidecar.type_params.clone()
+        }))
+        lsp_checked_receivers(mut cs, mut ctx, cfg, record, info.span.lo, def_id_to_idx, names, mut file)
+        for op_cfg in ops {
+            lsp_checked_receivers(mut cs, mut ctx, op_cfg, record, info.span.lo, def_id_to_idx, names, mut file)
+        }
+        be.semantic.files.insert(info.path.clone(), move file)
+    }
     if cand.expr_wants.len() > 0 {
         let hits = LspExprHits {}
         lsp_cfg_collect_implicit_exprs(mut cs, mut ctx, cfg, cand.expr_wants, mut hits, 0)

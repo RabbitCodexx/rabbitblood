@@ -4,6 +4,7 @@ namespace blood.drive;
 /// Keys in the navigation table are exact binder offsets, never bare names.
 priv struct LspReceiver {
     owner: u64
+    traits: Vec<u64> = []
     args: Vec<Option<u64>> = []
 }
 
@@ -20,6 +21,7 @@ priv struct LspField {
 }
 
 priv struct LspMembers {
+    layout: Vec<str> = []
     methods: Map<u64, Vec<(str, u64)>> = Map.new()
     resolver: LspTypeResolver = LspTypeResolver {}
     fields: Map<u64, Vec<LspField>> = Map.new()
@@ -147,10 +149,18 @@ priv fn lsp_fields_for(be: LspBackend, nav: LspDocNav, recv: LspReceiver) -> Vec
     [f.clone() for f in fields if local || !f.hidden]
 }
 
-/// Resolve a dotted chain from the existing lexical navigation index.
-/// Calls, indices and unresolved generic arguments stop the walk.
+/// Prefer checked and inferred expression types, then use lexical bindings
+/// for a repaired draft. Never reuse a receiver from an older document.
 priv fn lsp_member_receiver(be: LspBackend, nav: LspDocNav, tokens: Vec<blood.LexToken>, dot: u64) -> Option<LspReceiver> {
     if dot == 0 || dot >= tokens.len() || tokens[dot].text != "." { return .None }
+    if be.semantic.fresh && be.semantic.files.get_view_str(nav.origin.rel) is .Some(file) {
+        if file.receivers.get_cloned(tokens[dot - 1].span.hi.to_u64()) is .Some(r) { return .Some(r) }
+    }
+    lsp_lexical_receiver(be, nav, tokens, dot)
+}
+
+priv fn lsp_lexical_receiver(be: LspBackend, nav: LspDocNav, tokens: Vec<blood.LexToken>, dot: u64) -> Option<LspReceiver> {
+    if dot == 0 || dot >= tokens.len() { return .None }
     let start = dot - 1
     while start >= 2 && tokens[start - 1].text == "." {
         if dot - start > 64 { return .None }
@@ -194,6 +204,27 @@ priv fn lsp_field_hit(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Option
     .None
 }
 
+/// A dangling dot may prevent the first successful parse of the file.
+/// Analyze a repaired overlay without changing diagnostics or last-good
+/// navigation. Keep the inexpensive binder path for ordinary field access.
+priv fn lsp_complete_live(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Vec<blood.lsp.CompletionItem> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let items = lsp_complete_doc(be, doc, at)
+    if items.len() > 0 || at == 0 || at > doc.text.len() || doc.text.len() > 262144 || doc.text.byte(at - 1) != '.' { return items }
+    let tokens = try { blood.parse_lex(doc.text)? } catch { blood.Rejected { .. } => return [] }
+    if !tokens.any({ t => t.text == "." && t.span.hi.to_u64() == at }) { return [] }
+    let text = "${doc.text[0..at]}placeholder${doc.text[at..doc.text.len()]}"
+    let probe = lsp_backend_new(be.cfg.clone())
+    defer lsp_backend_close(mut probe)
+    probe.open_docs = be.open_docs.clone()
+    probe.encoding = be.encoding
+    let index = blood.lsp.LineIndex.build(text)
+    let draft = blood.lsp.OpenDoc { uri: doc.uri.clone(), language_id: "blood", version: doc.version, text, index }
+    probe.open_docs.insert(doc.uri.clone(), draft.clone())
+    let _ = lsp_refresh(mut probe)
+    if !probe.semantic.fresh { return [] }
+    lsp_complete_doc(probe, draft, at)
+}
+
 priv fn lsp_complete_doc(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Vec<blood.lsp.CompletionItem> {
     let text = doc.text
     if at == 0 || at > text.len() || text.len() > 262144 { return [] }
@@ -210,10 +241,10 @@ priv fn lsp_complete_doc(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Vec
         let dot = if bare { i } else { i - 1 }
         // A dangling dot cannot parse. Complete just that expression in a
         // scratch tree, preserving binder and receiver offsets before it.
-        let recv = if bare || !(be.snapshots.get_cloned(doc.uri) is .Some(snap) && snap.text == text) {
+        let recv = if !be.semantic.fresh || !(be.snapshots.get_cloned(doc.uri) is .Some(snap) && snap.text == text) {
             let repaired = "${text[0..at]}placeholder${text[at..text.len()]}"
             let live = lsp_build_doc_nav(nav.origin, repaired, be.members.resolver)
-            lsp_member_receiver(be, live, tokens, dot)
+            lsp_lexical_receiver(be, live, tokens, dot)
         } else {
             lsp_member_receiver(be, nav, tokens, dot)
         }
@@ -232,6 +263,7 @@ priv fn lsp_complete_doc(be: LspBackend, doc: blood.lsp.OpenDoc, at: u64) -> Vec
                 if out.len() == 64 { break }
             }
         }
+        lsp_trait_completions(be, r, prefix, mut out)
         return out
     }
     let out = lsp_complete_tokens(tokens, prefix)

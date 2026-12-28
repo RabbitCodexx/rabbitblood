@@ -67,6 +67,7 @@ priv fn null_reply(move action: LspAction) -> LspReply {
         .Hover { id, token, .. } => .Hover { id, result: .None, token },
         .Definition { id, token, .. } => .Definition { id, result: .None, token },
         .Completion { id, token, .. } => .Completion { id, result: [], token },
+        .SymbolUses { id, token, .. } => .SymbolUses { id, result: .Locations([]), token },
         .DocumentSymbols { id, token, .. } => .DocumentSymbols { id, result: [], token },
         .WorkspaceSymbols { id, token, .. } => .WorkspaceSymbols { id, result: [], token },
     }
@@ -156,6 +157,7 @@ fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) -> LspR
             }
         },
         LspAction.Completion { id, token, .. } => .Completion { id, result: [], token },
+        LspAction.SymbolUses { id, token, .. } => .SymbolUses { id, result: .Locations([]), token },
         LspAction.DocumentSymbols { id, token, .. } => {
             LspReply.DocumentSymbols {
                 id,
@@ -181,6 +183,7 @@ priv fn lsp_test_action_token(ev: LspEvent) -> u64 {
             LspAction.Definition { token, .. } => token,
             LspAction.DocumentSymbols { token, .. } => token,
             LspAction.Completion { token, .. } => token,
+            LspAction.SymbolUses { token, .. } => token,
             LspAction.WorkspaceSymbols { token, .. } => token,
             _ => 0u64,
         },
@@ -364,6 +367,8 @@ test "lsp protocol: InitializeResult and recursive DocumentSymbol round-trip wit
     assert wire.contains("\"workspaceSymbolProvider\":true")
     assert wire.contains("\"foldingRangeProvider\":true")
     assert wire.contains("\"completionProvider\"")
+    assert wire.contains("\"referencesProvider\":true")
+    assert wire.contains("\"renameProvider\":true")
     assert wire.contains("\"serverInfo\":{\"name\":\"blood\",\"version\":\"0.0.5\"}")
     let init_back: InitializeResult = std.json.decode<InitializeResult>(wire)?
     assert init_back == init_res

@@ -5159,3 +5159,43 @@ test "lsp semantic completion follows a nested generic receiver across files and
         assert names.len() == 1 && names[0].label == "sampleTemp"
     }
 }
+
+test "lsp semantic completion resolves traits and validates cross-file edits" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "lsp-edits")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let lib = """
+        namespace app
+        pub struct Station { pub latitude: u64 }
+        pub trait Tag { fn tag(s: Self) -> u64 }
+        impl Tag for Station { fn tag(s: Station) -> u64 { s.latitude } }
+        pub fn station() -> Station { Station { latitude: 3 } }
+        """
+        let src = "namespace app\npub fn readStation() -> u64 { station().latitude }\n"
+        lt_put("$root/main.blood", src)?
+        lt_put("$root/lib.blood", lib)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let peer = blood.lsp.path_to_uri("$root/lib.blood")?
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()?, std_store: .Some("0") })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let doc = lt_doc(uri.clone(), 7, src.clone())
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: doc.clone() })
+        let at = lt_find_byte(src, "station()")
+        let locations = lsp_symbol_uses(mut be, doc, at, false, .None)
+        assert locations is .Locations(locs) && locs.len() == 1 && locs[0].uri == uri
+        let changed = lsp_symbol_uses(mut be, doc, at, true, .Some("fetchStation"))
+        assert changed is .Edits(ws) && ws.document_changes.len() == 2
+        assert changed is .Edits(ws) && ws.document_changes.any({ c => c.text_document.uri == peer && c.text_document.version is .None })
+        assert changed is .Edits(ws) && ws.document_changes.any({ c => c.text_document.uri == uri && c.text_document.version == .Some(7) })
+        assert lsp_symbol_uses(mut be, doc, at, true, .Some("readStation")) is .Refused
+        assert lsp_symbol_uses(mut be, doc, at, true, .Some("fn")) is .Refused
+        let draft = src.replace("latitude", "ta")
+        let live = lt_doc(uri.clone(), 8, draft.clone())
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: live.clone() })
+        let items = lsp_complete_doc(be, live, lt_find_byte(draft, ".ta") + 3)
+        assert items.len() == 1 && items[0].label == "tag" && items[0].kind == 2
+    }
+}

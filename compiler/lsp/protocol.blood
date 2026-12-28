@@ -246,6 +246,8 @@ pub struct ServerCapabilities {
     text_document_sync: TextDocumentSyncOptions,
     hover_provider: bool,
     definition_provider: bool,
+    references_provider: bool = true,
+    rename_provider: bool = true,
     completion_provider: CompletionOptions = CompletionOptions {},
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
@@ -319,6 +321,49 @@ pub struct DidSaveTextDocumentParams {
 pub struct TextDocumentPositionParams {
     @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,
     position: Position,
+}
+
+@derive(std.Json, Copy)
+priv struct ReferenceContext {
+    @std.Json(rename: "includeDeclaration") include_declaration: bool,
+}
+
+@derive(std.Json)
+priv struct ReferenceParams {
+    @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,
+    position: Position,
+    context: ReferenceContext,
+}
+
+@derive(std.Json)
+priv struct RenameParams {
+    @std.Json(rename: "textDocument") text_document: TextDocumentIdentifier,
+    position: Position,
+    @std.Json(rename: "newName") new_name: str,
+}
+
+/// An unopened document has a JSON null version, as required by LSP.
+@derive(std.Json)
+pub struct EditDocument {
+    pub uri: str,
+    pub version: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct RenameEdit {
+    pub range: Range,
+    @std.Json(rename: "newText") pub new_text: str,
+}
+
+@derive(std.Json)
+pub struct RenameDocument {
+    @std.Json(rename: "textDocument") pub text_document: EditDocument,
+    pub edits: Vec<RenameEdit>,
+}
+
+@derive(std.Json)
+pub struct RenameWorkspace {
+    @std.Json(rename: "documentChanges") pub document_changes: Vec<RenameDocument>,
 }
 
 /// Parameters of `textDocument/documentSymbol`.

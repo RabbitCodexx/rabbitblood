@@ -107,7 +107,11 @@ priv struct LspBackend {
     priv snapshots: blood.lsp.SnapshotStore = blood.lsp.SnapshotStore.new()
     priv nav_by_uri: Map<str, LspDocNav> = Map.new()
     priv members: LspMembers = LspMembers {}
+    priv semantic: LspSemantic = LspSemantic {}
+    priv inspect_workspace: bool = false
+    priv clean: bool = false
     priv defs: Vec<LspDefInfo> = []
+    priv signature_sources: Map<u64, str> = Map.new()
     priv defs_by_path: Map<str, Vec<u64>> = Map.new()
     /// Non-empty per-definition expression-target maps (`expr_id -> def_index`), keyed by
     /// `LspDefInfo.def_index` (index into `defs`) and populated only for loaded open-document
