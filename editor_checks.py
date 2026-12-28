@@ -141,7 +141,11 @@ def exercise(exe, root):
     ask(65, "fn check() -> str { let s = station(); s.desc|ribe() }", "definition")
     ask(66, "fn check(xs: Vec<u64>) -> u64 { let s = station(); let _ = s.describe(); xs.le|n() }",
         "hover")
-    send("shutdown", {}, 67)
+    ask(67, "fn check(xs: Vec<u64>) -> bool { let _ = xs.len(); xs.is_em|pty_linear() }", "hover")
+    ask(68, "fn check(xs: Vec<u64>) -> str { let _ = xs.len(); station().desc|ribe() }", "definition")
+    ask(69, "fn check(xs: Vec<u64>) -> u64 { xs.missing_na|me() }", "definition")
+    ask(70, "fn check(xs: Vec<u64>) -> u64 { xs.len() + xs.le|n() }", "hover")
+    send("shutdown", {}, 71)
     send("exit", {})
 
     env = {k: v for k, v in os.environ.items() if k.upper() in
@@ -166,7 +170,7 @@ def exercise(exe, root):
             if "error" in msg or msg["id"] in replies:
                 raise ValueError(msg)
             replies[msg["id"]] = msg["result"]
-    assert set(replies) == set(range(1, 68))
+    assert set(replies) == set(range(1, 72))
     assert replies[1]["capabilities"]["referencesProvider"]
     assert replies[1]["capabilities"]["renameProvider"]
     assert replies[1]["capabilities"]["completionProvider"]["triggerCharacters"] == ["."]
@@ -207,6 +211,10 @@ def exercise(exe, root):
     for request in [48, 51, 52, 61, 65]:
         assert replies[request]["uri"].lower() == peer.as_uri().lower()
         assert replies[request]["range"]["start"]["line"] == 3
+    assert "is_empty_linear" in replies[67]["contents"]["value"]
+    assert replies[68] == replies[65]
+    assert not replies[69]
+    assert "len" in replies[70]["contents"]["value"]
     assert "len" in replies[66]["contents"]["value"]
     assert "len" in replies[49]["contents"]["value"]
     assert replies[50] is None

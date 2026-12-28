@@ -136,3 +136,22 @@ COFF or ELF object header. This excludes the x64 SDK library paths.
 The manifest records compiler, Clang and object hashes. The check stops
 before linking. It does not install anything on a device, build an APK
 or demonstrate native execution on either architecture.
+
+## Link ARM64 libraries and check the example
+
+Follow the portable compute instructions in [SDK.md](SDK.md) with --host.
+From the kit source checkout, run the following against that output.
+
+~~~powershell
+python -B portable_checks.py C:\results\kernels --emulate --sdk C:\sdk17
+~~~
+
+The optional --sdk checks rejected builds and output isolation.
+The optional --emulate switch needs the Unicorn Python module. It executes
+the exported ARM64 instructions from both files with a simulated stack and
+register arguments. The checks also call the x64 DLL natively, compare results
+against Python, and reject mutated machine headers. Device loading and OS
+integration require separate tests. Only use trusted build outputs.
+
+Use editor_bench.py with --mixed to time edits combining a workspace
+companion and Vec.len in the same expression.

@@ -245,3 +245,29 @@ until the function returns. Results must be numeric scalars. The generated
 .pyi file supplies positional signatures for editors. Unsupported signatures
 stop generation before output publication. Calls hold the GIL. The adapter
 does not sandbox native code.
+
+## Build portable compute libraries
+
+Use 64-bit Python 3.11+ on the Windows x64 build host. Run this from the SDK
+root with a new output directory and trusted source.
+
+~~~powershell
+python -B tools\portable.py examples\compute.blood .\kernels rb_lerp rb_dist2 rb_limit --host
+~~~
+
+The command creates compute.h, a SHA-256 manifest, a Windows ARM64 DLL
+and import library, and an Android ARM64 API 28 libcompute.so with 16 KiB
+load alignment. The optional --host adds an x64 Windows DLL for testing.
+Include the header and link the matching import library on Windows. For
+Android, put libcompute.so under src/main/jniLibs/arm64-v8a and link it
+from native code using the header. Java or Kotlin calls require a JNI adapter.
+
+Use one LF-encoded Blood source file in namespace sample with a sample.main
+entry, as in the example. Name the C exports rb_* and keep them reachable.
+Only f64 results with one through eight f64 parameters are supported.
+The linker takes user shards only. Code requiring the Blood runtime, standard
+library objects, an allocator, external calls or OS services may fail to link.
+The tool rejects unexpected exports, imports, target headers and signatures.
+Use a short writable TEMP path for the compiler cache. If cleanup is blocked
+the temporary cache can remain. This cross-builder does not create applications,
+install anything on a device or run the compiler on ARM64.

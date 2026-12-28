@@ -12,7 +12,7 @@ $python=(Get-Command python.exe).Source
 $py=Split-Path $python
 $null=Get-Command cl.exe,lib.exe
 Copy-Item -LiteralPath "$PSScriptRoot/sources" -Destination "$Build/" -Recurse
-foreach($f in 'pack.py','rbpython.py','generator_checks.py','setup.cpp','Stage.ps1','smoke.py','python_checks.py'){Copy-Item -LiteralPath "$PSScriptRoot/$f" -Destination "$Build/"}
+foreach($f in 'pack.py','portable.py','rbpython.py','generator_checks.py','setup.cpp','Stage.ps1','smoke.py','python_checks.py'){Copy-Item -LiteralPath "$PSScriptRoot/$f" -Destination "$Build/"}
 $env:BLOOD_DB="$Build/python-db"
 $env:BLOOD_CACHE_DIR="$Build/python-cache"
 $env:BLOOD_STD_STORE="$Compiler/std-store"

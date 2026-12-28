@@ -22,6 +22,8 @@ foreach($f in 'ucrt','libucrt'){Copy-Item -LiteralPath "$($sdk.FullName)/ucrt/x6
 foreach($f in 'kernel32','user32','gdi32','shell32','uuid','advapi32','ole32','oleaut32','ws2_32','bcrypt','synchronization','ntdll','psapi','winmm','userenv','shlwapi','comdlg32','comctl32','version','crypt32','secur32','iphlpapi','dbghelp','normaliz','dwmapi','imm32','d3d12','dxgi','dwrite','dcomp','dxguid'){
     Copy-Item -LiteralPath "$($sdk.FullName)/um/x64/$f.lib" -Destination "$lib/" -Force
 }
+Copy-Item -LiteralPath "$here/portable.py" -Destination "$Destination/tools/" -Force
+Copy-Item -LiteralPath "$here/sources/compute.blood" -Destination "$Destination/examples/" -Force
 Copy-Item -LiteralPath "$here/rbpython.py" -Destination "$Destination/tools/" -Force
 Copy-Item -LiteralPath "$here/sources/rbpython.obj" -Destination "$llvmBin/" -Force
 Copy-Item -LiteralPath "$here/sources/rbpython.c" -Destination "$Destination/src/" -Force
