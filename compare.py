@@ -40,7 +40,11 @@ def run(cmd, cwd, env):
 def check(app, data, result):
     if result.stderr:
         raise ValueError(f'unexpected stderr: {result.stderr[:200]!r}')
-    if app == 'bsort':
+    if app == 'btoml':
+        ok = result.stdout.replace(b'\r\n', b'\n') == b'15\n'
+    elif app == 'bhash':
+        ok = result.stdout.split() == [digest(data).encode(), b'input.txt']
+    elif app == 'bsort':
         # Compare every record, including duplicates, allowing Windows newlines.
         expected = b''.join(sorted(data.splitlines(keepends=True)))
         ok = result.stdout.replace(b'\r\n', b'\n') == expected
@@ -55,7 +59,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('upstream', 'std', 'sdk', 'checkout', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
-    parser.add_argument('--app', choices=('bwc', 'bsort'), required=True)
+    parser.add_argument('--app', choices=('bwc', 'bsort', 'bhash', 'btoml'), required=True)
     parser.add_argument('--builds', type=int, default=6)
     parser.add_argument('--runs', type=int, default=24)
     args = parser.parse_args()
@@ -67,6 +71,13 @@ def main():
     files = snapshot(args.checkout / 'apps' / app)
     if 'package.blood' not in files or 'main.blood' not in files:
         parser.error('checkout must contain the upstream app')
+    if app == 'btoml':
+        dep = snapshot(args.checkout / 'pkg/toml')
+        if 'package.blood' not in dep:
+            parser.error('checkout must contain pkg/toml')
+        files = {f'apps/btoml/{k}': v for k, v in files.items()}
+        files.update({f'pkg/toml/{k}': v for k, v in dep.items()})
+        files['workspace.blood'] = b'Workspace { members: ["pkg/toml", "apps/btoml"] }\n'
     compilers = {'upstream': (args.upstream.resolve(), args.std.resolve()),
                  'rabbit': (sdk / 'bin/rabbitblood.exe', sdk / 'share/blood/std-store')}
     tool = sdk / 'bin/rabbit-toolchain/clang.exe'
@@ -78,9 +89,15 @@ def main():
     out.mkdir(parents=True)
     data = b''.join(f'station-{i * 27113 % 40000:05d} {i % 17:02d}\n'.encode()
                     for i in range(80000))
+    if app == 'btoml':
+        data = b'[readings]\n' + b''.join(f's{i:05d} = {i % 17}\n'.encode() for i in range(4096))
     (out / 'input.txt').write_bytes(data)
     flags = ['--self-profile', 'build', app + '.main', '--release', '--opt', '3', '-o', 'app.exe']
     operands = (['-l', '-w', '-c'] if app == 'bwc' else []) + ['input.txt']
+    if app == 'bhash':
+        operands = ['--sha256', 'input.txt']
+    if app == 'btoml':
+        operands = ['--get', 'readings.s04095', 'input.txt']
     info = dict(app=app, flags=flags, operands=operands, jobs=4, threads=8, builds=args.builds,
                 runs=args.runs, clang=file_hash(tool), sources=manifest(files), input=digest(data))
     for label, (compiler, std) in compilers.items():

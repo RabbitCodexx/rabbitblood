@@ -55,6 +55,8 @@ name that does not exist yet. From this repository run the following.
 ```powershell
 python compare.py --upstream C:\up\blood.exe --std C:\up\std-store --sdk C:\RabbitBlood --checkout C:\blood --app bwc --out C:\results\words
 python compare.py --upstream C:\up\blood.exe --std C:\up\std-store --sdk C:\RabbitBlood --checkout C:\blood --app bsort --out C:\results\sort
+python compare.py --upstream C:\up\blood.exe --std C:\up\std-store --sdk C:\RabbitBlood --checkout C:\blood --app bhash --out C:\results\hash
+python compare.py --upstream C:\up\blood.exe --std C:\up\std-store --sdk C:\RabbitBlood --checkout C:\blood --app btoml --out C:\results\toml
 ```
 
 Each comparison defaults to six cold builds and 24 process runs per compiler.
@@ -64,9 +66,11 @@ four jobs and eight threads, and gives each build fresh project and cache
 directories. The OS page cache is left intact. Installed backing objects are
 allowed and counted. Compare both the object counts and the timing spread.
 
-The deterministic input contains 80,000 ASCII rows. Each build must run
-successfully. Every run checks the complete sorted records or the line,
-word and byte counts against Python and requires identical stdout between
+The TOML test combines the upstream application and its parser package
+in a two-member workspace. It queries the last of 4,096 station readings.
+The other applications process 80,000 ASCII rows. Each build must run
+successfully. Every run checks the requested reading, the complete sorted
+records, the line, word and byte counts or the SHA-256 digest against Python and requires identical stdout between
 variants. Execution times include process startup and captured output, with
 the independent checks outside the timer. The final executable for each
 variant is used for the runtime trials.
@@ -76,3 +80,22 @@ order, compiler label and output hash. Build folders contain raw profiles
 that may include local paths. Use the medians and sample deviations to
 describe these specific compiler distributions and applications. They
 cannot establish a language-wide ranking or isolate a single optimization.
+
+## Measure live editor changes
+
+Run each trusted compiler against its matching sealed standard library.
+Choose a fresh output directory for each session.
+
+```powershell
+python editor_bench.py C:\up\blood.exe C:\up\std-store C:\results\up-1
+python editor_bench.py C:\RabbitBlood\bin\rabbitblood.exe C:\RabbitBlood\share\blood\std-store C:\results\rabbit-1
+```
+
+The server reads 160 types and their companion methods from a sibling
+file. Each edit changes the public function name and a literal in a call
+through a factory result. The client waits for the new document symbol
+and rejects errors. Each edit is repeated with identical text and a higher
+version to measure duplicate handling separately. After two warmup pairs,
+the client records ten pairs of round-trip times in milliseconds in
+`times.json`. Run several sessions in alternating order and compare each
+category separately. Timings exclude startup and include client framing.

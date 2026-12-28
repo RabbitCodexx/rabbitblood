@@ -122,7 +122,21 @@ def exercise(exe, root):
     ask(51, "fn check(x: Station) -> str { x.cap|tion() }", "definition")
     send("textDocument/didClose", dict(textDocument=dict(uri=peer.as_uri())))
     ask(52, "fn check(x: Station) -> str { x.desc|ribe() }", "definition")
-    send("shutdown", {}, 53)
+    ask(53, item + "fn check(co|unt: u64) -> u64 { Item { count }.count }",
+        "rename", newName="qty")
+    ask(54, item + "fn check(count: u64) -> u64 { Item { count }.co|unt }", "references",
+        context=dict(includeDeclaration=True))
+    ask(55, item + "pub struct Other { pub count: u64 }\n"
+        "fn check(x: Item, y: Other) -> u64 { x.co|unt + y.count }", "rename", newName="qty")
+    ask(56, "fn check(xs: Vec<u64>) -> u64 { let |v = xs[0]; v }", "hover")
+    ask(57, "fn check<T>(xs: Vec<T>) { let |v = xs[0]; let _ = v }", "hover")
+    ask(58, "fn check(n: u64) -> u64 { let |v = { n + 1 }; v }", "hover")
+    ask(59, "fn check(xs: Vec<u64>) -> bool { let v = xs[0]; let |v = v > 1; v }", "hover")
+    ask(60, "fn check(xs: Vec<u64>) -> bool { let |v = xs[0]; let v = v > 1; v }", "hover")
+    ask(61, "fn check() -> str { station().desc|ribe() }", "definition")
+    ask(62, item + "fn check(count: u64, qty: u64) -> u64 { Item { count }.co|unt + qty }",
+        "rename", newName="qty")
+    send("shutdown", {}, 63)
     send("exit", {})
 
     env = {k: v for k, v in os.environ.items() if k.upper() in
@@ -140,14 +154,14 @@ def exercise(exe, root):
             raise ValueError("Malformed language server frame")
         msg = json.loads(wire.read(int(size)))
         if "id" in msg:
-            if msg["id"] in {18, 19, 21, 23, 32, 40, 41}:
+            if msg["id"] in {18, 19, 21, 23, 32, 40, 62}:
                 assert msg["error"]["code"] == -32602 and msg["id"] not in replies, msg
                 replies[msg["id"]] = None
                 continue
             if "error" in msg or msg["id"] in replies:
                 raise ValueError(msg)
             replies[msg["id"]] = msg["result"]
-    assert set(replies) == set(range(1, 54))
+    assert set(replies) == set(range(1, 64))
     assert replies[1]["capabilities"]["referencesProvider"]
     assert replies[1]["capabilities"]["renameProvider"]
     assert replies[1]["capabilities"]["completionProvider"]["triggerCharacters"] == ["."]
@@ -179,8 +193,13 @@ def exercise(exe, root):
     for request, counts in [(33, [1, 3]), (39, [2]), (42, [3]), (43, [3]),
                             (44, [3]), (45, [2]), (46, [1, 2])]:
         assert sorted(len(c["edits"]) for c in replies[request]["documentChanges"]) == counts, request
-    assert len(replies[47]) == 3
-    for request in [48, 51, 52]:
+    for request, replacements in [(41, ["qty", "qty: count", "qty"]),
+                                  (53, ["qty", "count: qty"]), (55, ["qty", "qty"])]:
+        changes = replies[request]["documentChanges"]
+        assert len(changes) == 1 and changes[0]["textDocument"]["version"] == request
+        assert [e["newText"] for e in changes[0]["edits"]] == replacements, changes
+    assert len(replies[47]) == len(replies[54]) == 3
+    for request in [48, 51, 52, 61]:
         assert replies[request]["uri"].lower() == peer.as_uri().lower()
         assert replies[request]["range"]["start"]["line"] == 3
     assert "len" in replies[49]["contents"]["value"]
@@ -188,7 +207,8 @@ def exercise(exe, root):
     for request, spelling in [(34, "Vec<Station>"), (35, "u64"), (36, "u64"),
                               (37, "Station"), (38, "Station")]:
         assert spelling in replies[request]["contents"]["value"], (request, replies[request])
-    for request, spelling in [(26, "u64"), (27, "bool"), (28, "str")]:
+    for request, spelling in [(26, "u64"), (27, "bool"), (28, "str"), (56, "u64"),
+                              (57, "T"), (58, "u64"), (59, "bool"), (60, "u64")]:
         assert f"\n{spelling}\n" in replies[request]["contents"]["value"]
     assert peer.read_bytes() == lib.encode() and main.read_bytes() == b"namespace app\n"
     print("SDK editor checks passed including expressions, traits, references and versioned renames")

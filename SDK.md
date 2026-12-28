@@ -59,7 +59,8 @@ trait names and specialized implementations can produce no suggestions.
 Completion requires lexable input up to 256 KiB and returns up to 64
 items. A dangling dot can trigger a separate in-memory analysis.
 Hover follows declared types, local aliases and checked initializer
-results. For example, hover over `xs` in `xs[0].latitude` to see the
+results. Checked reads are matched to their lexical binding, including
+shadowed names, indexed elements and block results. For example, hover over `xs` in `xs[0].latitude` to see the
 parameter type `Vec<Station>`. Hovering over a local initialized from
 `xs[0]` can show its element type. Some lowered, generic or incomplete
 expressions have no unique type at the selected position.
@@ -72,10 +73,12 @@ Generated code, dependencies, pattern shorthand and dynamic trait dispatch
 can be missing. This is a snapshot of one project.
 
 **Rename Symbol** supports ordinary workspace functions, constants,
-structs, enums, traits, explicit struct fields and local bindings.
+structs, enums, traits, struct fields and local bindings.
 For example, renaming `count` in `Item { count: 4 }` updates the matching
-field declaration and accesses. Expand shorthand such as `Item { count }`
-first. Local renames can ignore unrelated functions that reuse the same
+field declaration and accesses. In `Item { count }`, renaming the field to
+`qty` produces `Item { qty: count }`. Renaming the local instead produces
+`Item { count: qty }`. Select a declaration or explicit access to target
+the field. Selecting the shorthand targets the local. Local renames can ignore unrelated functions that reuse the same
 name. The server refuses conflicting names, unresolved uses, invalid
 drafts and unsupported targets, including ambiguous same-name occurrences.
 Choose a fresh ASCII identifier of up to 128 bytes.
