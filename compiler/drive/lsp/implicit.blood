@@ -1310,8 +1310,21 @@ priv fn lsp_enrich_candidate(
     let info = be.defs[cand.def_idx]
     if be.semantic.files.remove(info.path) is .Some(file) {
         let record = read.defs[cand.read_row]
+        // Dot resolution can reorder or extend the slots in checked
+        // bodies. Render direct types in the same space as deep paths.
+        let slots: Vec<str> = Vec.with_capacity(ctx.slot_lineages.len())
+        for lineage in ctx.slot_lineages {
+            let name = match lineage {
+                .Some(lin) => {
+                    let target = blood.query.as_id(lin)
+                    k2_name_at(read.by_id_names, target) ?? query_binding_name(mut cs, mut ctx.diag_cache, target)
+                }
+                .None => ""
+            }
+            slots.push(name)
+        }
         let names = blood.drive_core.slot_names_of(.Some(blood.Presentation {
-            name: record.display.clone(), docs: "", locals: [], slots: k2_slot_names(read, record),
+            name: record.display.clone(), docs: "", locals: [], slots,
             type_params: record.sidecar.type_params.clone()
         }))
         // A call result may name a type reachable only through the

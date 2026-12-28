@@ -540,6 +540,16 @@ pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: T
     discover_win_lld_toolchain_cached_for(cache_dir, cc_prog, target, host_path_style())
 }
 
+/// Direct COFF linking requires proof that Clang loaded no configuration.
+/// A driver-local clang.cfg (including the Windows SDK's library paths)
+/// makes that probe wasteful. Delegate to the real driver even if this
+/// particular Clang ignores the file. Never translate config flags here.
+priv fn win_lld_defer_to_config(driver: str, disabled: bool) -> bool needs { std.os.Libc } {
+    if disabled || ascii_lower(path_basename(driver)) != "clang.exe" { return false }
+    let parent = host_path_parent_dir(driver, .Windows)
+    parent != "" && host_path_is_file(host_path_join(parent, "clang.cfg", .Windows))
+}
+
 priv fn discover_win_lld_toolchain_cached_for(
     cache_dir: str, cc_prog: str, target: Target, style: PathStyle,
 ) -> Option<WinLldToolchain> needs { std.os.Libc } {
@@ -548,6 +558,10 @@ priv fn discover_win_lld_toolchain_cached_for(
     let resolved: Option<str> = match clang_config_resolve_cc(cc_prog, style) {
         .Some((found, _)) => .Some(found),
         .None => .None,
+    }
+    let disabled = clang_default_config_disabled()
+    if style is .Windows && resolved is .Some(driver) && win_lld_defer_to_config(driver, disabled) {
+        return .None
     }
     let before: Option<str> = if resolved is .Some(p) { link_file_stamp(p) } else { .None }
     let cross_arch = std.os.target() is .Windows && win_is_cross_arch(target, windows_host_cpu())
@@ -561,7 +575,7 @@ priv fn discover_win_lld_toolchain_cached_for(
         win_sdk_ver: env_text("WindowsSDKVersion"),
         ucrt_sdk: env_text("UniversalCRTSdkDir"),
         ucrt_ver: env_text("UCRTVersion"),
-        no_default_config: if clang_default_config_disabled() { "1" } else { "0" },
+        no_default_config: if disabled { "1" } else { "0" },
         compiler_path: driver_env_presence("COMPILER_PATH"),
         gcc_exec_prefix: driver_env_presence("GCC_EXEC_PREFIX"),
     }

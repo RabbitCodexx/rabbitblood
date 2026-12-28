@@ -602,6 +602,24 @@ test "drive test_runner: direct lld-link rejects non-own @response-file and unsa
     assert no_rsp_ok.contains("/OUT:r.tmp") && no_rsp_ok.contains("/OPT:REF") && no_rsp_ok.contains("/DEBUG")
 }
 
+test "win_lld defers configured Windows Clang to the driver and observes config removal" {
+    if !std.os.windows() { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("win-lld-config")?
+        defer { std.os.remove_all(dir) ?? () }
+        let driver = path_join_sep(dir, "Clang.EXE")
+        let config = path_join_sep(dir, "clang.cfg")
+        assert !win_lld_defer_to_config(driver, false)
+        write_rsp(config, "--target=x86_64-pc-windows-msvc\n")?
+        assert win_lld_defer_to_config(driver, false)
+        assert !win_lld_defer_to_config(driver, true)
+        assert !win_lld_defer_to_config(path_join_sep(dir, "alternate.exe"), false)
+        assert !win_lld_defer_to_config("clang.exe", false)
+        std.os.unlink(config)?
+        assert !win_lld_defer_to_config(driver, false)
+    }
+}
+
 test "win_lld negative cache refuses to latch when no watch path is absent" {
     provide { std.os.Libc } {
         let dir = scratch_work_dir("win-lld-neg-latch")?

@@ -661,13 +661,24 @@ priv fn lsp_workspace_companions(mut read: K2Read, rows: Vec<u64>, upstream: Set
             if args.len() == 0 { return false }
             let arg = args[0].value.id
             if arg >= d.def.exprs.len() || arg >= ctx.local_binds.len() { return false }
-            let known = match d.def.exprs[arg] {
+            // The dot resolver follows an inferred let to its value.
+            // Admit one hop only, applying the direct receiver proof
+            // to that value. Still evaluate the original lexical use.
+            let source = if d.def.exprs[arg] is .Local
+                && ctx.local_binds[arg] is .Let { expr }
+                && k2_has_open_flag(ctx.open_flags, expr, K2_OPEN_LET) {
+                if expr >= d.def.exprs.len() { return false }
+                let .Let { value, .. } = d.def.exprs[expr] else { return false }
+                if value.id >= d.def.exprs.len() || d.def.exprs[value.id] is .Local { return false }
+                value.id
+            } else { arg }
+            let known = match d.def.exprs[source] {
                 .Param | .StructInit => true
                 // A direct call with a bound callee cannot change its
                 // target when more method candidates are loaded. Only
                 // accept a concrete, non-generic return signature.
                 .Call { has_member: false, .. } => {
-                    let callee = lsp_expr_slot_id(d, d.def.exprs[arg]) ?? return false
+                    let callee = lsp_expr_slot_id(d, d.def.exprs[source]) ?? return false
                     let ri = read.by_id.get_cloned(callee) ?? return false
                     ri < read.defs.len() && read.defs[ri].loaded
                         && read.defs[ri].def.kind is .Fn { func } && func.type_params.len() == 0
