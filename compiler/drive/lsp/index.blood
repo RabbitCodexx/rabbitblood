@@ -646,7 +646,10 @@ priv fn lsp_hydrate_std_dots_with(
 /// For a known nominal receiver the resolver considers traits only when
 /// the visible companion tier is empty. Prove this for every open site
 /// before bypassing library hydration. Never reuse a previous edit's rows.
-priv fn lsp_workspace_companions(mut read: K2Read, rows: Vec<u64>, upstream: Set<str>) -> bool {
+priv fn lsp_probe_companions(
+    mut read: K2Read, rows: Vec<u64>, upstream: Set<str>,
+    collect: bool, mut pending: Vec<(u64, str)>,
+) -> bool {
     let ix = k2_take_or_build_dot_index(mut read)
     let found = false
     for row in rows {
@@ -694,20 +697,61 @@ priv fn lsp_workspace_companions(mut read: K2Read, rows: Vec<u64>, upstream: Set
             let val = k2_expr_val(read.defs, read.by_id, mut ix, mut ctx, arg, 0)
             let .Nominal { id, .. } = k2_val_to_head(read.defs, read.by_id, row, val) else { return false }
             let target = read.by_id.get_cloned(id) ?? return false
-            if target >= read.defs.len() || upstream.contains_str(read.defs[target].name.pkg) { return false }
+            if target >= read.defs.len() { return false }
+            if collect && upstream.contains_str(read.defs[target].name.pkg) {
+                pending.push((target, site.1.clone()))
+                continue
+            }
             let candidates: Vec<K2MethodCand> = []
             k2_append_key_cands(read.defs, ix, ctx, k2_owner_nominal(id), site.1, .CompanionOnly, mut candidates)
             // The routed call and declaration index can both name the
             // same row. Distinct targets still require full resolution.
             if candidates.len() == 0 { return false }
             let selected = candidates[0].m_row
-            if selected >= read.defs.len() || upstream.contains_str(read.defs[selected].name.pkg)
+            if selected >= read.defs.len() || read.defs[selected].name.pkg != read.defs[target].name.pkg
                 || candidates.any({ c => c.m_row != selected }) { return false }
             found = true
         }
     }
+    if pending.len() > 0 { return true }
     if found { read.dot_index = .Some(move ix) }
     found
+}
+
+/// A nominal companion shadows trait dispatch. Fetch entire method
+/// buckets for concrete library receivers at the current fence, then
+/// rebuild the index and repeat the uniqueness proof. Missing origins,
+/// ambiguous targets and unknown receivers take the full resolver path.
+priv fn lsp_exact_companions(
+    mut be: LspBackend, mut owner: blood.store_v2.Session,
+    mut read: K2Read, rows: Vec<u64>, upstream: Set<str>,
+    mut names: Map<blood_core.DefName, u64>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let pending: Vec<(u64, str)> = []
+    if !lsp_probe_companions(mut read, rows, upstream, true, mut pending) { return false }
+    if pending.len() == 0 { return true }
+    if !lsp_ensure_std_cache(mut be) { return false }
+    let .Some(cache) = be.std_cache else { return false }
+    let keys: Vec<blood_core.InputKey> = []
+    let seen = Set.new<(u64, str)>()
+    for site in pending {
+        if !seen.insert(site.clone()) { continue }
+        let orig = lsp_std_nominal_origin(cache.memo.table, read.defs[site.0]) ?? return false
+        let hd = blood.query.as_digest(blood.query.ImplHead.digest(blood.query.ImplHead.from_origin(orig)))
+        keys.push(blood.query.CandidateBucket.key(blood.query.method_bucket(site.1, hd)))
+    }
+    let ids = lsp_fetch_bucket_keys(mut owner, read.pin.stamp().fence, keys) ?? return false
+    let queued = Set.new<u64>()
+    let batch: Vec<u64> = []
+    for id in ids {
+        if lsp_ensure_row_by_id(mut read, id, upstream, mut names, mut queued, mut batch) is .None {
+            if !read.pin.verify() { fail .Source(.Superseded) }
+            return false
+        }
+    }
+    if batch.len() > 0 { k2_load(mut read, batch)? }
+    let unused: Vec<(u64, str)> = []
+    lsp_probe_companions(mut read, rows, upstream, false, mut unused)
 }
 
 /// Rebuilds `be.defs`, `be.defs_by_path`, `be.expr_targets`, `be.snapshots`, and `be.uri_by_rel`
@@ -771,7 +815,7 @@ priv fn lsp_index_from_read(
     }
     if open_members.len() > 0u64 {
         let used_targeted = false
-        if upstream_pkgs.len() > 0u64 && !lsp_workspace_companions(mut read, open_rows, upstream_pkgs) {
+        if upstream_pkgs.len() > 0u64 && !lsp_exact_companions(mut be, mut owner, mut read, open_rows, upstream_pkgs, mut name_to_row)? {
             let hydrated = if lsp_ensure_std_cache(mut be) {
                 match be.std_cache {
                     .Some(LspStdCache { memo, nav: .Some(nav) }) => lsp_hydrate_std_dots_with(
