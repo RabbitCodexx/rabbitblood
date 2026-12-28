@@ -601,3 +601,19 @@ test "rec_seal_allowed and HalfConn seal paths enforce RFC 8446 §5/§5.4 inner 
         rx_h.wipe()
     }
 }
+
+test "checked record capacity covers chunk and key update boundaries without wrapping" {
+    let update = KEY_UPDATE_AFTER * RECORD_MAX_PLAIN
+    let sizes: Vec<u64> = [0, 1, RECORD_MAX_PLAIN - 1, RECORD_MAX_PLAIN, RECORD_MAX_PLAIN + 1,
+        update - RECORD_MAX_PLAIN, update - 1, update, update + 1]
+    for n in sizes {
+        let records: u64 = (n + RECORD_MAX_PLAIN - 1) / RECORD_MAX_PLAIN
+        let updates: u64 = if n == 0 { 0 } else { 1 + records / KEY_UPDATE_AFTER }
+        let expected = n + RECORD_OVERHEAD * records + KEY_UPDATE_RECORD_LEN * updates
+        assert checked_sealed_len(n) == Option.Some(expected)
+        assert sealed_len(n) == expected
+    }
+    assert checked_sealed_len(std.u64.MAX) is .None
+    assert checked_sealed_len(std.u64.MAX - RECORD_OVERHEAD) is .None
+    assert checked_sealed_len(std.u64.MAX / 2) is .Some
+}

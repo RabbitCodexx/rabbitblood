@@ -330,3 +330,25 @@ test "aead_chacha_seal_spans matches one-shot across 256/257/2047/2048/2049 tier
         assert std.bytes.eq(plain.view_of(), fv)
     }
 }
+
+test "TLS record keys and handshake secrets have constant redacted display" {
+    let raw: [u8; 32] = [0x42u8; 32]
+    for alg in [AeadAlg.Aes128Gcm, AeadAlg.Aes256Gcm, AeadAlg.ChaCha20Poly1305] {
+        let key = AeadKey.new(alg, raw[0..alg.key_len()])
+        let shown = "key=$key"
+        key.zeroize()
+        let cleared = std.text.show(key)
+        key.wipe()
+        assert shown == "key=<REDACTED>"
+        assert cleared == "<REDACTED>"
+    }
+    for hash in [HashAlg.Sha256, HashAlg.Sha384] {
+        let schedule = KeySchedule.early(hash)
+        let shown = std.text.show(schedule)
+        schedule.zeroize()
+        let cleared = "$schedule"
+        schedule.wipe()
+        assert shown == "<REDACTED>"
+        assert cleared == "<REDACTED>"
+    }
+}

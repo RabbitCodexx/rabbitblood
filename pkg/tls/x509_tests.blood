@@ -20,6 +20,10 @@ pub fn x509_verdict(chain: Vec<str>, roots: Vec<str>, host: str) -> X509Verdict 
 
 /// `x509_verdict` with every certificate in `denied` (hex) added to the store's OS deny set.
 pub fn x509_verdict_denied(chain: Vec<str>, roots: Vec<str>, denied: Vec<str>, host: str) -> X509Verdict {
+    x509_verdict_at(chain, roots, denied, host, X509_NOW * 1000000000)
+}
+
+priv fn x509_verdict_at(chain: Vec<str>, roots: Vec<str>, denied: Vec<str>, host: str, ns: i64) -> X509Verdict {
     let store = TrustStore.new()
     let src = std.bytes.Bytes.new()
     let spans: Vec<std.bytes.Span> = []
@@ -43,7 +47,7 @@ pub fn x509_verdict_denied(chain: Vec<str>, roots: Vec<str>, denied: Vec<str>, h
         }
         try {
             let name = ServerName.parse(host)?
-            let v = verify_server_chain(store, src.view_of(), spans, name, std.time.Timestamp { ns: X509_NOW * 1000000000 })?
+            let v = verify_server_chain(store, src.view_of(), spans, name, std.time.Timestamp { ns })?
             X509Verdict.Verified { chain_len: v.chain_len }
         } catch {
             CertRejected { fault, depth } => X509Verdict.Rejected { fault, depth }
@@ -1947,4 +1951,17 @@ test "excluded IPv4 name constraints reject IPv4-mapped IPv6 SANs without relaxi
     x509_sort_subtrees(nc_der, std.bytes.Span { off: 0, len: 14 }, mut lim)?
     assert !x509_name_allowed(X509_NAME_IP, std.bytes.Span { off: 0, len: 16 }, mapped_10, nc_der, lim, 0, mut search, mut dir_sc)?
     assert x509_name_allowed(X509_NAME_IP, std.bytes.Span { off: 0, len: 16 }, mapped_192, nc_der, lim, 0, mut search, mut dir_sc)?
+}
+
+test "certificate validity, identity and distrust are enforced together at the clock boundary" {
+    let when = X509_NOW * 1000000000
+    let chain: Vec<str> = [X509_LEAF_EDGE, X509_INT]
+    let roots: Vec<str> = [X509_ROOT_RSA]
+    let host = "example.test"
+    assert x509_verdict_at(chain, roots, [], host, when - 1) == X509Verdict.Rejected { fault: CertError.NotYetValid, depth: 0 }
+    assert x509_verdict_at(chain, roots, [], host, when) == X509Verdict.Verified { chain_len: 2 }
+    assert x509_verdict_at(chain, roots, [], host, when + 999999999) == X509Verdict.Verified { chain_len: 2 }
+    assert x509_verdict_at(chain, roots, [], host, when + 1000000000) == X509Verdict.Rejected { fault: CertError.Expired, depth: 0 }
+    assert x509_verdict_at(chain, roots, [], "different.invalid", when) == X509Verdict.Rejected { fault: CertError.NameMismatch, depth: 0 }
+    assert x509_verdict_at(chain, roots, [X509_INT], host, when) == X509Verdict.Rejected { fault: CertError.UnknownIssuer, depth: 1 }
 }

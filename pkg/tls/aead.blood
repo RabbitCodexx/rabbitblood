@@ -29,6 +29,11 @@ pub struct AeadKey {
     priv live: bool
 }
 
+/// Format only a fixed marker, independent of the key material and lifecycle state.
+impl std.Show for AeadKey {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
 /// The caller fills the active prefix before returning a usable key.
 priv fn aead_slot(alg: AeadAlg) -> AeadKey {
     AeadKey { guard: WipeGuard.new(), alg, key: [0; 32], aes: std.crypto.Wipe.wipe_blank(), live: false }

@@ -583,6 +583,11 @@ priv const KS_EMPTY_HASH_SHA384: [u8; 48] = [
 /// to Master, in the first `hash.len()` bytes (`Sha256` or `Sha384`).
 pub struct KeySchedule { priv guard: WipeGuard, priv hash: HashAlg, priv secret: [u8; 48], priv is_early: bool }
 
+/// Format only a fixed marker, independent of the key material and lifecycle state.
+impl std.Show for KeySchedule {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
 priv fn hs_wipe_schedule(mut ks: KeySchedule) { ks.zeroize() }
 
 /// Zeroes the schedule's secret in place. The schedule still holds its linear guard: end it with
