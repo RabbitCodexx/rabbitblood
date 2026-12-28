@@ -51,6 +51,8 @@ Copy-Item -LiteralPath "$Build/sources/mix.blood" -Destination "$kit/examples/"
 if($LASTEXITCODE){throw 'SDK runtime provisioning failed'}
 & $python -B smoke.py $kit smoke
 if($LASTEXITCODE){throw 'SDK verification failed'}
+& $python -B "$PSScriptRoot/editor_checks.py" $kit
+if($LASTEXITCODE){throw 'Language server checks failed'}
 & $python -B -S python_checks.py $kit
 if($LASTEXITCODE){throw 'CPython checks failed'}
 & $python -B generator_checks.py $kit

@@ -35,13 +35,37 @@ the argument `lsp`, using standard input and output. Open the project
 folder containing `package.blood`. Keep the executable and its SDK folders
 together. The server uses the client's negotiated position encoding.
 
-Invoke completion after typing the start of a name, for example `ret` or
-the first letters of a function declared in the same unsaved document.
-Suggestions include keywords and file-level declarations. The server
-does not infer members after a dot or search dependencies for completions.
-Requests return at most 64 suggestions and require a lexable document up
-to 256 KiB. Closing a draft restores errors from disk when the project
-remains open in the server.
+Type a prefix such as `ret` or the first letters of a public function
+from another file in the same package and namespace. The server also
+offers keywords and declarations from the current buffer.
+
+Open a project with valid declarations first. In a function with a
+parameter `r: Reading<Station>` and the declarations below, type
+`r.station.` to request the fields of `Station`. Hover over `latitude`
+for its type or use Go to Definition to jump to its name, even when
+the declaration is in a different file with unsaved changes.
+
+```blood
+pub struct Station { pub label: str, pub latitude: u64 }
+pub struct Reading<T> { pub station: T }
+```
+
+Completion uses declared parameter and local types, simple struct
+literals and local aliases. It follows field chains through nominal type
+arguments and suggests public companion functions whose first parameter
+matches the receiver. Unresolved generic parameters, call results and indexing
+expressions may produce no suggestions. The server caps results at 64
+and requires lexable input up to 256 KiB. Closing a draft restores
+diagnostics from disk while the project remains open.
+
+## Working with borrowed strings
+
+If a helper retains a string, pass `v.to_owned()` for a named
+`v: view str`. Calling `v.clone()` keeps the same borrow. For a helper
+that only reads the bytes, consider a `view str` parameter instead.
+The checker also follows named views of generic fields. A helper that
+retains a copy may require `T: std.Clone + std.Storable` when the
+field's type could otherwise contain a borrow.
 
 ## First program
 
