@@ -1,0 +1,7 @@
+Package {
+    name: "limits"
+    entry: "limits.main"
+    ffi: Ffi { symbols: ["rb_capacity"] }
+    caps: [.Fs]
+    deps: [Dep { name: "tls", caps: [.Fs] }]
+}

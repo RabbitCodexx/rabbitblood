@@ -47,6 +47,65 @@ priv fn npt_run_exit(bin_path: str) -> u32 needs { std.os.Libc } fails { std.sys
     blood.drive_core.exit_code(out.status)
 }
 
+/// POSIX scripts cannot serve as Win32 compiler executables. Build a tiny
+/// native test double and pass the original command line directly to Clang.
+priv fn npt_windows_driver(dir: str, real_cc: str, log_path: str, dep_only: bool = false) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all("$dir/tool")?
+    let src = "$dir/tool/count.c"
+    let exe = "$dir/tool/counting-clang.exe"
+    let log = blood.drive_core.path_to_slashes(log_path)
+    let cc = blood.drive_core.path_to_slashes(real_cc)
+    for name in [cc.clone(), log.clone()] {
+        if name.contains("\"") || name.contains("\n") || name.contains("\r") {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+    }
+    let mode = if dep_only { "#define DEP_ONLY 1\n" } else { "" }
+    let defs = "${mode}#define CC_PATH L\"$cc\"\n#define LOG_PATH L\"$log\"\n"
+    let text = """
+        #define WIN32_LEAN_AND_MEAN
+        #include <windows.h>
+        #include <stdio.h>
+        #include <wchar.h>
+        #include <stdlib.h>
+        int wmain(int argc, wchar_t **argv) {
+        #ifdef DEP_ONLY
+            for (int i = 1; i + 1 < argc; ++i)
+                if (!wcscmp(argv[i], L"-MF"))
+                    return CopyFileW(LOG_PATH, argv[i + 1], FALSE) ? 0 : 119;
+            return 0; /* Non-dependency queries, matching the POSIX fixture. */
+        #else
+            FILE *out = _wfopen(LOG_PATH, L"at");
+            if (!out) return 120;
+            for (int i = 1; i < argc; ++i)
+                fwprintf(out, L"%ls%ls", i == 1 ? L"" : L" ", argv[i]);
+            fputwc(10, out);
+            if (fclose(out)) return 121;
+            STARTUPINFOW si = {sizeof si};
+            PROCESS_INFORMATION pi = {0};
+            wchar_t *args = _wcsdup(GetCommandLineW());
+            if (!args) return 122;
+            BOOL ok = CreateProcessW(CC_PATH, args, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+            free(args);
+            if (!ok) return 123;
+            CloseHandle(pi.hThread);
+            DWORD rc = 124;
+            if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0)
+                GetExitCodeProcess(pi.hProcess, &rc);
+            CloseHandle(pi.hProcess);
+            return (int)rc;
+        #endif
+        }
+        """
+    npt_write(src, "$defs$text")?
+    let cmd = std.sys.argv_command([real_cc.clone(), "--target=${blood.drive_core.host_target().triple()}", "-finput-charset=UTF-8", src.clone(), "-o", exe.clone()])
+    let .Some(out) = provide { std.sys.SystemProcess } {
+        (try std.sys.Process.run_status(cmd)).ok()
+    } else { fail std.os.Errno { code: std.os.EIO } }
+    if blood.drive_core.exit_code(out.status) != 0 { fail std.os.Errno { code: std.os.EIO } }
+    exe
+}
+
 /// Create a counting wrapper around `real_cc` under `$dir/tool/` that logs each invocation's
 /// arguments to a sibling log file and execs `real_cc`. Returns `(wrapper_path, log_path)`.
 pub fn emit_make_counting_clang(dir: str, real_cc: str) -> (str, str) needs { std.os.Libc } fails { std.os.Errno } {
@@ -54,6 +113,7 @@ pub fn emit_make_counting_clang(dir: str, real_cc: str) -> (str, str) needs { st
     let log_path = "$dir/tool/clang-invocations.log"
     let wrap_path = "$dir/tool/counting-clang"
     npt_write(log_path.clone(), "")?
+    if std.os.windows() { return (npt_windows_driver(dir, real_cc, log_path)?, log_path) }
     let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$log_path\"\nexec \"$real_cc\" \"$@\"\n"
     npt_write(wrap_path.clone(), script)?
     let fd = std.os.open(wrap_path.clone(), std.os.O_RDONLY, 0u32)?
@@ -200,7 +260,7 @@ priv fn npt_assert_bad_dep_rejected(
         let _ = native_jobs_with_stats(bad_plan, mut disk, true)?
         false
     } catch {
-        blood.drive_core.IoFailed { path, code } => code == std.os.EIO && path == "$dir/src/ord.c"
+        blood.drive_core.IoFailed { path, code } => code == std.os.EIO && np_lexical_abs_cmp_key(path) == np_lexical_abs_cmp_key("$dir/src/ord.c")
         NotFound { .. } => false
     }
     assert rejected
@@ -284,8 +344,9 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
         let d_ab = nn_jobs_digest(spec_ab.clone(), "$dir/objs-ord", cc_path.clone(), cc.clone(), .Test, mut disk)?
         let d_ba = nn_jobs_digest(spec_ba.clone(), "$dir/objs-ord", cc_path.clone(), cc.clone(), .Test, mut disk)?
         assert !d_ab.eq(d_ba)
+        let ord_ext = if std.os.windows() { ".exe" } else { "" }
         let (lab, _, _, _) = link_package_with_proof(
-            blood.drive_core.LinkPlan { objects: [], out_path: "$dir/out/ord_ab", target: cc_identity_target(cc) },
+            blood.drive_core.LinkPlan { objects: [], out_path: "$dir/out/ord_ab$ord_ext", target: cc_identity_target(cc) },
             spec_ab,
             .None,
             "$dir/objs-ord",
@@ -294,7 +355,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             mut disk,
         )?
         let (lba, _, _, _) = link_package_with_proof(
-            blood.drive_core.LinkPlan { objects: [], out_path: "$dir/out/ord_ba", target: cc_identity_target(cc) },
+            blood.drive_core.LinkPlan { objects: [], out_path: "$dir/out/ord_ba$ord_ext", target: cc_identity_target(cc) },
             spec_ba,
             .None,
             "$dir/objs-ord",
@@ -332,15 +393,20 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
 
         // Strict depfile validation rejects empty, colonless, source-missing, AND wrong-directory `/other/ord.c` depfiles!
         std.os.mkdir_all("$dir/badcc")?
-        let fake_cc = "$dir/badcc/fake-clang"
         let fake_dep_src = "$dir/badcc/fake-dep.txt"
-        npt_write(
-            fake_cc.clone(),
-            "#!/bin/sh\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = \"-MF\" ]; then\n    cp \"$fake_dep_src\" \"$$2\"\n    exit 0\n  fi\n  shift\ndone\nexit 0\n",
-        )?
-        let ffd = std.os.open(fake_cc.clone(), std.os.O_RDONLY, 0u32)?
-        defer { std.os.close_quiet(move ffd) }
-        std.os.fchmod(ffd.raw, 493u32)?
+        let fake_cc = if std.os.windows() {
+            npt_windows_driver("$dir/badcc", cc_path, fake_dep_src, true)?
+        } else {
+            let fake_cc = "$dir/badcc/fake-clang"
+            npt_write(
+                fake_cc.clone(),
+                "#!/bin/sh\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = \"-MF\" ]; then\n    cp \"$fake_dep_src\" \"$$2\"\n    exit 0\n  fi\n  shift\ndone\nexit 0\n",
+            )?
+            let ffd = std.os.open(fake_cc.clone(), std.os.O_RDONLY, 0u32)?
+            defer { std.os.close_quiet(move ffd) }
+            std.os.fchmod(ffd.raw, 493u32)?
+            fake_cc
+        }
         npt_assert_bad_dep_rejected(dir.clone(), fake_cc.clone(), fake_dep_src.clone(), "", cc.clone(), mut disk)?
         npt_assert_bad_dep_rejected(dir.clone(), fake_cc.clone(), fake_dep_src.clone(), "no_colon_here", cc.clone(), mut disk)?
         npt_assert_bad_dep_rejected(dir.clone(), fake_cc.clone(), fake_dep_src.clone(), "ord.o: /only/some_other_header.h\n", cc.clone(), mut disk)?
@@ -399,12 +465,19 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
         let (dup_jobs, _) = native_jobs_with_stats(dup_plan, mut disk, true)?
         assert !dup_jobs[0].key.eq(dup_jobs[1].key) && dup_jobs[0].obj != dup_jobs[1].obj
 
-        let drv1 = "$dir/tool-drv1"
-        let drv2 = "$dir/tool-drv2"
-        npt_write(drv1.clone(), "#!/bin/sh\n# driver-v1\nexec \"$cc_path\" \"$@\"\n")?
-        npt_write(drv2.clone(), "#!/bin/sh\n# driver-v2-different-bytes\nexec \"$cc_path\" \"$@\"\n")?
-        { let f1 = std.os.open(drv1.clone(), std.os.O_RDONLY, 0u32)?; defer { std.os.close_quiet(move f1) }; std.os.fchmod(f1.raw, 493u32)? }
-        { let f2 = std.os.open(drv2.clone(), std.os.O_RDONLY, 0u32)?; defer { std.os.close_quiet(move f2) }; std.os.fchmod(f2.raw, 493u32)? }
+        let (drv1, drv2) = if std.os.windows() {
+            let (first, _) = emit_make_counting_clang("$dir/one", cc_path)?
+            let (second, _) = emit_make_counting_clang("$dir/two", cc_path)?
+            (first, second)
+        } else {
+            let drv1 = "$dir/tool-drv1"
+            let drv2 = "$dir/tool-drv2"
+            npt_write(drv1.clone(), "#!/bin/sh\n# driver-v1\nexec \"$cc_path\" \"$@\"\n")?
+            npt_write(drv2.clone(), "#!/bin/sh\n# driver-v2-different-bytes\nexec \"$cc_path\" \"$@\"\n")?
+            { let f1 = std.os.open(drv1.clone(), std.os.O_RDONLY, 0u32)?; defer { std.os.close_quiet(move f1) }; std.os.fchmod(f1.raw, 493u32)? }
+            { let f2 = std.os.open(drv2.clone(), std.os.O_RDONLY, 0u32)?; defer { std.os.close_quiet(move f2) }; std.os.fchmod(f2.raw, 493u32)? }
+            (drv1, drv2)
+        }
         let libllvm_cc = CcIdentity { version: "libllvm-21\nblake3:1111", target: cc.target.clone(), backend: CcBackend.LibLlvm, flags: cc.flags.clone() }
         let (lj1, _) = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/dup_a.c"] }, "$dir/objs-ll", drv1, libllvm_cc.clone(), "", .Test), mut disk, true)?
         let (lj2, _) = native_jobs_with_stats(NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/src/dup_a.c"] }, "$dir/objs-ll", drv2, libllvm_cc, "", .Test), mut disk, true)?
@@ -1278,8 +1351,24 @@ test "external allow_ffi c_sources confinement blocks host, dotdot, symlink, pre
         assert ok_plan.sources[0].external && ok_plan.sources[0].pkg == "good_ext"
         let r_ok = emit_native_objs(ok_plan.clone(), mut disk)?
         assert r_ok.objects.len() == 1 && r_ok.spawned == 1
-        let (warm_jobs, warm_probes) = native_jobs_with_stats(NativePlan { cc_path: absent_cc_path(dir, ok_plan.cc_path), ..ok_plan }, mut disk, true)?
+        // The active compiler prefix is part of the trust decision for resource
+        // headers such as stdint.h. Keep it unchanged when testing a warm hit.
+        let (warm_jobs, warm_probes) = native_jobs_with_stats(ok_plan, mut disk, true)?
         assert warm_probes == 0 && warm_jobs[0].flags.contains("-fno-gnu-inline-asm") && warm_jobs[0].flags.contains("-fno-asm-blocks")
+
+        // A package-only receipt must still work with no compiler available.
+        npt_write("$pkg/portable.c", "#include \"inner_ok.h\"\nint local_fn(void) { return INNER_VAL; }\n")?
+        let portable = NativePlan {
+            objs_dir: "$dir/objs-portable",
+            sources: [NativeSource { path: "$pkg/portable.c", external: true, pkg: "good_ext", confine_root: pkg.clone() }],
+            ..ext_plan.clone()
+        }
+        let first = emit_native_objs(portable, mut disk)?
+        assert first.objects.len() == 1 && first.spawned == 1
+        let missing = NativePlan { cc_path: absent_cc_path(dir, portable.cc_path), ..portable }
+        let (offline_jobs, offline_probes) = native_jobs_with_stats(missing, mut disk, true)?
+        assert offline_jobs.len() == 1 && offline_probes == 0
+        assert offline_jobs[0].flags.contains("-fno-gnu-inline-asm") && offline_jobs[0].flags.contains("-fno-asm-blocks")
 
         // 2. Escape via absolute `#include`, `..` `#include`, file symlink, dir symlink, and prefix-collision sibling dir.
         npt_write("$pkg/abs_inc.c", "#include \"$secret_h\"\nint f(void) { return LEAK_VAL; }\n")?
@@ -4607,7 +4696,8 @@ test "C23 #embed guards CWD fallbacks, absolute sibling __has_embed, Clang modul
             assert pe2.objects.len() == 1 && pe2.spawned == 0
         }
         let ov_inc = "$dir/mod_guard/big.inc"
-        let ov_body = "$dir/mod_guard/src/mg.c\n$dir/mod_guard/src/mg.c\n"
+        let fixture_root = if std.os.windows() { blood.drive_core.path_to_slashes(dir) } else { dir.clone() }
+        let ov_body = "$fixture_root/mod_guard/src/mg.c\n$fixture_root/mod_guard/src/mg.c\n"
         npt_write(ov_inc, ov_body)?
         let ov_len = ov_body.len()
         let ov_deps = NativeDeps {
@@ -4761,7 +4851,7 @@ test "C23 #embed guards CWD fallbacks, absolute sibling __has_embed, Clang modul
         }
         // Macro `#define HAS(x) __has_embed(<x>)` with `#if HAS(/outside/optional.bin)` declines
         // caching and invalidates when the initially-absent resource appears.
-        let am_ang_path = "$dir/abs_clim/ang_macro_opt.bin"
+        let am_ang_path = "$fixture_root/abs_clim/ang_macro_opt.bin"
         npt_write("$dir/abs_clim/app/src/c6.c", "#define HAS(x) __has_embed(<x>)\n#if HAS($am_ang_path)\nstatic const int am6 = 1;\n#else\nstatic const int am6 = 0;\n#endif\nint f6(void) { return am6; }\n")?
         let am6_plan = NativePlan.for_spec(
             NativeLinkSpec { c_sources: ["$dir/abs_clim/app/src/c6.c"], c_flags: ["-std=c23"] },
@@ -4776,7 +4866,7 @@ test "C23 #embed guards CWD fallbacks, absolute sibling __has_embed, Clang modul
         // `SECOND(')', ...)`, and cross-file `ID(/*\n*/ ...)`) expand `D` in Clang; decline caching
         // and invalidate when the initially-absent resource appears, while plain parenthesized
         // `#if (__has_embed(<x>))` / `#elif (__has_embed(<x>))` stay cacheable.
-        let am_id_path = "$dir/abs_clim/id_macro_opt.bin"
+        let am_id_path = "$fixture_root/abs_clim/id_macro_opt.bin"
         let am_id_cases: Vec<(str, str)> = [
             ("c7", "#define ID(x) x\n#define D $am_id_path\n#if ID(__has_embed(<D>))\nstatic const int am7 = 1;\n#else\nstatic const int am7 = 0;\n#endif\nint f7(void) { return am7; }\n"),
             ("c8", "#define ID(x) x\n#define D $am_id_path\n#if ID/**/(__has_embed(<D>))\nstatic const int am7 = 1;\n#else\nstatic const int am7 = 0;\n#endif\nint f7(void) { return am7; }\n"),

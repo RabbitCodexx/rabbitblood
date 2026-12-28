@@ -2,6 +2,15 @@
 /// ownership, and live archive + `--rt-prefix` (including COMDAT) linking.
 namespace blood.drive_core;
 
+test "cross-host Mach-O archives select Darwin format and protect special paths" {
+    assert elf_staticlib_ar_argv("-lib with spaces.a", "@objects file", false, compiler.ObjFormat.MachO) == [
+        "--format=darwin", "--rsp-quoting=posix", "rcsD", "./-lib with spaces.a", "@objects file",
+    ]
+    assert elf_staticlib_ar_argv("@lib.a", "one.o", false, compiler.ObjFormat.MachO) == [
+        "--format=darwin", "rcsD", "./@lib.a", "one.o",
+    ]
+}
+
 priv fn elf_test_run(argv: Vec<str>) -> Option<std.sys.Output> needs { std.os.Libc } {
     if argv.len() == 0u64 { return Option.None }
     let cmd = std.sys.command(argv[0].clone())

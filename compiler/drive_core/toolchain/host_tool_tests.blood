@@ -90,8 +90,8 @@ test "host_tool: precedence for BLOOD_LLVM_BIN, cc sibling, PATH versions, non-e
         }
 
         // Linux /usr/bin versioned fallback picks highest 23..19 when PATH and keg miss.
-        let usr_19 = path_join_sep(usr_bin.clone(), "llvm-objdump-19")
-        let usr_21 = path_join_sep(usr_bin.clone(), "llvm-objdump-21")
+        let usr_19 = join_root_rel_for(usr_bin, "llvm-objdump-19", .Posix)
+        let usr_21 = join_root_rel_for(usr_bin, "llvm-objdump-21", .Posix)
         ht_write_exec(usr_19, true)?
         ht_write_exec(usr_21.clone(), true)?
         let p_usr = HostToolProbe {
@@ -102,7 +102,7 @@ test "host_tool: precedence for BLOOD_LLVM_BIN, cc sibling, PATH versions, non-e
         assert find_host_tool_with("llvm-objdump", ToolKind.Llvm, p_usr) == Option.Some(usr_21.clone())
 
         // Keg / standard dir beats /usr/bin fallback.
-        let keg_od = path_join_sep(keg_d.clone(), "llvm-objdump")
+        let keg_od = join_root_rel_for(keg_d, "llvm-objdump", .Posix)
         ht_write_exec(keg_od.clone(), true)?
         assert find_host_tool_with("llvm-objdump", ToolKind.Llvm, HostToolProbe {
             os: 0u8,

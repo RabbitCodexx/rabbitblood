@@ -51,7 +51,7 @@ jobs:
           if [[ "$RUNNER_OS" == "macOS" ]] && [[ -x /opt/homebrew/opt/llvm/bin/clang ]]; then
             echo /opt/homebrew/opt/llvm/bin >> "$GITHUB_PATH"
           fi
-      - name: Verify pinned Windows seed and select the x64 toolchain
+      - name: Verify pinned Windows seed and select the native toolchain
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -69,24 +69,32 @@ jobs:
           if (!$vs) { throw 'Missing VC tools' }
           Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
           $hostArch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
-          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=$hostArch"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=$hostArch -host_arch=$hostArch"
           if (!$env:LIB -or !$env:INCLUDE) { throw 'Missing Windows libraries' }
           "LIB=$env:LIB" >> $env:GITHUB_ENV
           "INCLUDE=$env:INCLUDE" >> $env:GITHUB_ENV
           "BLOOD_CC=$env:ProgramFiles/LLVM/bin/clang.exe" >> $env:GITHUB_ENV
           "$env:ProgramFiles/LLVM/bin" >> $env:GITHUB_PATH
-          "$env:VCToolsInstallDir/bin/Host$hostArch/x64" >> $env:GITHUB_PATH
+          "$env:VCToolsInstallDir/bin/Host$hostArch/$hostArch" >> $env:GITHUB_PATH
       - name: Build the integration compiler and matching standard library
         id: bootstrap
         shell: bash
         run: |
           set -euo pipefail
           "$SEED" --version
-          "$SEED" --db "$RUNNER_TEMP/bootstrap-db" build blood.drive.main -o "$DRIVER"
+          args=()
+          if [[ $RUNNER_OS == Windows && $RUNNER_ARCH == ARM64 ]]; then args=(--target windows-arm64); fi
+          "$SEED" --db "$RUNNER_TEMP/bootstrap-db" build blood.drive.main "${args[@]}" -o "$DRIVER"
           "$DRIVER" --db "$RUNNER_TEMP/test-db" build --std-store "$RUNNER_TEMP/pr-std"
           echo "BLOOD_DB=$RUNNER_TEMP/test-db" >> "$GITHUB_ENV"
           echo "BLOOD_STD_STORE=$RUNNER_TEMP/pr-std" >> "$GITHUB_ENV"
+      - name: Native linker, toolchain and C probe tests
+        shell: bash
+        run: |
+          "$DRIVER" test --timeout 120 compiler/drive_core/toolchain/ compiler/drive_core/link_policy_tests.blood \
+            compiler/drive_core/target_tests.blood compiler/emit/native_probe_tests.blood
       - name: Ownership and control flow
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         shell: bash
         run: '"$DRIVER" test compiler/own/ compiler/cfg/expand_cfg_tests.blood'
       - name: TLS and certificate validation
@@ -99,55 +107,47 @@ jobs:
         run: |
           "$DRIVER" test --release std/crypto/aes_gcm_tests.blood std/crypto/chacha20_poly1305_tests.blood \
             std/crypto/siphash_tests.blood std/crypto/redacted_tests.blood std/crypto/secret_tests.blood
-      - name: Emit a freestanding ARM64 function with the integration compiler
-        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' && runner.arch == 'ARM64' }}
-        id: arm
+      - name: Link and call a runtime-backed Blood library on the native host
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/arm/src/.git"
-          cd "$RUNNER_TEMP/arm/src"
-          echo 'Package { name: "sample", entry: "sample.main", ffi: Ffi { symbols: ["rb_lerp"] } }' > package.blood
-          cat > main.blood <<'BLOOD'
-          namespace sample
-          @export("rb_lerp")
-          pub fn lerp(x: f64, y: f64, t: f64) -> f64 { x + (y - x) * t }
-          pub fn main() -> u8 { if lerp(10.0, 14.0, 0.5) == 12.0 { 0 } else { 1 } }
-          BLOOD
-          target=aarch64-linux-android28
-          if [[ "$RUNNER_OS" == Windows ]]; then target=windows-arm64; fi
-          "$DRIVER" --db "$RUNNER_TEMP/arm/db" build sample.main --target "$target" --emit ir -o "$RUNNER_TEMP/arm/ir"
-      - name: Execute Windows ARM64 DLL under native PowerShell
-        if: ${{ !cancelled() && steps.arm.outcome == 'success' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') { throw 'Expected native ARM64' }
-          Set-Location "$env:RUNNER_TEMP/arm"
-          $parts = Get-ChildItem 'ir/*-shard_[0-9]*.ll'
-          if (!$parts) { throw 'Missing IR' }
-          foreach ($p in $parts) {
-            if (!(Select-String -Path $p.FullName -SimpleMatch 'target triple = "aarch64-pc-windows-msvc"')) { throw 'Wrong IR' }
-            & clang --no-default-config --target=aarch64-pc-windows-msvc -O3 -ffunction-sections -fdata-sections -c $p.FullName -o "$($p.BaseName).obj"
-            if ($LASTEXITCODE) { throw 'ARM64 compile failed' }
-          }
-          $objs = (Get-ChildItem *.obj).FullName
-          & lld-link /dll /noentry /nodefaultlib /machine:arm64 /opt:ref /export:rb_lerp /out:compute.dll @objs
-          if ($LASTEXITCODE) { throw 'ARM64 link failed' }
-          $dll = (Resolve-Path compute.dll).Path
-          Add-Type -Name Native -Namespace RB -MemberDefinition "[System.Runtime.InteropServices.DllImport(@`"$dll`")] public static extern double rb_lerp(double x, double y, double t);"
-          if ([RB.Native]::rb_lerp(10,14,0.5) -ne 12) { throw 'Wrong native result' }
-      - name: Smoke test the Android-targeted ELF on an ARM64 Linux host
-        if: ${{ !cancelled() && steps.arm.outcome == 'success' && runner.os == 'Linux' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/arm"
-          for p in ir/*-shard_[0-9]*.ll; do
-            grep -qF 'target triple = "aarch64-unknown-linux-android28"' "$p"
-            clang --no-default-config --target=aarch64-unknown-linux-android28 -O3 -ffunction-sections -fdata-sections -fPIC -c "$p"
-          done
-          echo '{global: rb_lerp; local: *;};' > exports.map
-          ld -shared --gc-sections --no-undefined --version-script=exports.map -z max-page-size=16384 -z noexecstack -soname libcompute.so -o libcompute.so ./*.o
-          echo 'extern double rb_lerp(double,double,double); int main(void) { return rb_lerp(10,14,0.5) != 12; }' > check.c
-          cc check.c -L. -lcompute -o check
-          LD_LIBRARY_PATH=. ./check
+          case "$PLATFORM/$RUNNER_ARCH" in
+            *-arm64/ARM64) arch=arm64 ;;
+            *-x86_64/X64) arch=x64 ;;
+            *) echo "Unexpected runner architecture" >&2; exit 1 ;;
+          esac
+          stage=$(mktemp -d)
+          cp -R .github/runtime-check/. std "$stage/"
+          mkdir -p "$stage/.git" "$stage/pkg"
+          cp -R pkg/tls pkg/verify "$stage/pkg/"
+          cd "$stage"
+          build() { "$DRIVER" --db "$RUNNER_TEMP/ffi-db" build limits.main --emit cdylib "$@"; }
+          case "$RUNNER_OS" in
+            Windows)
+              build --target "windows-$arch" -o limits.dll
+              cpu=x86_64
+              if [[ $arch == arm64 ]]; then cpu=aarch64; fi
+              "$BLOOD_CC" --target="$cpu-pc-windows-msvc" -D"expect_$arch" host.c limits.lib -o host.exe
+              ./host.exe ;;
+            Linux|macOS)
+              ext=so
+              if [[ $RUNNER_OS == macOS ]]; then ext=dylib; fi
+              build -o "liblimits.$ext"
+              cc -D"expect_$arch" host.c -L. -llimits -o host
+              LD_LIBRARY_PATH=. DYLD_LIBRARY_PATH=. ./host ;;
+            *) exit 1 ;;
+          esac
+          if [[ $PLATFORM == linux-x86_64 ]]; then
+            "$DRIVER" --db "$RUNNER_TEMP/ffi-db" build limits.main --target macos-arm64 --emit staticlib -o "apple arm64.a"
+            llvm-nm --defined-only "apple arm64.a" > symbols
+            for name in _rb_capacity ___blood_export_enter ___blood_export_leave ___blood_rt_tls; do
+              grep -E "[[:space:]]${name}$" symbols
+            done
+            bin="${ANDROID_NDK_HOME:?}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            BLOOD_CC="$bin/clang" build --target aarch64-linux-android28 -o libandroidlimits.so
+            "$bin/aarch64-linux-android28-clang" -Dexpect_arm64 host.c -L. -landroidlimits -o android-host
+            "$bin/llvm-readelf" -h libandroidlimits.so | grep 'Machine:.*AArch64'
+          fi

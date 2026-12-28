@@ -700,17 +700,18 @@ priv fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec, lto: Option<ApplePrel
 /// (lowering ThinLTO/FullLTO bitcode to a native Mach-O `prelink.o` with the compiler driver's
 /// matching `libLTO.dylib`, staged under a fixed basename inside an exclusive directory so no pid
 /// or nonce leaks into the archive header). Linux ELF targets delegate to
-/// [[link_elf_static_archive]]. The binary linking the archive supplies system libraries, the SDK,
+/// [[link_ar_static_archive]], as do plain Mach-O archives on non-Apple hosts.
+/// The binary linking the archive supplies system libraries, the SDK,
 /// and any code signature.
 pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     if link_static_archive_unsupported(plan, inputs) is Option.Some(why) {
         fail LinkFault.Cc { at: "archive ${plan.out_path}", exit: 1u32, stderr: why }
     }
-    if plan.target.is_elf() {
-        return link_elf_static_archive(plan, inputs, cc_path, scratch, started_ns)?
-    }
     let pfx = rt_prefix_effective(plan.rt_prefix)
     let need_lto = staticlib_needs_lto_prelink(plan)
+    if plan.target.is_elf() || (!std.os.macos() && pfx == "" && !need_lto) {
+        return link_ar_static_archive(plan, inputs, cc_path, scratch, started_ns)?
+    }
     let lto_ver: Option<(u32, u32)> = if need_lto {
         let .Some(ver) = apple_lto_anchor_version(plan) else {
             fail .Cc {
