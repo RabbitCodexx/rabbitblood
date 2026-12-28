@@ -22,6 +22,10 @@ def exercise(exe, root):
         "pub fn Station.create(n: u64) -> u64 { n }\n"
         "pub fn sampleTemp() -> u64 { 1 }\n"
         "priv fn sampleHidden() -> u64 { 2 }\n"
+        "pub trait Tag { fn tag(x: Self) -> u64 }\n"
+        "impl Tag for Station { fn tag(x: Station) -> u64 { x.latitude } }\n"
+        'pub fn station() -> Station { Station { label: "a", latitude: 3, secret: "b" } }\n'
+        "pub fn identity<T>(move x: T) -> T { move x }\n"
     )
     peer.write_bytes(lib.encode())
     main = source / "main.blood"
@@ -36,7 +40,7 @@ def exercise(exe, root):
         data = json.dumps(msg).encode()
         frames.extend(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
 
-    def ask(request, body, method="completion"):
+    def ask(request, body, method="completion", **extra):
         before, after = ("namespace app\n" + body + "\n").split("|")
         pos = dict(line=before.count("\n"),
                    character=len(before.split("\n")[-1].encode("utf-16-le")) // 2)
@@ -47,7 +51,7 @@ def exercise(exe, root):
         else:
             send("textDocument/didChange", dict(textDocument=doc,
                  contentChanges=[dict(text=before + after)]))
-        send("textDocument/" + method, dict(textDocument=dict(uri=uri), position=pos), request)
+        send("textDocument/" + method, dict(textDocument=dict(uri=uri), position=pos, **extra), request)
 
     send("initialize", dict(rootUri=source.as_uri(), capabilities={}), 1)
     send("initialized", {})
@@ -63,7 +67,36 @@ def exercise(exe, root):
     ask(9, "fn check(s: Station) { s.lo| }")
     send("textDocument/didClose", dict(textDocument=dict(uri=peer.as_uri())))
     ask(10, "fn check(s: Station) { s.lab| }")
-    send("shutdown", {}, 11)
+    ask(11, "fn check() { identity(station()).la| }")
+    ask(12, "fn check<T: Tag>(s: T) { s.ta| }")
+    ask(13, "fn check(xs: Vec<Station>) { xs[0].ta| }")
+    ask(14, "fn check() { station().| }")
+    calls = "pub fn check() -> u64 { sample|Temp() + sampleTemp() } // sampleTemp"
+    ask(15, calls, "references", context=dict(includeDeclaration=True))
+    ask(16, calls, "references", context=dict(includeDeclaration=False))
+    ask(17, calls, "rename", newName="readTemp")
+    ask(18, calls, "rename", newName="station")
+    ask(19, calls, "rename", newName="fn")
+    ask(20, "pub fn check(x: u64) -> u64 { x| + x }", "rename", newName="value")
+    shadow = "pub fn check(x: u64) -> u64 { let x = x + 1; x| }"
+    ask(21, shadow, "rename", newName="other")
+    ask(22, shadow, "references", context=dict(includeDeclaration=True))
+    ask(23, calls.replace("u64", "str"), "rename", newName="readTemp")
+    send("textDocument/didOpen", dict(textDocument=dict(uri=peer.as_uri(), languageId="blood",
+         version=8, text=lib.replace("sampleTemp", "tempDraft"))))
+    ask(24, calls.replace("sample|Temp", "temp|Draft").replace("sampleTemp", "tempDraft"),
+        "rename", newName="readTemp")
+    ask(25, "fn check() { (station()).la| }")
+    ask(26, "pub fn check(x: u64) -> u64 { x |+ 3 }", "hover")
+    ask(27, "pub fn check() -> bool { tr|ue }", "hover")
+    ask(28, 'pub fn check() -> str { "he|llo" }', "hover")
+    ask(29, "fn check(a: Station, b: Station, flag: bool) { (if flag { a } else { b }).la| }")
+    ask(30, "fn check(xs: Vec<Station>) { for x in xs { x.la| } }")
+    ask(31, "fn check<T: Tag>(x: T) { x.| }")
+    send("textDocument/rename", dict(textDocument=dict(uri=uri),
+         position=dict(line=999, character=0), newName="other"), 32)
+    ask(33, "fn check(x: Station) -> u64 { x.lati|tude }", "rename", newName="lat")
+    send("shutdown", {}, 34)
     send("exit", {})
 
     env = {k: v for k, v in os.environ.items() if k.upper() in
@@ -81,10 +114,16 @@ def exercise(exe, root):
             raise ValueError("Malformed language server frame")
         msg = json.loads(wire.read(int(size)))
         if "id" in msg:
+            if msg["id"] in {18, 19, 21, 23, 32, 33}:
+                assert msg["error"]["code"] == -32602 and msg["id"] not in replies, msg
+                replies[msg["id"]] = None
+                continue
             if "error" in msg or msg["id"] in replies:
                 raise ValueError(msg)
             replies[msg["id"]] = msg["result"]
-    assert set(replies) == set(range(1, 12))
+    assert set(replies) == set(range(1, 35))
+    assert replies[1]["capabilities"]["referencesProvider"]
+    assert replies[1]["capabilities"]["renameProvider"]
     assert replies[1]["capabilities"]["completionProvider"]["triggerCharacters"] == ["."]
     assert replies[2]["uri"].lower() == peer.as_uri().lower()
     col = lib.splitlines()[1].index("latitude")
@@ -92,10 +131,29 @@ def exercise(exe, root):
                                       end=dict(line=1, character=col + 8))
     assert "latitude: u64" in replies[3]["contents"]["value"]
     assert {i["detail"] for i in replies[4]} == {"latitude: u64", "label: str"}
-    for idx, expected in [(4, ["label", "latitude"]), (5, ["describe", "label", "latitude"]),
-                          (6, ["sampleTemp"]), (7, []), (8, []), (9, ["localName"]), (10, ["label"])]:
+    members = ["describe", "label", "latitude", "tag"]
+    for idx, expected in [(4, ["label", "latitude"]), (5, members),
+                          (6, ["sampleTemp"]), (7, []), (8, []), (9, ["localName"]), (10, ["label"]),
+                          (11, ["label", "latitude"]), (12, ["tag"]), (13, ["tag"]),
+                          (14, members), (25, ["label", "latitude"]), (29, ["label", "latitude"]),
+                          (30, ["label", "latitude"]), (31, ["tag"])]:
         assert sorted(i["label"] for i in replies[idx]) == expected, (idx, replies[idx])
-    print("SDK editor checks passed including UTF-16, generic fields, visibility and draft edits")
+    assert len(replies[15]) == 3 and len(replies[16]) == 2 and len(replies[22]) == 2
+    assert all(r["uri"] == uri for r in replies[16])
+    for request, peer_version in [(17, None), (24, 8)]:
+        changes = replies[request]["documentChanges"]
+        assert len(changes) == 2
+        indexed = {c["textDocument"]["uri"].lower(): c for c in changes}
+        for path, version, count in [(peer, peer_version, 1), (main, request, 2)]:
+            change = indexed[path.as_uri().lower()]
+            assert change["textDocument"]["version"] == version
+            assert len(change["edits"]) == count
+            assert all(e["newText"] == "readTemp" for e in change["edits"])
+    assert len(replies[20]["documentChanges"][0]["edits"]) == 3
+    for request, spelling in [(26, "u64"), (27, "bool"), (28, "str")]:
+        assert f"\n{spelling}\n" in replies[request]["contents"]["value"]
+    assert peer.read_bytes() == lib.encode() and main.read_bytes() == b"namespace app\n"
+    print("SDK editor checks passed including expressions, traits, references and versioned renames")
 
 
 if __name__ == "__main__":
