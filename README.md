@@ -4,7 +4,7 @@
 
 **A Windows development fork of [Blood](https://github.com/anomalyco/blood)**
 
-[Compiler branch](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [Benchmarks](#what-we-measured) · [Roadmap](#work-in-progress)
+[Compiler integration](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [Benchmarks](#what-we-measured) · [Roadmap](#work-in-progress)
 
 </div>
 
@@ -14,7 +14,11 @@
 
 We want a Windows developer to open a Blood project, edit it, get accurate feedback and build a native application with one SDK. We also want to help Blood improve by sharing reproducible benchmarks, small test cases and focused fixes with the upstream community.
 
-**This page tracks experimental work.** The default `dev` branch keeps the original Blood sources. The compiler and SDK work live on the separate branches linked above. The [SDK guide](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) covers installation and usage. Building the installer from source requires a Windows toolchain.
+## Choose a branch
+
+- **`main`** is the public starting point. It keeps the original Blood source tree. [`dev`](https://github.com/RabbitCodexx/rabbitblood/tree/dev) preserves the snapshot used to start this branch.
+- **[`integration/compiler`](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler)** combines the Windows compiler work and tested fixes for review. [`windows/native-sdk`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk) retains the SDK 17 compiler history.
+- **[`windows/native-kit`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-kit)** contains the packaging tools and examples. The [SDK guide](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) covers installation and usage. Building the installer from source requires a Windows toolchain.
 
 ## What we’ve built
 
@@ -37,6 +41,10 @@ On one Windows x64 machine, the median time to see an updated document symbol af
 | Type check after an edit | 104 ms | 104 ms | 111 ms |
 
 The [editor benchmark](https://github.com/RabbitCodexx/rabbitblood/blob/19c392adea47901c6622eeed053634e34f2c5cc2/editor_bench.py) used `--mixed` and 40 measured edits per compiler across four sessions. The [build benchmark](https://github.com/RabbitCodexx/rabbitblood/blob/19c392adea47901c6622eeed053634e34f2c5cc2/warm_bench.py) used nine measured pairs per mode and rotated compiler order. The editor result was consistent. Build times varied, and the type-check median got worse. These timings measure development tasks on pinned revisions.
+
+## Ownership and sensitive data
+
+The integration branch brings in Anomaly’s [read-only slice checks](https://github.com/anomalyco/blood/commit/51644927843cbd54d06284607ad34b2c28c3897f) and [JSON and key redaction](https://github.com/anomalyco/blood/commit/f462365d7d5e5b87bb05292fc1243b878156e73e). RabbitBlood extends redaction to prepared AES-GCM state. These changes cover specific cases. The [security policy](.github/SECURITY.md) still applies. Ownership checking has known gaps, and cryptography and TLS remain unaudited and unsuitable for production.
 
 ## Work in progress
 
