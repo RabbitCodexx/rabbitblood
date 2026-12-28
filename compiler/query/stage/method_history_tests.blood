@@ -2131,7 +2131,7 @@ test "qt_types_closure narrows empty-list new, static Def/Const, leading variant
     let _ = wp.tail_ids.insert(id_seen)
     sp_put_bucket(mut r, .Impl { trait_origin: o_tr, head: hd_pt }, [id_seen])
     let r_pr = r.reads.len()
-    qt_probe(mut v, mut r, o_tr, h_pt, hd_pt, mut wp)?
+    let _ = qt_probe(mut v, mut r, o_tr, h_pt, hd_pt, mut wp)?
     assert r.reads.len() == r_pr + 1
 
     // 4. `qt_peek_sig` reads a pooled `SharedSigRow` once, shared with `qt_peek_private`.
@@ -2190,15 +2190,19 @@ test "qt_types_closure retries narrowed failures and keeps held-helper discovery
         let w_yes = QtClosure { narrowed_type_op: true }
         let w_decl = QtClosure { lookup: .Declarations, narrowed_type_op: true }
         let privs = Set.new<blood_core.DefId>()
-        let .Refused(.Rejected(raw)) = qt_types_check(mut r, home, names, privs, w_no, dr.clone(), env.clone(), .None)? else { assert false; return }
+        let .Refused(.Rejected(raw)) = qt_types_check(
+            mut r, home, names, privs, w_no, 0, dr.clone(), env.clone(), .None,
+        )? else { assert false; return }
         let fault = decode_answer<blood.drive_core.Fault>(raw.view_of())?
         if is_rej {
             assert fault.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .TypeMismatch
         } else {
             assert fault.why is .Unsupported
         }
-        assert qt_types_check(mut r, home, names, privs, w_yes, dr.clone(), env.clone(), .None)? is .RetryDeclarations
-        assert qt_types_check(mut r, home, names, privs, w_decl, dr, env, .None)? is .Refused
+        assert qt_types_check(
+            mut r, home, names, privs, w_yes, 0, dr.clone(), env.clone(), .None,
+        )? is .RetryDeclarations
+        assert qt_types_check(mut r, home, names, privs, w_decl, 0, dr, env, .None)? is .Refused
     }
 
     // 2. Held helper + inferred `[]` keeps `OpenDot("new")` so `C` enters and releases `C.help`.

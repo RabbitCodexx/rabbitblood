@@ -91,7 +91,7 @@ struct ImportSites {
 priv fn ImportSites.note_as(mut sites: ImportSites, name: blood_core.DefName, b: blood.ingest.Binding, at: Map<blood.Hash, u32>, origin: ImportSiteOrigin, mut sm_hasher: std.hash.Blake3) {
     let t = b.text ?? return
     let text = at.get_cloned(t) ?? return
-    let map = at.get_cloned(blood.ingest.sourcemap_key_with(mut sm_hasher, t)) ?? return
+    let map = blood.ingest.sourcemap_slot_with(mut sm_hasher, at, t, b.def) ?? return
     sites.names.insert(name.clone(), ImportSite { path: b.path.clone(), lineage: b.lineage, text, map, origin })
 }
 
@@ -431,6 +431,55 @@ priv fn query_check_core_slots(mut cs: blood.query.QuerySession, id: blood_core.
     Option<Vec<QuerySlotTarget>>.Some { value: out }
 }
 
+/// Binary-search a sorted sparse appended-slot table for `target`.
+priv fn query_extra_slot_at(
+    extra: [(u16, blood_core.DefId)],
+    target: u16,
+) -> Option<blood_core.DefId> {
+    let idx = std.slice.binary_search_by(extra, { e => e.0.cmp(target) }) catch {
+        NotFound {} => return .None
+    }
+    .Some(extra[idx].1)
+}
+
+/// Overlay diagnostic-referenced slot lineages from a `Stage.Check` `Fault`: rebased direct
+/// slots (`< own.len()`) update `own` in place, while appended slots (`>= own.len()`) stay
+/// sorted and deduplicated in sparse `extra` so `pres.slots` is never padded for high indices
+/// or populated with candidate slots. Returns `true` when any direct slot in `own` changed.
+priv fn query_apply_fault_slots(
+    mut own: Vec<QuerySlotTarget>,
+    mut extra: Vec<(u16, blood_core.DefId)>,
+    incoming: [(u16, blood.ingest.Lineage)],
+) -> bool {
+    let rebased = false
+    let added = false
+    for (slot, lin) in incoming {
+        let dep = blood.query.as_id(lin)
+        let idx = slot.to_u64()
+        if idx < own.len() {
+            own[idx] = .Follow(dep)
+            rebased = true
+        } else {
+            extra.push((slot, dep))
+            added = true
+        }
+    }
+    if added && extra.len() > 1 {
+        extra.sort_by({ a: (u16, blood_core.DefId), b: (u16, blood_core.DefId) => a.0.cmp(b.0) })
+        let keep: u64 = 1
+        for i in 1..extra.len() {
+            if extra[i].0 == extra[keep - 1].0 {
+                extra[keep - 1] = extra[i]
+            } else {
+                extra[keep] = extra[i]
+                keep += 1
+            }
+        }
+        extra.truncate(keep)
+    }
+    rebased
+}
+
 priv fn query_own_slot_targets(mut cs: blood.query.QuerySession, id: blood_core.DefId, stage: blood.drive_core.Stage) -> Vec<QuerySlotTarget> needs { std.sys.Fs } {
     let base = query_targets_to_slots(query_resolve_member_targets(mut cs, id, query_stage_rank(stage) >= 2u8))
     if stage is blood.drive_core.Stage.Access {
@@ -508,20 +557,35 @@ priv fn query_record_deep_slot(
     mut cs: blood.query.QuerySession,
     mut cache: QueryDiagNameCache,
     own: [QuerySlotTarget],
+    extra: [(u16, blood_core.DefId)],
     slot: blood.SlotPath,
     mut tried: Set<u64>,
     mut deep: Map<u64, str>,
 ) needs { std.sys.Fs } {
     if slot.forwarded { return }
     let n = slot.slots.len()
+    if n == 1 {
+        let first = slot.slots[0]
+        if first.to_u64() < own.len() { return }
+        let key = blood.drive_core.extra_slot_key(first)
+        if !tried.insert(key) { return }
+        let .Some(dep) = query_extra_slot_at(extra, first) else { return }
+        let name = query_binding_name(mut cs, mut cache, dep)
+        if name != "" { deep.insert(key, name) }
+        return
+    }
     if n < 2u64 || n > 4u64 { return }
     let .Some(key) = blood.drive_core.slot_key(slot) else { return }
     if !tried.insert(key) { return }
-    let first = slot.slots[0].to_u64()
-    if first >= own.len() { return }
-    let start = match own[first] {
-        QuerySlotTarget.Follow(dep) => dep
-        _ => return
+    let root = slot.slots[0]
+    let first = root.to_u64()
+    let start = if first < own.len() {
+        match own[first] {
+            QuerySlotTarget.Follow(dep) => dep
+            _ => return
+        }
+    } else {
+        query_extra_slot_at(extra, root) ?? return
     }
     let cur = start
     for k in 1..n {
@@ -547,6 +611,7 @@ priv fn query_collect_unshared_origins(
     mut cache: QueryDiagNameCache,
     id: blood_core.DefId,
     own: [QuerySlotTarget],
+    extra: [(u16, blood_core.DefId)],
     mut want: Set<blood.NominalOrigin>,
     mut origins: Map<blood.NominalOrigin, str>,
 ) needs { std.sys.Fs } {
@@ -563,6 +628,13 @@ priv fn query_collect_unshared_origins(
                 queue.push(dep)
             }
             _ => ()
+        }
+    }
+    for (_, dep) in extra {
+        if seen.len() >= QUERY_ORIGIN_BFS_CAP { break }
+        if !seen.contains(dep) {
+            let _ = seen.insert(dep)
+            queue.push(dep)
         }
     }
     let cursor = 0u64
@@ -730,10 +802,11 @@ priv fn query_derive_hint(target_name: str, expand_only: bool) -> str {
 /// through `deep` (non-forwarded `slot_key` paths of length `2..=4`, with a
 /// `Pinned` fallback for trimmed or missing callee `row.edges`), and `origins` walks
 /// `CheckCore.types.slot_lineages` (falling back to direct expanded targets) up to 512 nodes only
-/// when `WorkerViolation` `unshared_extern` appears. `Stage.Check` hydration does not yet include
-/// `QtClosure.tail` slots (open dot-calls, trait impls, std rows) or post-`qt_types_close`
-/// rejections in `qt_types_finish` that rebase onto `checked.closing`, because `qt_rejected`
-/// records neither alongside `Stage.Check` rejections. A clean session pays nothing.
+/// when `WorkerViolation` `unshared_extern` appears. `Stage.Check` overlays the
+/// diagnostic-referenced appended or rebased slot lineages recorded on `Fault.slot_lineages`
+/// (`QtClosure.tail`, `ensure_tasks_slot`/`ensure_option_slot`, and post-seal `closed.slot`),
+/// storing appended slots sparsely via `extra_slot_key` in `deep` so `pres.slots` is never padded
+/// and unreferenced candidates stay out. A clean session pays nothing.
 fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) -> Map<blood_core.DefId, blood.diag.DiagSpanContext> needs { std.sys.Fs } {
     if cs.result.issues.len() == 0u64 { return Map.new<blood_core.DefId, blood.diag.DiagSpanContext>() }
     let issues = blood.query.reported_issues(cs.result.issues.view_of())
@@ -745,6 +818,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
     let entry_derive_target: Vec<str> = []
     let entry_non_expand: Vec<bool> = []
     let own_tables: Vec<Vec<QuerySlotTarget>> = []
+    let extra_tables: Vec<Vec<(u16, blood_core.DefId)>> = []
     let tried_keys: Vec<Set<u64>> = []
     let entry_stage_rank: Vec<u8> = []
     let want_origins: Vec<Set<blood.NominalOrigin>> = []
@@ -755,11 +829,13 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
         if skipped.contains(id) { continue }
         let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of()) ?? continue
         let stage = fault.stage
+        let fault_slots = fault.slot_lineages
         let (is_rejected, diags): (bool, Vec<blood.Diag>) = match fault.why {
             blood.drive.Why.Rejected { diags } => (true, diags)
             _ => (false, [])
         }
         let non_expand = !(stage is blood.drive_core.Stage.Expand)
+        let is_new = false
         let at = match entry_at.get_cloned(id) {
             .Some(found) => found
             .None => {
@@ -793,8 +869,13 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                     }
                 }
                 let .Some(context) = ctx_opt else { let _ = skipped.insert(id); continue }
+                let extra: Vec<(u16, blood_core.DefId)> = []
                 let own: Vec<QuerySlotTarget> = if is_rejected {
-                    query_own_slot_targets(mut cs, id, stage)
+                    let base = query_own_slot_targets(mut cs, id, stage)
+                    if stage is blood.drive_core.Stage.Check && fault_slots.len() != 0 {
+                        let _ = query_apply_fault_slots(mut base, mut extra, fault_slots.view_of())
+                    }
+                    base
                 } else {
                     []
                 }
@@ -811,6 +892,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                 entry_derive_target.push(derived_target)
                 entry_non_expand.push(non_expand)
                 own_tables.push(move own)
+                extra_tables.push(move extra)
                 tried_keys.push(Set.new<u64>())
                 if is_rejected {
                     entry_stage_rank.push(query_stage_rank(stage))
@@ -819,6 +901,7 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                 }
                 want_origins.push(Set.new<blood.NominalOrigin>())
                 entry_at.insert(id, idx)
+                is_new = true
                 idx
             }
         }
@@ -832,13 +915,31 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
             if rank > entry_stage_rank[at] {
                 let prev_rank = entry_stage_rank[at]
                 let own = query_own_slot_targets(mut cs, id, stage)
+                let extra: Vec<(u16, blood_core.DefId)> = []
+                if stage is blood.drive_core.Stage.Check && fault_slots.len() != 0 {
+                    let _ = query_apply_fault_slots(mut own, mut extra, fault_slots.view_of())
+                }
                 entries[at].pres.slots = query_slot_names(mut cs, mut cache, own.view_of())
                 own_tables[at] = move own
+                extra_tables[at] = move extra
                 entry_stage_rank[at] = rank
                 if prev_rank != 0u8 {
                     tried_keys[at] = Set.new<u64>()
                     entries[at].deep = Map.new<u64, str>()
                 }
+            } else if !is_new && rank == entry_stage_rank[at]
+                && stage is blood.drive_core.Stage.Check && fault_slots.len() != 0
+            {
+                let rebased = query_apply_fault_slots(
+                    mut own_tables[at], mut extra_tables[at], fault_slots.view_of(),
+                )
+                if rebased {
+                    entries[at].pres.slots = query_slot_names(
+                        mut cs, mut cache, own_tables[at].view_of(),
+                    )
+                }
+                tried_keys[at] = Set.new<u64>()
+                entries[at].deep = Map.new<u64, str>()
             }
             record_deep = rank == entry_stage_rank[at]
         }
@@ -855,18 +956,22 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
                 for arg in diag.args {
                     match arg {
                         blood.DiagArg.Def { slot } => {
-                            query_record_deep_slot(mut cs, mut cache, own_tables[at].view_of(), slot, mut tried_keys[at], mut entries[at].deep)
+                            query_record_deep_slot(
+                                mut cs, mut cache, own_tables[at].view_of(),
+                                extra_tables[at].view_of(), slot,
+                                mut tried_keys[at], mut entries[at].deep,
+                            )
                         }
                         blood.DiagArg.Ty { ty } => {
                             for node in ty.types.nodes {
-                                match node {
-                                    blood.TyNode.Named { slot, .. } => {
-                                        query_record_deep_slot(mut cs, mut cache, own_tables[at].view_of(), slot, mut tried_keys[at], mut entries[at].deep)
-                                    }
-                                    blood.TyNode.Variant { slot, .. } => {
-                                        query_record_deep_slot(mut cs, mut cache, own_tables[at].view_of(), slot, mut tried_keys[at], mut entries[at].deep)
-                                    }
-                                    _ => ()
+                                if node is blood.TyNode.Named { slot, .. }
+                                    | blood.TyNode.Variant { slot, .. }
+                                {
+                                    query_record_deep_slot(
+                                        mut cs, mut cache, own_tables[at].view_of(),
+                                        extra_tables[at].view_of(), slot,
+                                        mut tried_keys[at], mut entries[at].deep,
+                                    )
                                 }
                             }
                         }
@@ -878,7 +983,10 @@ fn query_issue_contexts(mut cs: blood.query.QuerySession, sites: ImportSites) ->
     }
     for i in 0..entries.len() {
         if want_origins[i].len() != 0u64 {
-            query_collect_unshared_origins(mut cs, mut cache, ids[i], own_tables[i].view_of(), mut want_origins[i], mut entries[i].origins)
+            query_collect_unshared_origins(
+                mut cs, mut cache, ids[i], own_tables[i].view_of(),
+                extra_tables[i].view_of(), mut want_origins[i], mut entries[i].origins,
+            )
         }
     }
     let out = Map.with_capacity<blood_core.DefId, blood.diag.DiagSpanContext>(entries.len())
@@ -1272,9 +1380,9 @@ priv fn qv2_private(move form: blood.ingest.SlotForm, d: ImportDecl) -> blood.in
     let draft = blood.ingest.hydrate_slot_draft(move form, d.binding.targets)
         ?? fail ImportFault.Malformed("invalid private declaration ${d.name.label}")
     draft.def.kind = match move draft.def.kind {
-        .Service { ops, shareable, default_layer, defaults, attrs, .. } =>
+        .Service { origin: _, ops, shareable, default_layer, defaults, attrs } =>
             .Service { origin, ops, shareable, default_layer, defaults, attrs }
-        .Trait { type_params, ops, deriver_fn, attrs, uses, outputs, forward_derives, attr_owner, expand_derives, defaults, .. } =>
+        .Trait { origin: _, type_params, ops, deriver_fn, attrs, uses, outputs, forward_derives, attr_owner, expand_derives, defaults } =>
             .Trait { origin, type_params, ops, deriver_fn, attrs, uses, outputs, forward_derives, attr_owner, expand_derives, defaults }
         _ => fail ImportFault.Malformed("invalid nominal tag for ${d.name.label}")
     }
@@ -1289,53 +1397,17 @@ priv fn qv2_private(move form: blood.ingest.SlotForm, d: ImportDecl) -> blood.in
     sealed.slot_form
 }
 
-/// Both full imports and checkout edits have all the declarations of
-/// each file they bind, including private owners and their companions.
-fn qv2_private_paths(moves: Vec<blood.ingest.Move>) -> Map<blood.ingest.Lineage, str> {
-    let paths = Map.new<blood.ingest.Lineage, str>()
-    for op in moves {
-        if op is .Set { binding } && binding.is_private() { paths.insert(binding.lineage, binding.path.clone()) }
-    }
-    paths
-}
-
-fn qv2_local_slot(binding: blood.ingest.Binding, slot: u16, paths: Map<blood.ingest.Lineage, str>) -> bool {
-    let .Follow { lineage } = binding.targets[slot.to_u64()] else { return false }
-    paths.get_view(lineage) is .Some(file) && file == binding.path
-}
-
-/// A dot call can see a private method or owner only in the file where
-/// M2 could name it. Carry those edges as slots. Fully public alternatives
-/// stay in the method index so they never change an unrelated caller's form.
-fn qv2_scoped(move form: blood.ingest.SlotForm, d: ImportDecl, private_paths: Map<blood.ingest.Lineage, str>) -> blood.ingest.SealedDraft fails { ImportFault } {
+/// Rewrite a private declaration's origin (`qv2_private`) and verify that its slot form and binding
+/// targets agree in length. M2 already restricts `SlotForm.dots` to same-file private candidates
+/// via `DotSnapshot.local_dots` (and mounted `std.pack` rows are sealed to this compiler image),
+/// leaving fully public alternatives to the method index.
+priv fn qv2_scoped(move form: blood.ingest.SlotForm, d: ImportDecl) -> blood.ingest.SealedDraft fails { ImportFault } {
     let sf = qv2_private(move form, d)?
     let b = d.binding
-    let targets = b.targets.clone()
-    if sf.slots.len() != targets.len() {
+    if sf.slots.len() != b.targets.len() {
         fail ImportFault.Rejected([qv2_fault(b.path, "this declaration's slot form and slot targets disagree")])
     }
-    let count = sf.dots.len()
-    if count != 0 {
-        sf.dots.retain(|dot: blood.ingest.StoredDot| -> bool {
-            qv2_local_slot(b, dot.target_slot, private_paths) ||
-                (dot.owner is .Nominal { slot } && qv2_local_slot(b, slot, private_paths))
-        })
-        if sf.dots.len() == 0 {
-            // Candidate-only slots follow the codec slots and have no uses.
-            let n: u64 = 0
-            while n < sf.slots.len() && sf.slots[n].pack_bits() != 0 { n += 1 }
-            sf.slots.truncate(n)
-            targets.truncate(n)
-        } else if sf.dots.len() != count {
-            // Mixed visibility: owners and targets may share slots with
-            // ordinary calls or earlier candidates. Re-intern in visit order.
-            let draft = blood.ingest.hydrate_slot_draft(move sf, targets)
-                ?? fail ImportFault.Malformed("invalid dot candidates for ${d.name.label}")
-            return blood.ingest.seal_bound_draft(move draft)
-                ?? fail ImportFault.Malformed("cannot re-seal dot candidates for ${d.name.label}")
-        }
-    }
-    blood.ingest.SealedDraft { slot_form: move sf, targets }
+    blood.ingest.SealedDraft { slot_form: move sf, targets: b.targets.clone() }
 }
 
 priv fn qv2_draft(d: ImportDecl, move sealed: blood.ingest.SealedDraft, cand: blood.ingest.Candidate, record_at: Map<blood.Hash, u32>, line_target: Map<blood.ingest.Lineage, blood_core.DraftTarget>, ownership: blood.query.ImplOwnership, move buckets: Vec<blood_core.ContentDigest>) -> blood_core.DefDraft fails { ImportFault } {
@@ -1356,7 +1428,7 @@ priv fn qv2_semantic_draft(d: ImportDecl, move sealed: blood.ingest.SealedDraft,
     let locals: Vec<str> = []
     let type_params: Vec<str> = []
     if b.text is .Some(text_key) {
-        let mapped = record_at.get_cloned(blood.ingest.sourcemap_key_with(mut sm_hasher, text_key))
+        let mapped = blood.ingest.sourcemap_slot_with(mut sm_hasher, record_at, text_key, b.def)
         if mapped is .Some(j) {
             let sm = blood.codec.unpack_bytes<blood.ingest.SourceMap>(
                 cand.records[j.to_u64()].payload.view_of()
@@ -1418,9 +1490,9 @@ pub fn import_query_edits(mut owner: blood.store_v2.Session, lib: QueryStd, delt
 
 /// Same as `import_query_edits`, charging `StageParse`..`StageImport` to `prof`.
 /// Call with an active `prof` only inside a `FallbackFullStage` span.
-priv fn import_query_edits_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
+priv fn import_query_edits_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new(), bodies: blood.ingest.StageBodies = .Skim) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let index = blood.query.MethodIndex {}
-    import_query_batch_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, .None, mut prof, test_paths)?
+    import_query_batch_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, .None, mut prof, test_paths, bodies)?
 }
 
 fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
@@ -1428,7 +1500,7 @@ fn import_query_batch(mut owner: blood.store_v2.Session, lib: QueryStd, delta: b
     import_query_batch_profiled(mut owner, lib, delta, rule, continuity, workers, packages, mut registry, mut sites, mut index, move frozen, mut off, test_paths)?
 }
 
-priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new()) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
+priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, continuity: Vec<Continuity>, workers: u64, packages: Map<blood.PackageId, str>, mut registry: Vec<V2Decl>, mut sites: ImportSites, mut index: blood.query.MethodIndex, move frozen: Option<blood.ingest.FrozenNames>, mut prof: blood.drive_core.RunProfile, test_paths: Set<str> = Set.new(), bodies: blood.ingest.StageBodies = .Skim) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { ImportFault } {
     let pkgs = delta.pkgs.clone()
     let keep_library = frozen is .Some
     if keep_library && continuity.len() != 0 { fail ImportFault.Query(.Invalid) }
@@ -1468,7 +1540,7 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
             // Frozen-name overlay imports run outside `FallbackFullStage` and stay unprofiled.
             let mounted = blood.ingest.NameIndex { pkgs: pkgs.clone(), frozen: move names }
             blood.ingest.stage_mounted(delta, rule, workers, move mounted)?
-        } else { query_std_stage_profiled(lib, delta, rule, workers, mut prof)? }
+        } else { query_std_stage_profiled(lib, delta, rule, workers, mut prof, .Skip, bodies)? }
     } catch {
         blood.drive_core.Corrupt { .. } => fail ImportFault.Query(.Invalid)
         blood.Unsupported { .. } => fail ImportFault.Query(.Unavailable)
@@ -1492,11 +1564,8 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     for i in 0..cand.records.len() { let _ = record_at.ensure(cand.records[i].key, i.to_u32()) }
 
     // ---- the capture as logical declarations -------------------------------------------------
-    // Each binding moves into its declaration, and the private paths (`qv2_private_paths`) are
-    // gathered on the way.
     let moves = move cand.moves
     cand.moves = []
-    let private_paths = Map.new<blood.ingest.Lineage, str>()
     let memo = PkgMemo {}
     let pkg_of: Vec<u32> = Vec.with_capacity<u32>(moves.len())
     let decls: Vec<ImportDecl> = Vec.with_capacity<ImportDecl>(moves.len())
@@ -1504,7 +1573,6 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
         match move op {
             blood.ingest.Move.Remove { .. } => ()
             blood.ingest.Move.Set { binding } => {
-                if binding.is_private() { private_paths.insert(binding.lineage, binding.path.clone()) }
                 let key = projection.remove(binding.name) ?? fail ImportFault.Malformed("no item projection for ${binding.name} in ${binding.path}")
                 let visibility: blood.query.Visibility = if binding.is_private() { .Private } else { .Public }
                 let blood.ingest.ItemProjection { ns: final_ns, label, lexical, members, op_params } = key
@@ -1583,7 +1651,7 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     let forms: Vec<Qv2Body> = if parallel { Vec.with_capacity<Qv2Body>(decls.len()) } else { [] }
     if parallel {
         for _ in 0..decls.len() { forms.push(Qv2Body.Failed) }
-        qv2_scope_bodies(mut forms, decls, cand, record_at, private_paths, workers)
+        qv2_scope_bodies(mut forms, decls, cand, record_at, workers)
     }
     let nom_idx: Vec<u64> = []
     let nom_drafts: Vec<Option<blood.ingest.SealedDraft>> = []
@@ -1606,7 +1674,7 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
                 let held = std.mem.replace(mut forms[i], Qv2Body.Failed)
                 let scoped = match move held {
                     .Form(s) => s
-                    _ => qv2_decode_scoped(decl, cand, record_at, private_paths)?
+                    _ => qv2_decode_scoped(decl, cand, record_at)?
                 }
                 try { index.register(decl.lineage, decl.name, decl.visibility, scoped.slot_form, scoped.targets)? }
                     catch { _ => fail ImportFault.Malformed("invalid nominal declaration ${decl.binding.name}") }
@@ -1617,7 +1685,7 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
         } else if qv2_peek_slot_form(decl, cand, record_at) is .Some((tb, false)) {
             blood.codec.def_tag_of(tb) is .Some(.Test)
         } else {
-            let scoped = qv2_decode_scoped(decl, cand, record_at, private_paths)?
+            let scoped = qv2_decode_scoped(decl, cand, record_at)?
             try { index.register(decl.lineage, decl.name, decl.visibility, scoped.slot_form, scoped.targets)? }
                 catch { _ => fail ImportFault.Malformed("invalid nominal declaration ${decl.binding.name}") }
             let t = scoped.slot_form.canon.len() != 0 && blood.codec.def_tag_of(scoped.slot_form.canon[0]) is .Some(.Test)
@@ -1639,7 +1707,7 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
     cand.index.entries = Map.new()
     // Every nominal is registered: drafting only reads, so a large batch drafts on the pool.
     if parallel {
-        qv2_draft_bodies(mut forms, index, decls, cand, record_at, line_target, private_paths, workers)
+        qv2_draft_bodies(mut forms, index, decls, cand, record_at, line_target, workers)
     }
     // An empty branch creates one row per declaration and deletes none.
     let edits = Vec.with_capacity<blood_core.EditOp>(if unbound { decls.len() } else { 0u64 })
@@ -1650,7 +1718,7 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
             let drafted = std.mem.replace(mut forms[i], Qv2Body.Failed)
             match move drafted {
                 .Draft(b) => b
-                _ => qv2_redraft(decls[i], index, cand, record_at, line_target, private_paths, mut draft_scratch, mut sm_hasher)?
+                _ => qv2_redraft(decls[i], index, cand, record_at, line_target, mut draft_scratch, mut sm_hasher)?
             }
         } else if nom_at < nom_idx.len() && nom_idx[nom_at] == i {
             let taken = std.mem.replace(mut nom_drafts[nom_at], Option<blood.ingest.SealedDraft>.None)
@@ -1658,7 +1726,7 @@ priv fn import_query_batch_profiled(mut owner: blood.store_v2.Session, lib: Quer
             let .Some(scoped) = move taken else { fail ImportFault.Query(.Invalid) }
             qv2_body(index, decls[i], move scoped, cand, record_at, line_target, mut draft_scratch, mut sm_hasher)?
         } else {
-            qv2_redraft(decls[i], index, cand, record_at, line_target, private_paths, mut draft_scratch, mut sm_hasher)?
+            qv2_redraft(decls[i], index, cand, record_at, line_target, mut draft_scratch, mut sm_hasher)?
         }
 
         // ---- create, update, or leave the row alone ------------------------------------------

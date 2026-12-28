@@ -4,6 +4,21 @@
 /// and reads the line back.
 namespace blood.diag;
 
+priv extern service TelCwd {
+    @target(os: "linux", os: "macos") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir"
+    @target(os: "windows") fn win_chdir(dir: str) -> i32 fails { std.os.Errno } = "_chdir"
+}
+
+priv fn tel_chdir(dir: str) fails { std.os.Errno } {
+    provide { TelCwd } {
+        if std.os.target() is .Windows {
+            let _ = TelCwd.win_chdir(dir)?
+        } else {
+            let _ = TelCwd.chdir(dir)?
+        }
+    }
+}
+
 /// Use the driver binding for this host, including the Windows CRT.
 priv fn tel_set(name: str, value: str) {
     provide { std.os.Libc } { blood.drive_core.host_setenv(name, value) }
@@ -73,6 +88,7 @@ test "telemetry: a load appends one record naming its verb, exit, wall and count
 
 test "telemetry: BLOOD_CALLS=off appends nothing" {
     provide { std.os.Libc, std.sys.SystemFs } {
+        if std.os.target() is .Wasm { return }
         let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-call-off")?
         let calls = "$dir/calls.jsonl"
         let proj = "$dir/proj"
@@ -89,6 +105,9 @@ test "telemetry: BLOOD_CALLS=off appends nothing" {
         blood.drive.b2b_put(proj, "src/ok.blood", tel_ok_src())
         let disk = blood.drive_core.system_disk()
         let id = tel_id()?
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        defer { let _ = try tel_chdir(saved_cwd) }
+        tel_chdir(proj)?
         tel_set("BLOOD_CALLS", calls)
         let first = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "load", proj], db.clone(), id.clone())
         assert first.code == 0u8

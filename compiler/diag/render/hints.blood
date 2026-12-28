@@ -37,6 +37,8 @@ priv fn first_def_name(d: blood.Diag, names: blood.drive_core.SlotNames) -> Opti
     Option<str>.None
 }
 
+priv const VIEW_COPY_FORMS: str = "`.to_owned()` on a `view`, `.to_vec()` on a `[T]` slice, or `.clone()` on a `str` slice or borrowed value"
+
 /// A kept view names the local and lender it carries and the spelling that keeps it legal
 /// (Pain #150: "borrowed view" alone named neither the value nor its lender).
 priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> str {
@@ -45,12 +47,11 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     if word != "" && word != "borrowed view" && !is_cause_tag(word) {
         let Option.Some(idx) = breach_parameter(cause.param, word) else { return "" }
         let pname = raw_local_name(idx, pres) ?? "<parameter>"
-        return "the result borrows a parameter that the signature's `from` rows leave out: name it (`-> view T from { $pname }`), return an owned `.clone()` instead, or declare `from {}` on the service or trait op when its result owns what it returns"
+        return "the result borrows a parameter that the signature's `from` rows leave out: name it (`-> view T from { $pname }`), or return an owned copy ($VIEW_COPY_FORMS)"
     }
     let loc: Option<u64> = cause.local
     let len: Option<u64> = cause.lender
     let par: Option<u64> = cause.param
-    let copy = "for `view T` use `.to_owned()` where it is kept (`.clone()` preserves a view), or clone an owned field before borrowing it"
     // A `for` element: `move` on its binder moves only the borrow; an owned clone always stands.
     if cause.binder is Option.Some(b) && raw_local_name(b, pres) is Option.Some(bname) {
         let bword = blood.drive_core.cause_local_word(cause, b, pres)
@@ -61,7 +62,7 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     if par is Option.Some(p) {
         let pname = raw_local_name(p, pres) ?? "<parameter>"
         let pword = blood.drive_core.cause_local_word(cause, p, pres)
-        let remedy = "return `-> view T from { $pname }` to hand it back, $copy, take `move` if the caller can give it up, or declare `from {}` on the service or trait op when its result owns what it returns"
+        let remedy = "return `-> view T from { $pname }` to hand it back, keep an owned copy ($VIEW_COPY_FORMS), or take `move` if the caller can give it up"
         return match loc {
             Option.Some(l) if l != p => "${blood.drive_core.cause_local_word(cause, l, pres)} holds a view of $pword past its lender: $remedy"
             _ => "the view borrows $pword past its lender: $remedy"
@@ -70,13 +71,13 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     if len is Option.Some(n) {
         let lword = blood.drive_core.cause_local_word(cause, n, pres)
         let prefix = if raw_local_name(n, pres) is Option.Some { "local " } else { "" }
-        let remedy = "$copy (a local cannot escape via `from`), or `move` $lword if it is owned, or declare `from {}` on the service or trait op when its result owns what it returns"
+        let remedy = "keep an owned copy ($VIEW_COPY_FORMS; a local cannot escape via `from`), or `move` $lword if it is owned"
         return match loc {
             Option.Some(l) if l != n => "${blood.drive_core.cause_local_word(cause, l, pres)} holds a view of $prefix$lword past its scope: $remedy"
             _ => "the view borrows $prefix$lword past its scope: $remedy"
         }
     }
-    let remedy = "$copy, give the owner up with `move` if the caller can, return `-> view T from { <parameter> }` to hand that parameter back, or declare `from {}` on the service or trait op when its result owns what it returns"
+    let remedy = "keep an owned copy where it is kept ($VIEW_COPY_FORMS), give the owner up with `move` if the caller can, or return `-> view T from { <parameter> }` to hand that parameter back"
     match loc {
         Option.Some(l) => "${blood.drive_core.cause_local_word(cause, l, pres)} is a borrowed view kept past its lender: $remedy"
         Option.None => "the view is kept past what it borrows: $remedy"
@@ -90,7 +91,7 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
 /// capability-grant denial), so it adds no generic `needs`/`provide` suggestion. Diagnostics carrying
 /// an unspelled `Def` (such as `layer_op_rejected`'s `[Def, Word(op)]`) keep the generic fallback.
 priv fn service_wiring_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
-    if blood.service_refusal_arg(d) is Option.Some(refusal) {
+    if blood.drive_core.service_refusal_named(d, names) is .Some(refusal) {
         return blood.service_refusal_hint(refusal)
     }
     let Option.Some(svc) = first_def_name(d, names) else {
@@ -365,8 +366,37 @@ pub fn diag_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
         }
         blood.Code.MovedReadParam => {
             let c = blood.drive_core.decode_access_cause(d)
-            if c.param is Option.Some(p) && raw_local_name(p, names.pres) is Option.Some(pname) {
-                "change parameter `$pname` to `move $pname: T` (and pass `move` at call sites), or pass `$pname.clone()` here"
+            if c.param is .Some(p) {
+                if raw_local_name(p, names.pres) is .Some(pname) {
+                    let head = "change parameter `$pname` to `move $pname: T`"
+                    "$head (and pass `move` at call sites), or pass `$pname.clone()` here"
+                } else { "" }
+            } else if c.capture is .Some(cap) {
+                let cap_idx: Option<u64> = match cap {
+                    .Named { local: idx } => .Some(idx)
+                    .Unnamed => .None
+                }
+                let lname: Option<str> = match c.local {
+                    .Some(loc) if !(cap_idx is .Some(ci) && loc == ci) => {
+                        match raw_local_name(loc, names.pres) {
+                            .Some(name) if name != "_" => .Some(name)
+                            _ => .None
+                        }
+                    }
+                    _ => .None
+                }
+                let cname: Option<str> = match cap_idx {
+                    .Some(ci) => match raw_local_name(ci, names.pres) {
+                        .Some(name) if name != "_" => .Some(name)
+                        _ => .None
+                    }
+                    .None => .None
+                }
+                match (lname, cname) {
+                    (.Some(ln), _) => "use `$ln.clone()` here"
+                    (.None, .Some(cn)) => "use `$cn.clone()` instead"
+                    (.None, .None) => ""
+                }
             } else { "" }
         }
         blood.Code.InvalidInoutArgument =>

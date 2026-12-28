@@ -171,6 +171,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     let lazy_catalog_used = false
     let staged_edit = false
     let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let fallback_bodies = blood.ingest.StageBodies.Skim
     if request.mode is .Incremental && !using_scratch && owner.owner().generation.value != 0u64 {
         if checkout_index(be.std_lib.key, capture.delta, capture.digests, program.files.view_of(), program.names, request, cmd, be.cfg.root) is .Some(ix) {
             let ce_changed = Set.new<str>()
@@ -185,9 +186,10 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                 qv2_source_request(cmd, be.cfg.root), be.std_lib, std_cache,
                 .Check, source_files,
                 mut ce_changed, mut ce_prof, mut ce_fallback, mut ce_decls, mut ce_sites,
+                qv2_parse_reject_policy(.Compact, be.cfg.errors),
             ) {
                 .Patch(edits) => .Some(move edits)
-                .Rejected { faults, delta } => {
+                .Rejected { faults, delta, .. } => {
                     qv2_splice_delta(mut capture.delta, move delta)
                     let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
                     let rows = match enrich_migration_hints(disk, .Rejected(move faults)) {
@@ -198,6 +200,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                         be, rows, capture.delta, uri_by_rel, upstream_paths,
                     )
                 }
+                .FallbackParseFault => { fallback_bodies = .Full; .None }
                 .Fallback => .None
             }
             if ce_patch is .Some(edits) {
@@ -248,7 +251,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             match memo { .Some(m) => .Some((m.key, m.catalog)), .None => .None }
         patch = query_std_overlay_with(
             mut be.std_lib, mut disk, be.cfg.root, std_cache, cmd, mut owner, capture.delta,
-            workers, program.names, mut decls, mut sites, capture.test_paths, .AllowBacked,
+            workers, program.names, mut decls, mut sites, capture.test_paths,
             mut memo,
         )
         if memo is .Some(m) {
@@ -276,8 +279,9 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             return .None
         }
         sites = ImportSites {}
+        let imp_prof = blood.drive_core.RunProfile.off()
         let imported_edits: Vec<blood_core.EditOp> = try {
-            import_query_edits(mut owner, be.std_lib, kept_delta, .WhenClean, [], workers, program.names, mut decls, mut sites, capture.test_paths)?
+            import_query_edits_profiled(mut owner, be.std_lib, kept_delta, .WhenClean, [], workers, program.names, mut decls, mut sites, mut imp_prof, capture.test_paths, fallback_bodies)?
         } catch {
             fault => {
                 if !(fault is .Query(_)) {
@@ -400,8 +404,9 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             .Some(ri) => if ri < read.defs.len() { read.defs[ri].path.clone() } else { "" }
             .None => ""
         }
+        let names = blood.diag.ctx_names(ctx)
         for group in groups {
-            let wd = blood.diag.hydrate_fault_with_peers(group, ctx, Map.new(), 0u32)
+            let wd = blood.diag.hydrate_fault_with_names(group, ctx, names, Map.new(), 0u32)
             if lsp_ws_to_diagnostic(be, wd, fb, uri_by_rel, upstream_paths, mut file_cache, be.encoding) is .Some((uri, diag)) {
                 by_uri.push_entry<str, blood.lsp.Diagnostic>(uri, diag)
             }

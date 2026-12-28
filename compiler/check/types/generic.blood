@@ -126,12 +126,14 @@ pub fn infer_start(env: Env, mut s: State, sig: blood.Sig, written: Vec<std.meta
 }
 
 pub fn infer_hint(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, inf: Infer, p: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
-    infer_hint_with_paths(env, mut s, sig, path, inf, p, at, .Rebase)?
-}
-
-priv fn infer_hint_with_paths(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, inf: Infer, p: blood.TyId, at: blood.Site, paths: TyPathMap) -> Option<blood.TyId> fails { blood.Unsupported } {
     let self_map = if inf.self_mode is MatchSelf.Open { TySelfMap.Replace { target: inf.self_ty } } else { TySelfMap.Keep }
-    let spec = TyImportSpec { params: TyParamMap.Subst { binds: inf.fixed() }, self_map, paths, bounds: TyImportBounds.Strict, at }
+    let spec = TyImportSpec {
+        params: TyParamMap.Subst { binds: inf.fixed() },
+        self_map,
+        paths: .Rebase,
+        bounds: TyImportBounds.Strict,
+        at,
+    }
     sig_type_import(env.sigs, path, sig.types, p, spec, mut s.b.g.types, mut s.ty_index)?
 }
 
@@ -254,83 +256,6 @@ pub struct MatchState { binds: Vec<Option<blood.TyId>>, self_ty: Option<blood.Ty
 @derive(Copy)
 pub struct InferBindPolicy { rel: Rel, origin: ExpectOrigin, array_slice: ArraySliceMatch = ArraySliceMatch.Reject }
 
-/// Per-hop width of the core window `infer_evidence_slot` scans before wider indices.
-priv const INFER_EVIDENCE_CORE_SLOTS: u64 = 256
-
-/// Total edge probes `infer_evidence_slot` performs before giving up on a diagnostic path.
-priv const INFER_EVIDENCE_MAX_PROBES: u64 = 65_536
-
-/// Probe edges of direct slot `i` from `start` up to `end` (when given), the row length, and the
-/// first index failing `blood.slot_index_fits`, advancing `probes` up to
-/// `INFER_EVIDENCE_MAX_PROBES`. Caller ensures `i < sigs.slot.len()` and
-/// `blood.slot_index_fits(i)`.
-priv fn infer_evidence_row(
-    sigs: blood.Sigs,
-    i: u64,
-    start: u64,
-    end: Option<u64>,
-    target: u32,
-    mut probes: u64,
-) -> Option<blood.SlotPath> {
-    let row = sigs.slot[i]
-    if row.to_u64() >= sigs.edges.len() { return .None }
-    let edges_len = sigs.edges[row].len()
-    let limit = if end is .Some(bound) { std.num.min(bound, edges_len) } else { edges_len }
-    if start >= limit { return .None }
-    for j in start..limit {
-        if !blood.slot_index_fits(j) || probes >= INFER_EVIDENCE_MAX_PROBES { break }
-        probes += 1
-        if blood.sig_hop(sigs, row, j) is .Some(r) && r == target {
-            return .Some(blood.SlotPath { slots: [i.to_u16(), j.to_u16()] })
-        }
-    }
-    .None
-}
-
-/// A call result can already have been shortened to a dot candidate by the time
-/// it becomes an argument. Recover a two-hop path through a written signature to
-/// the same row for the diagnostic only. Scans the `INFER_EVIDENCE_CORE_SLOTS`
-/// by `INFER_EVIDENCE_CORE_SLOTS` core in row-major order first, then spends any
-/// remaining budget up to `INFER_EVIDENCE_MAX_PROBES` edge probes on wider indices.
-priv fn infer_evidence_slot(env: Env, slot: blood.SlotPath) -> Option<blood.SlotPath> {
-    let direct = env.d.slots.len()
-    if slot.slots.len() != 1 || slot.slots[0].to_u64() < direct { return .None }
-    let .Some(target) = blood.row_at(env.sigs, slot) else { return .None }
-    let outer = std.num.min(direct, env.sigs.slot.len())
-    let core = std.num.min(outer, INFER_EVIDENCE_CORE_SLOTS)
-    let probes: u64 = 0
-    // Scan the 256 x 256 core first so wide earlier rows cannot starve paths
-    // inside it; 256 * 256 == INFER_EVIDENCE_MAX_PROBES, so every core edge fits.
-    for i in 0..core {
-        if !blood.slot_index_fits(i) { break }
-        let hit = infer_evidence_row(
-            env.sigs, i, 0, .Some(INFER_EVIDENCE_CORE_SLOTS), target, mut probes,
-        )
-        if hit is .Some { return hit }
-    }
-    // Spend only the remaining budget on wider indices without re-probing the core.
-    for i in 0..outer {
-        if !blood.slot_index_fits(i) || probes >= INFER_EVIDENCE_MAX_PROBES { break }
-        let start = if i < INFER_EVIDENCE_CORE_SLOTS { INFER_EVIDENCE_CORE_SLOTS } else { 0 }
-        let hit = infer_evidence_row(env.sigs, i, start, .None, target, mut probes)
-        if hit is .Some { return hit }
-    }
-    .None
-}
-
-pub fn infer_evidence_ty(env: Env, types: blood.Types, id: blood.TyId) -> blood.TyTree {
-    let tree = blood.detach_ty(types, id)
-    if env.sigs.slot.len() <= env.d.slots.len() { return tree }
-    for node in mut tree.types.nodes {
-        if node is .Named { slot, args } && infer_evidence_slot(env, slot) is .Some(path) {
-            node = .Named { slot: path, args: args.clone() }
-        } else if node is .Variant { slot, variant } && infer_evidence_slot(env, slot) is .Some(path) {
-            node = .Variant { slot: path, variant }
-        }
-    }
-    tree
-}
-
 priv struct ExpectedDiag {
     priv expected: blood.TyTree
     priv fix: Option<str>
@@ -390,7 +315,7 @@ priv fn infer_expected_pattern_id(
     let spec = TyImportSpec {
         params: .Subst { binds },
         self_map,
-        paths: .Evidence { direct: env.d.slots.len() },
+        paths: .Rebase,
         bounds: .Strict,
         at,
     }
@@ -415,13 +340,12 @@ priv fn infer_expected_diag(
 ) -> ExpectedDiag fails { blood.Unsupported } {
     let cut = ty_cut(s)
     let out = try {
-        let paths = TyPathMap.Evidence { direct: env.d.slots.len() }
-        let hint = infer_hint_with_paths(env, mut s, sig, path, inf, pattern, at, paths)?
+        let hint = infer_hint(env, mut s, sig, path, inf, pattern, at)?
         let imported = match hint {
             .Some(value) => value
             .None => infer_expected_pattern_id(env, mut s, sig, path, inf, pattern, at)?
         }
-        let expected = infer_evidence_ty(env, s.b.g.types, imported)
+        let expected = blood.detach_ty(s.b.g.types, imported)
         let fix: Option<str> = match (mismatch, hint) {
             (.Some((actual, policy)), .Some(dest)) if !(policy.rel is .Read) => {
                 let read_ctx = MatchContext { self_mode: inf.self_mode, rel: .Read, at }
@@ -476,7 +400,7 @@ pub fn infer_bind_rel(env: Env, mut s: State, mut inf: Infer, sig: blood.Sig, pa
     let args: Vec<blood.DiagArg> = []
     if diag.fix is .Some(text) { args.push(.Word { text }) }
     args.push(.Ty { ty: diag.expected })
-    args.push(.Ty { ty: infer_evidence_ty(env, s.b.g.types, actual) })
+    args.push(.Ty { ty: blood.detach_ty(s.b.g.types, actual) })
     fail reject(at, .TypeMismatch, args)
 }
 
@@ -1309,12 +1233,12 @@ priv fn infer_slot_is_bare_open(sig: blood.Sig, inf: Infer, slot_ty: blood.TyId)
 }
 
 /// Whether slot type `slot_ty` in `sig.types` (peeling outer `view` qualifiers via
-/// `infer_strip_view`) directly takes an open generic parameter (`T`, `view T`) or open trait
+/// `blood.ty_strip_view`) directly takes an open generic parameter (`T`, `view T`) or open trait
 /// `Self` (`Self`, `view Self`).
 priv fn infer_slot_accepts_open_lit(sig: blood.Sig, inf: Infer, slot_ty: blood.TyId) -> bool {
     let open_self = inf.self_mode is .Open && inf.self_ty is .None
     if sig.generics.len() == 0 && !open_self { return false }
-    infer_slot_is_bare_open(sig, inf, infer_strip_view(sig.types, slot_ty, .Read))
+    infer_slot_is_bare_open(sig, inf, blood.ty_strip_view(sig.types, slot_ty))
 }
 
 /// Select an open `Mode.Check` expectation for a read/move argument or nominal field whose slot
@@ -1427,6 +1351,101 @@ priv fn infer_open_compound_expr(
     }
 }
 
+/// Whether `slot_ty` is a non-`mut` open `view` slot: one or more `view` layers over a bare open
+/// `Param`/`Self`, or a bare `Param`/`Self` whose inference variable already resolves to a `view`.
+priv fn infer_slot_is_open_view(
+    mut s: State, sig: blood.Sig, inf: Infer, slot_ty: blood.TyId, binder: blood.Binder,
+) -> bool {
+    if binder is .Mut { return false }
+    let open_self = inf.self_mode is .Open && inf.self_ty is .None
+    if sig.generics.len() == 0 && !open_self { return false }
+    let idx = blood.Ordinal.index(slot_ty)
+    if idx >= sig.types.nodes.len() { return false }
+    match sig.types.nodes[idx] {
+        .View { elem } => infer_slot_is_bare_open(sig, inf, blood.ty_strip_view(sig.types, elem))
+        .Param { index } if index.to_u64() < inf.binds.len() => match inf.binds[index.to_u64()] {
+            .Var { var } => {
+                v_view_elem(s, elab_head(mut s, InferTable.ty_of(s.elab.inf, var))) is .Some
+            }
+            _ => false
+        }
+        .Named { slot, args } if open_self && is_self_slot(slot) && args.len() == 0 => {
+            match inf.self_var {
+                .Some(var) => {
+                    v_view_elem(s, elab_head(mut s, InferTable.ty_of(s.elab.inf, var))) is .Some
+                }
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Whether `body` directly evaluates to local `name` through zero or more tail `Block`s, matching
+/// `flow_tail_is_local(...) is .Direct` while stopping at the first intervening `Let`/`Destructure`
+/// and charging each `Block` hop to the caller's shared `budget` so `let` chains stay linear.
+priv fn expr_direct_tail_is_local(
+    env: Env, body: std.meta.Expr, name: str, mut budget: u64,
+) -> bool {
+    let n = env.d.exprs.len()
+    loop (cur: std.meta.Expr = body) {
+        if cur.id >= n { break false }
+        match env.d.exprs[cur.id] {
+            .Local { name: got } => break got == name
+            .Block { has_tail: true, tail, .. } => {
+                if budget == 0 { break false }
+                budget -= 1
+                continue(tail)
+            }
+            _ => break false
+        }
+    }
+}
+
+/// Whether `root` can yield its value from `??` or `?` in a position that inherits `r.ctx.elab`.
+priv fn expr_tail_unwraps(env: Env, root: std.meta.Expr) -> bool {
+    let n = env.d.exprs.len()
+    if root.id >= n { return false }
+    let seen: SparseIdTable<OpenLitVisit> = SparseIdTable { limit: n }
+    let work: Vec<std.meta.Expr> = [root]
+    let tail_budget = n
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        if cur.id >= n || (sparse_id_get(seen, cur.id) ?? .Unseen) is .Done { continue }
+        sparse_id_set(mut seen, cur.id, .Done)
+        match env.d.exprs[cur.id] {
+            .FailValue { on_fail: .Default, .. } | .Propagate => return true
+            .Let { name, value, body, .. } => {
+                work.push(body)
+                if open_let(env.open, cur.id.to_u32())
+                    && expr_direct_tail_is_local(env, body, name, mut tail_budget)
+                {
+                    work.push(value)
+                }
+            }
+            .TailLoop | .For => {
+                let _ = expr_push_loop_result_children(env, env.d.exprs[cur.id], mut work)
+            }
+            _ => { let _ = expr_push_result_children(env.d.exprs[cur.id], mut work) }
+        }
+    }
+    false
+}
+
+/// Whether a non-`mut` open `view` slot receiving `e` should forward an open `Mode.Check` so
+/// `scalar_unwrap_ty` keeps outer scalar `view`s on `??`/`?`, matching explicit and sealed types.
+priv fn infer_open_view_unwrap(
+    env: Env,
+    mut s: State,
+    sig: blood.Sig,
+    inf: Infer,
+    slot_ty: blood.TyId,
+    binder: blood.Binder,
+    e: std.meta.Expr,
+) -> bool {
+    infer_slot_is_open_view(mut s, sig, inf, slot_ty, binder) && expr_tail_unwraps(env, e)
+}
+
 /// Zonk `t` when closed; otherwise return its resolved head unless it resolves past outer `view`
 /// qualifiers and bound links to an unbound `Infer` variable (which carries no structural hint).
 priv fn elab_open_hint(
@@ -1450,7 +1469,9 @@ pub fn fill_nominal_field(env: Env, mut s: State, r: Request, owner: Target, mut
         )? is .Some(mode) {
             open_lit_check = .Known
             mode
-        } else if infer_open_compound_expr(env, owner.sig, inf, field, .View, value) {
+        } else if infer_open_compound_expr(env, owner.sig, inf, field, .View, value)
+            || infer_open_view_unwrap(env, mut s, owner.sig, inf, field, .View, value)
+        {
             let expected = infer_param_cty(
                 env, mut s, mut inf, owner.sig, owner.path, field, field_origin,
             )?
@@ -1467,7 +1488,8 @@ pub fn fill_nominal_field(env: Env, mut s: State, r: Request, owner: Target, mut
         )?
     }
     let m: u32 = if hint is Option.Some(wanted) && !node_open(mut s, n)? {
-        refine_read_known(env, mut s, n, wanted, blood.Binder.View, value, r.scope)?
+        let refined = refine_read_known(env, mut s, n, wanted, blood.Binder.View, value, r.scope)?
+        coerce_unview_copy(env, mut s, refined, wanted, value)?
     } else { n }
     infer_bind_node(env, mut s, mut inf, owner.sig, owner.path, field, m,
         InferBindPolicy { rel: .Write, origin: field_origin })?

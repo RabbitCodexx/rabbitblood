@@ -295,6 +295,7 @@ priv fn product_rows(
     let zero = std.simd.f32x8.splat(0.0f32)
     let rows = m - m % 4
     let cols = n - n % 16
+    let full = n - n % 8
     let i: u64 = 0
     while i < rows {
         let j: u64 = 0
@@ -334,11 +335,31 @@ priv fn product_rows(
             store_product(mut c, (i + 3) * ldc + j + 8, beta, scale, s31)
             j += 16
         }
+        // An eight-column tail is still a complete vector. Share each
+        // load of B across four rows here too, including n in 8..16.
+        if j < full {
+            let s0 = zero
+            let s1 = zero
+            let s2 = zero
+            let s3 = zero
+            for p in 0..k {
+                let v = std.simd.f32x8.load_slice(b, p * ldb + j)
+                let off = i * ai + p * ap
+                s0 = s0 + std.simd.f32x8.splat(a[off]) * v
+                s1 = s1 + std.simd.f32x8.splat(a[off + ai]) * v
+                s2 = s2 + std.simd.f32x8.splat(a[off + 2 * ai]) * v
+                s3 = s3 + std.simd.f32x8.splat(a[off + 3 * ai]) * v
+            }
+            store_product(mut c, i * ldc + j, beta, scale, s0)
+            store_product(mut c, (i + 1) * ldc + j, beta, scale, s1)
+            store_product(mut c, (i + 2) * ldc + j, beta, scale, s2)
+            store_product(mut c, (i + 3) * ldc + j, beta, scale, s3)
+        }
         i += 4
     }
     // Cover leftover rows (including batch size one) and partial tiles.
     for r in 0..m {
-        let j = if r < rows { cols } else { 0u64 }
+        let j = if r < rows { full } else { 0u64 }
         // A single activation row cannot share B loads with other rows.
         // Keep four independent vectors live to amortize the A broadcast.
         while n - j >= 32 {
@@ -377,6 +398,73 @@ priv fn product_rows(
             let old = if beta == 0.0f32 { 0.0f32 } else if beta == 1.0f32 { c[off] } else { beta * c[off] }
             c[off] = old + alpha * acc
             j += 1
+        }
+    }
+}
+
+/// Each lane is an independent column. Keep the original reduction order
+/// and ignore C completely when beta is zero, including NaNs in old C.
+@inline(always)
+priv fn store_product_f64(mut c: [f64], off: u64, beta: f64, scale: simd<f64, 4>, acc: simd<f64, 4>) {
+    let old = if beta == 0.0f64 {
+        std.simd.f64x4.splat(0.0f64)
+    } else {
+        let v = std.simd.f64x4.load_slice(c, off)
+        if beta == 1.0f64 { v } else { std.simd.f64x4.splat(beta) * v }
+    }
+    std.simd.f64x4.store_slice(old + scale * acc, mut c, off)
+}
+
+/// Called only after validate_gemm with contiguous B columns. Reuse a
+/// four-column strip of B across rows without packing or extra storage.
+@overflow(wrap)
+priv fn product_rows_f64(
+    m: u64, n: u64, k: u64, alpha: f64, a: [f64], ai: u64, ap: u64,
+    b: [f64], ldb: u64, beta: f64, mut c: [f64], ldc: u64,
+) {
+    let scale = std.simd.f64x4.splat(alpha)
+    let zero = std.simd.f64x4.splat(0.0f64)
+    let cols = n - n % 4
+    let j: u64 = 0
+    while j < cols {
+        let i: u64 = 0
+        while m - i >= 4 {
+            let x0 = zero
+            let x1 = zero
+            let x2 = zero
+            let x3 = zero
+            for p in 0..k {
+                let v = std.simd.f64x4.load_slice(b, p * ldb + j)
+                let off = i * ai + p * ap
+                x0 = x0 + std.simd.f64x4.splat(a[off]) * v
+                x1 = x1 + std.simd.f64x4.splat(a[off + ai]) * v
+                x2 = x2 + std.simd.f64x4.splat(a[off + 2 * ai]) * v
+                x3 = x3 + std.simd.f64x4.splat(a[off + 3 * ai]) * v
+            }
+            store_product_f64(mut c, i * ldc + j, beta, scale, x0)
+            store_product_f64(mut c, (i + 1) * ldc + j, beta, scale, x1)
+            store_product_f64(mut c, (i + 2) * ldc + j, beta, scale, x2)
+            store_product_f64(mut c, (i + 3) * ldc + j, beta, scale, x3)
+            i += 4
+        }
+        while i < m {
+            let acc = zero
+            for p in 0..k {
+                let v = std.simd.f64x4.load_slice(b, p * ldb + j)
+                acc = acc + std.simd.f64x4.splat(a[i * ai + p * ap]) * v
+            }
+            store_product_f64(mut c, i * ldc + j, beta, scale, acc)
+            i += 1
+        }
+        j += 4
+    }
+    for r in 0..m {
+        for col in cols..n {
+            let acc = 0.0f64
+            for p in 0..k { acc += a[r * ai + p * ap] * b[p * ldb + col] }
+            let off = r * ldc + col
+            let old = if beta == 0.0f64 { 0.0f64 } else if beta == 1.0f64 { c[off] } else { beta * c[off] }
+            c[off] = old + alpha * acc
         }
     }
 }
@@ -644,6 +732,11 @@ pub layer Ref: Blas {
     ) fails { Error } {
         validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
         if m == 0u64 || n == 0u64 { return }
+        if trans_b is .NoTrans && n >= 4 && k != 0 && alpha != 0.0f64 {
+            let (ai, ap) = mat_strides(trans_a, lda)
+            product_rows_f64(m, n, k, alpha, a, ai, ap, b, ldb, beta, mut c, ldc)
+            return
+        }
         scale_or_zero_matrix_f64(m, n, beta, mut c, ldc)?
         if alpha == 0.0f64 || k == 0u64 { return }
         let (as_i, as_p) = mat_strides(trans_a, lda)

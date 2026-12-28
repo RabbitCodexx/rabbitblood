@@ -128,3 +128,10 @@ capability. One worker, fewer than eight rows, or at most 131072 scalar
 products selects the serial path. Larger jobs divide the output into
 disjoint groups of rows, preserving the serial accumulation order.
 Use `Blas.sgemm` for arbitrary strides or transpose flags.
+
+For a non-transposed right operand, the reference provider computes
+independent columns in groups of eight floats or four doubles. Four rows
+share each load from the right operand. Short column tails use scalar
+arithmetic. Each output accumulates in increasing inner-index order, and
+zero beta ignores the old output even when it contains NaNs. Both paths
+use the original strides and require no packed copy or temporary matrix.

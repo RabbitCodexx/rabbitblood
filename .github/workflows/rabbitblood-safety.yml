@@ -56,9 +56,16 @@ jobs:
         shell: pwsh
         run: |
           $zip = "$env:RUNNER_TEMP/seed.zip"
-          $uri = 'https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip'
+          $pin = Get-Content -LiteralPath .github/release/seed.json -Raw | ConvertFrom-Json
+          $tag = [string]$pin.tag
+          $digest = [string]$pin.sha256.'windows-x86_64'
+          if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z' -or $digest -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'Invalid Windows seed pin'
+          }
+          $version = $tag.Substring(1)
+          $uri = "https://github.com/anomalyco/blood/releases/download/$tag/blood-$version-windows-x86_64.zip"
           Invoke-WebRequest -Uri $uri -OutFile $zip
-          if ((Get-FileHash $zip).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') {
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $digest) {
             throw 'Wrong seed digest'
           }
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/seed"
@@ -97,6 +104,10 @@ jobs:
         if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         shell: bash
         run: '"$DRIVER" test compiler/own/ compiler/cfg/expand_cfg_tests.blood'
+      - name: Matrix vector tails and parallel scheduling
+        if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
+        shell: bash
+        run: '"$DRIVER" test --release pkg/blas/blas_tests.blood'
       - name: TLS and certificate validation
         if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         shell: bash
