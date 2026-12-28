@@ -613,6 +613,14 @@ test "checked record capacity covers chunk and key update boundaries without wra
         assert checked_sealed_len(n) == Option.Some(expected)
         assert sealed_len(n) == expected
     }
+    // With 1,124,390,105,454,745 records and 134,037,746 updates,
+    // the exact last representable capacity is u64.MAX. Check both
+    // sides without allocating a buffer or repeating the implementation.
+    let last = 18422007487770528083u64
+    assert checked_sealed_len(last - 1) == Option.Some(std.u64.MAX - 1)
+    assert checked_sealed_len(last) == Option.Some(std.u64.MAX)
+    assert sealed_len(last) == std.u64.MAX
+    assert checked_sealed_len(last + 1) is .None
     assert checked_sealed_len(std.u64.MAX) is .None
     assert checked_sealed_len(std.u64.MAX - RECORD_OVERHEAD) is .None
     assert checked_sealed_len(std.u64.MAX / 2) is .Some
