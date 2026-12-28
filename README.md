@@ -99,3 +99,40 @@ version to measure duplicate handling separately. After two warmup pairs,
 the client records ten pairs of round-trip times in milliseconds in
 `times.json`. Run several sessions in alternating order and compare each
 category separately. Timings exclude startup and include client framing.
+Pass `--local` on both sides to measure a call through an inferred local
+such as `let s = makeRecord(); s.value()`.
+
+## Audit warm builds
+
+Use trusted Windows distributions and a fresh output directory.
+
+~~~powershell
+python warm_bench.py --upstream C:\up\blood.exe --std C:\up\std-store --previous C:\sdk15 --sdk C:\sdk16 --out C:\results\warm
+~~~
+
+The benchmark keeps an isolated database and project per compiler and
+mode, rotating the order each trial. It times a fresh CLI process after
+an edit and again without touching the source. Each edit changes the
+expected program exit code. The harness runs every executable, checks
+the code and requires identical release hashes on unchanged inputs.
+Development builds can vary in debug metadata. The first pair primes
+caches and is logged as trial zero, outside the reported medians.
+
+Use `--profile` in a separate run for compiler stage times. All variants
+use the current SDK's packaged Clang and their matching standard library.
+The benchmark records executable and library hashes and individual
+samples. It measures CLI latency independently of program startup.
+
+## Cross-compile ARM64 objects
+
+~~~powershell
+python arm64_checks.py C:\sdk16 C:\results\arm64
+~~~
+
+The Windows x64 host generates LLVM IR for Windows ARM64 and Android
+ARM64 API 28. The check verifies each target triple, calls packaged Clang
+with an explicit target and default configs disabled, and validates each
+COFF or ELF object header. This excludes the x64 SDK library paths.
+The manifest records compiler, Clang and object hashes. The check stops
+before linking. It does not install anything on a device, build an APK
+or demonstrate native execution on either architecture.

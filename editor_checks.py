@@ -136,7 +136,12 @@ def exercise(exe, root):
     ask(61, "fn check() -> str { station().desc|ribe() }", "definition")
     ask(62, item + "fn check(count: u64, qty: u64) -> u64 { Item { count }.co|unt + qty }",
         "rename", newName="qty")
-    send("shutdown", {}, 63)
+    ask(63, "fn check(xs: Vec<u64>) -> str { let s = station(); |s.describe() }", "hover")
+    ask(64, "fn check(xs: Vec<u64>) -> str { let |s = station(); s.describe() }", "hover")
+    ask(65, "fn check() -> str { let s = station(); s.desc|ribe() }", "definition")
+    ask(66, "fn check(xs: Vec<u64>) -> u64 { let s = station(); let _ = s.describe(); xs.le|n() }",
+        "hover")
+    send("shutdown", {}, 67)
     send("exit", {})
 
     env = {k: v for k, v in os.environ.items() if k.upper() in
@@ -161,7 +166,7 @@ def exercise(exe, root):
             if "error" in msg or msg["id"] in replies:
                 raise ValueError(msg)
             replies[msg["id"]] = msg["result"]
-    assert set(replies) == set(range(1, 64))
+    assert set(replies) == set(range(1, 68))
     assert replies[1]["capabilities"]["referencesProvider"]
     assert replies[1]["capabilities"]["renameProvider"]
     assert replies[1]["capabilities"]["completionProvider"]["triggerCharacters"] == ["."]
@@ -199,13 +204,14 @@ def exercise(exe, root):
         assert len(changes) == 1 and changes[0]["textDocument"]["version"] == request
         assert [e["newText"] for e in changes[0]["edits"]] == replacements, changes
     assert len(replies[47]) == len(replies[54]) == 3
-    for request in [48, 51, 52, 61]:
+    for request in [48, 51, 52, 61, 65]:
         assert replies[request]["uri"].lower() == peer.as_uri().lower()
         assert replies[request]["range"]["start"]["line"] == 3
+    assert "len" in replies[66]["contents"]["value"]
     assert "len" in replies[49]["contents"]["value"]
     assert replies[50] is None
     for request, spelling in [(34, "Vec<Station>"), (35, "u64"), (36, "u64"),
-                              (37, "Station"), (38, "Station")]:
+                              (37, "Station"), (38, "Station"), (63, "Station"), (64, "Station")]:
         assert spelling in replies[request]["contents"]["value"], (request, replies[request])
     for request, spelling in [(26, "u64"), (27, "bool"), (28, "str"), (56, "u64"),
                               (57, "T"), (58, "u64"), (59, "bool"), (60, "u64")]:

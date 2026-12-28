@@ -11,14 +11,15 @@ import threading
 import time
 
 
-def project():
+def project(local=False):
     definitions = ["namespace app\n"]
     for i in range(160):
         definitions.append(f"pub struct Record{i} {{ pub reading: u64, pub name: str }}\n"
                            f"pub fn Record{i}.value(x: Record{i}) -> u64 {{ x.reading }}\n")
     definitions.append('pub fn makeRecord() -> Record159 { Record159 { name: "X", reading: 5 } }\n')
     peer = "".join(definitions)
-    edits = [f"namespace app\npub fn run{i}() -> u64 {{ makeRecord().value() + {i} }}\n"
+    call = "let s = makeRecord(); s.value()" if local else "makeRecord().value()"
+    edits = [f"namespace app\npub fn run{i}() -> u64 {{ {call} + {i} }}\n"
              for i in range(10, 23)]
     return peer, edits
 
@@ -95,6 +96,7 @@ def main():
     parser.add_argument("compiler", type=Path)
     parser.add_argument("std", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--local", action="store_true", help="bind the factory result before the call")
     args = parser.parse_args()
     compiler, std, root = (p.resolve() for p in (args.compiler, args.std, args.out))
     if not compiler.is_file() or not std.is_dir():
@@ -103,7 +105,7 @@ def main():
     folder = root / "src"
     (folder / ".git").mkdir(parents=True)
     (root / "cache").mkdir()
-    peer, edits = project()
+    peer, edits = project(args.local)
     (folder / "package.blood").write_bytes(b'Package { name: "app" }')
     (folder / "lib.blood").write_bytes(peer.encode())
     (folder / "main.blood").write_bytes(edits[0].encode())

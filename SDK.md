@@ -130,6 +130,16 @@ all object bytes. Fresh projects can reuse matches without a local build cache.
 Other configurations and missing objects fall back to the normal compiler.
 Use `--self-profile build --release --opt 3` to see the backing object count.
 
+## Repeat builds
+
+For feedback without creating an executable, run `rabbitblood check` in
+the same project. Keep the workspace, compiler and database consistent
+between builds. Changing optimization level or target can require
+different object files. The compiler still performs a final Windows link
+when all objects are reusable. With the SDK's adjacent `clang.cfg` it
+lets Clang apply the configuration directly and skips a redundant
+linker discovery process.
+
 ## Native GUI
 
 ```powershell
