@@ -1456,3 +1456,18 @@ test "AesGcmKey Show redacts live and wiped keys" {
     assert std.text.show(k) == "<REDACTED>"
     assert "$k" == "<REDACTED>"
 }
+
+test "AesGcmHoisted formatting stays redacted before preparation, after rekey and after zeroization" {
+    let h = AesGcmHoisted.new()
+    assert std.text.show(h) == "<REDACTED>"
+    let first = AesGcmKey.new([0x42u8; 16])?
+    first.prepare_hoisted(mut h, 1)
+    first.wipe()
+    assert "state=$h" == "state=<REDACTED>"
+    let next = AesGcmKey.new([0x24u8; 32])?
+    next.prepare_hoisted(mut h, 8)
+    next.wipe()
+    assert std.text.show(h) == "<REDACTED>"
+    h.zeroize()
+    assert "$h" == "<REDACTED>"
+}

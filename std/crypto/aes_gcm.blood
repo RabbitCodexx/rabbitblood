@@ -1437,6 +1437,11 @@ pub struct AesGcmHoisted {
     priv powers: u64
 }
 
+/// Redact the entire prepared state, including derived tables, without reading its fields.
+impl std.Show for AesGcmHoisted {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
 /// A zeroized [[AesGcmHoisted]] ready for [[AesGcmKey.prepare_hoisted]].
 pub fn AesGcmHoisted.new() -> AesGcmHoisted {
     AesGcmHoisted { key: AesGcmKey.blank(), planes: [0u8; 3840], tbl: [0u8; 4096], powers: 0 }
