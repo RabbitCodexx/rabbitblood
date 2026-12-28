@@ -47,9 +47,12 @@ priv fn npt_run_exit(bin_path: str) -> u32 needs { std.os.Libc } fails { std.sys
     blood.drive_core.exit_code(out.status)
 }
 
+@derive(Copy)
+priv enum NptDriver { Count, Depfile, Config }
+
 /// POSIX scripts cannot serve as Win32 compiler executables. Build a tiny
 /// native test double and pass the original command line directly to Clang.
-priv fn npt_windows_driver(dir: str, real_cc: str, log_path: str, dep_only: bool = false) -> str needs { std.os.Libc } fails { std.os.Errno } {
+priv fn npt_windows_driver(dir: str, real_cc: str, log_path: str, role: NptDriver = .Count) -> str needs { std.os.Libc } fails { std.os.Errno } {
     std.os.mkdir_all("$dir/tool")?
     let src = "$dir/tool/count.c"
     let exe = "$dir/tool/counting-clang.exe"
@@ -60,7 +63,11 @@ priv fn npt_windows_driver(dir: str, real_cc: str, log_path: str, dep_only: bool
             fail std.os.Errno { code: std.os.EINVAL }
         }
     }
-    let mode = if dep_only { "#define DEP_ONLY 1\n" } else { "" }
+    let mode = match role {
+        .Count => ""
+        .Depfile => "#define DEP_ONLY 1\n"
+        .Config => "#define CONFIG_ONLY 1\n"
+    }
     let defs = "${mode}#define CC_PATH L\"$cc\"\n#define LOG_PATH L\"$log\"\n"
     let text = """
         #define WIN32_LEAN_AND_MEAN
@@ -69,7 +76,13 @@ priv fn npt_windows_driver(dir: str, real_cc: str, log_path: str, dep_only: bool
         #include <wchar.h>
         #include <stdlib.h>
         int wmain(int argc, wchar_t **argv) {
-        #ifdef DEP_ONLY
+        #ifdef CONFIG_ONLY
+            if (argc > 1 && !wcscmp(argv[1], L"-v")) {
+                fwprintf(stderr, L"Configuration file: %ls", LOG_PATH);
+                fputwc(10, stderr);
+            }
+            return 0;
+        #elif defined(DEP_ONLY)
             for (int i = 1; i + 1 < argc; ++i)
                 if (!wcscmp(argv[i], L"-MF"))
                     return CopyFileW(LOG_PATH, argv[i + 1], FALSE) ? 0 : 119;
@@ -154,6 +167,56 @@ priv fn npt_count_all_spawns(log_path: str) -> u64 needs { std.os.Libc } fails {
     count
 }
 
+/// Windows link proofs must decline active Clang defaults. Keep positive
+/// fixtures independent of installed config files and restore the caller's
+/// environment with cc_test_restore_env on every exit.
+priv fn npt_isolate_proof_config() -> Option<str> needs { std.os.Libc } {
+    if !std.os.windows() { return .None }
+    let saved = provide { std.sys.SystemEnv } { std.sys.Env.var("CLANG_NO_DEFAULT_CONFIG") }
+    blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+    saved
+}
+
+/// Positive Windows proof fixtures need an explicit MSVC target, even when
+/// the installed Clang driver defaults to MinGW without its config file.
+priv fn npt_proof_cc(path: str) -> CcIdentity needs { std.os.Libc } fails { EmitFault } {
+    let cc = probe_cc(path, .Test)?
+    if std.os.windows() { cc_identity_for_target(cc, blood.drive_core.host_target()) } else { cc }
+}
+
+@target(os: "windows")
+test "Windows link proof declines an active configuration and recovers when disabled" {
+    provide { std.os.Libc } {
+        let dir = npt_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let real_cc = blood.drive_core.cc_program()
+        let config = "$dir/driver.cfg"
+        npt_write(config, "-DTEST_CONFIG=1\n")?
+        let driver = npt_windows_driver(dir, real_cc, config, .Config)?
+        let prev_cfg = npt_isolate_proof_config()
+        defer { cc_test_restore_env("CLANG_NO_DEFAULT_CONFIG", prev_cfg) }
+        let target = blood.drive_core.host_target()
+        let cc = CcIdentity { version: "clang-21", target: target.triple(), flags: [] }
+        let disk = blood.drive_core.system_disk()
+        let .Some(base) = prove_native_inputs(
+            NativeLinkSpec {}, .Test, .Executable, cc.target, "$dir/objs", driver, cc, mut disk,
+        ) else { assert false; return }
+        blood.drive_core.host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+        let cache = emit_toolchain_cache_dir()
+        let .Some(hash) = tool_content(cache, driver, "clang") else { assert false; return }
+        let flag = blood.drive_core.link_effective_target_flag(target)
+        assert c_driver_clang_config(cache, driver, driver, hash, flag) is .Some(.Hashed { .. })
+        assert prove_native_inputs(
+            NativeLinkSpec {}, .Test, .Executable, cc.target, "$dir/objs", driver, cc, mut disk,
+        ) is .None
+        blood.drive_core.host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+        let .Some(again) = prove_native_inputs(
+            NativeLinkSpec {}, .Test, .Executable, cc.target, "$dir/objs", driver, cc, mut disk,
+        ) else { assert false; return }
+        assert again.input_digest.eq(base.input_digest)
+    }
+}
+
 test "a receipt reuses a literal __has_include source with zero warm probes and re-probes when the probed header appears" {
     provide { std.os.Libc } {
         let dir = npt_scratch()?
@@ -165,9 +228,11 @@ test "a receipt reuses a literal __has_include source with zero warm probes and 
             "$dir/src/lit.c",
             "#if __has_include(\"sub/opt.h\")\n#include \"sub/opt.h\"\n#else\n#define OPT_VAL 10\n#endif\nint main(void) { return OPT_VAL; }\n",
         )?
+        let prev_cfg = npt_isolate_proof_config()
+        defer { if std.os.windows() { cc_test_restore_env("CLANG_NO_DEFAULT_CONFIG", prev_cfg) } }
         let real_cc = blood.drive_core.cc_program()
         let (wrap_cc, log_path) = emit_make_counting_clang(dir.clone(), real_cc)?
-        let cc = probe_cc(wrap_cc.clone(), blood.drive_core.EmitPurpose.Test)?
+        let cc = npt_proof_cc(wrap_cc)?
         npt_write(log_path.clone(), "")?
         let disk = blood.drive_core.system_disk()
         let spec = NativeLinkSpec { c_sources: ["$dir/src/lit.c"], include_dirs: ["$dir/inc"] }
@@ -187,7 +252,7 @@ test "a receipt reuses a literal __has_include source with zero warm probes and 
         assert emit_count_dep_probes(log_path.clone())? == 1
         assert npt_run_exit(l1.bin_path)? == 10
 
-        // Warm unchanged `prove_native_inputs`: succeeds on BOTH Darwin and Linux ELF with ZERO probes!
+        // Warm unchanged `prove_native_inputs`: uses the same compiler identity with zero additional probes.
         npt_write(log_path.clone(), "")?
         let .Some(proof1_warm) = prove_native_inputs(spec.clone(), .Test, .Executable, "", "$dir/objs", wrap_cc.clone(), cc.clone(), mut disk) else {
             assert false
@@ -395,7 +460,7 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
         std.os.mkdir_all("$dir/badcc")?
         let fake_dep_src = "$dir/badcc/fake-dep.txt"
         let fake_cc = if std.os.windows() {
-            npt_windows_driver("$dir/badcc", cc_path, fake_dep_src, true)?
+            npt_windows_driver("$dir/badcc", cc_path, fake_dep_src, .Depfile)?
         } else {
             let fake_cc = "$dir/badcc/fake-clang"
             npt_write(
@@ -3868,8 +3933,10 @@ test "C23 #embed uses authoritative Clang header-include-file for warm cache, so
         let dir = npt_scratch()?
         defer { std.os.remove_all(dir) ?? () }
         let disk = blood.drive_core.system_disk()
+        let prev_cfg = npt_isolate_proof_config()
+        defer { if std.os.windows() { cc_test_restore_env("CLANG_NO_DEFAULT_CONFIG", prev_cfg) } }
         let cc_path = blood.drive_core.cc_program()
-        let cc = probe_cc(cc_path, .Test)?
+        let cc = npt_proof_cc(cc_path)?
         let tflag = blood.drive_core.link_effective_target_flag(cc_identity_target(cc))
         let is_win = std.os.windows()
         let (probe_cc_path, count_log) = if !is_win {
