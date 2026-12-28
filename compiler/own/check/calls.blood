@@ -568,11 +568,16 @@ priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actu
                 if formal is Option.Some(blood.TyNode.View) || formal is Option.Some(blood.TyNode.Mut) || formal is Option.Some(blood.TyNode.Slice) { continue }
             }
             let ty = sg_arg_ty(ctx.g, args[ai])
-            let open = ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Param
-                && sg_ty_may_borrow(ctx.g, ctx.env, ctx.domains, ty)
-            let text = ctx.domains.type_own[blood.Ordinal.index(ty)].is_str || open
-            if ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.View { elem } { text = ctx.domains.type_own[blood.Ordinal.index(elem)].is_str }
-            if !text { continue }
+            // A named view of a projected T has the same retention obligation
+            // as passing that field directly. Check the referent's evidence,
+            // but keep the original argument's loan path and view identity.
+            let referent = match ctx.g.types.nodes[blood.Ordinal.index(ty)] {
+                .View { elem } => elem
+                _ => ty
+            }
+            let ri = blood.Ordinal.index(referent)
+            if !ctx.domains.type_own[ri].is_str
+                && !(ctx.g.types.nodes[ri] is .Param && sg_ty_may_borrow(ctx.g, ctx.env, ctx.domains, referent)) { continue }
             if flow_arg_path(ctx.g, ctx.domains, args[ai]) is Option.Some(path) {
                 let bits = flow_path_words(ctx.domains, cur.origins, path, true)
                 let n = ctx.flow.loans.metas.len()

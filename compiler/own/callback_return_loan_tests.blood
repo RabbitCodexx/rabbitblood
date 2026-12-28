@@ -1377,3 +1377,37 @@ test "own: only Storable copies lose the storage loan of a borrowed projection" 
     assert compile_probe_with_prelude(prelude, "${head}${src}", ".choice", .Closed, .Anonymous)?.verdict == "accepted"
     assert compile_probe_with_prelude(prelude, "${head}${open}", ".choice", .Closed, .Anonymous)?.verdict == "view_escapes"
 }
+
+test "own: named views of nested generic fields require the same evidence as direct arguments" {
+    let src = """
+    struct Packet<T> { body: T }
+    struct Envelope<T> { packet: Packet<T> }
+    fn read<T>(e: Envelope<T>) -> view Envelope<T> { e }
+    fn retain<T: std.Clone>(x: T) -> T { x.clone() }
+    fn direct<T: std.Clone + std.Storable>(e: Envelope<T>) -> T { retain(read(e).packet.body) }
+    fn named<T: std.Clone + std.Storable>(e: Envelope<T>) -> T {
+        let v: view T = read(e).packet.body
+        retain(v)
+    }
+    """
+    for name in [".named", ".direct"] {
+        assert callback_loan_verdict(src, name)? == "accepted"
+        assert callback_loan_verdict(src.replace(" + std.Storable", ""), name)? == "view_escapes"
+    }
+}
+
+test "own: a cloned string view stays borrowed and an owned conversion can be retained" {
+    let src = """
+    struct Detail { label: str }
+    struct Sample { detail: Detail }
+    fn read(s: Sample) -> view Sample { s }
+    fn retain(x: str) -> str { x.clone() }
+    fn get(s: Sample) -> str {
+        let v: view str = read(s).detail.label
+        retain(v)
+    }
+    """
+    assert callback_loan_verdict(src, ".get")? == "view_escapes"
+    assert callback_loan_verdict(src.replace("retain(v)", "retain(v.clone())"), ".get")? == "view_escapes"
+    assert callback_loan_verdict(src.replace("retain(v)", "retain(v.to_owned())"), ".get")? == "accepted"
+}

@@ -51,6 +51,7 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.expr_targets = Map.new()
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.nav_by_uri = Map.new()
+    be.members = LspMembers {}
     be.uri_by_rel = Map.new()
     be.has_indexed = false
 }
@@ -524,6 +525,12 @@ priv fn lsp_resolve_definition(
     byte_offset: u64,
 ) -> Option<blood.lsp.Location> needs { std.sys.Fs } {
     let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
+    if snap.text == doc.text && lsp_field_hit(be, doc, byte_offset) is .Some(hit) {
+        let target = be.defs[hit.0].clone()
+        target.selection_span = hit.1.span
+        let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
+        return lsp_def_location_for_doc(be, snap, doc, target, mut cache)
+    }
     let query_off = if snap.text == doc.text {
         byte_offset
     } else {
@@ -574,6 +581,9 @@ priv fn lsp_resolve_hover(
 ) -> Option<blood.lsp.Hover> {
     let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
     let is_live = snap.text == doc.text
+    if is_live && lsp_field_hit(be, doc, byte_offset) is .Some(hit) {
+        return blood.lsp.build_hover(hit.1.detail, "", "", .Some(hit.2), snap.line_index, snap.text, be.encoding)
+    }
     let query_off = if is_live {
         byte_offset
     } else {
@@ -693,7 +703,7 @@ priv fn lsp_backend_handle(
             .Definition { id, result, token }
         }
         .Completion { id, doc, byte_offset, token } => {
-            .Completion { id, result: lsp_completions(doc.text, byte_offset), token }
+            .Completion { id, result: lsp_complete_doc(be, doc, byte_offset), token }
         }
         .DocumentSymbols { id, doc, token } => {
             lsp_ensure_roots(mut be)
@@ -809,6 +819,10 @@ priv fn lsp_completions(text: str, at: u64) -> Vec<blood.lsp.CompletionItem> {
         break t.text.clone()
     } else { "" }
     if prefix == "" { return [] }
+    lsp_complete_tokens(tokens, prefix)
+}
+
+priv fn lsp_complete_tokens(tokens: Vec<blood.LexToken>, prefix: str) -> Vec<blood.lsp.CompletionItem> {
     let out: Vec<blood.lsp.CompletionItem> = []
     let seen: Set<str> = Set.new()
     // CompletionItemKind values from LSP 3.17. Only suggest file-scope

@@ -948,6 +948,23 @@ priv fn lsp_index_from_read(
     }
 
     if !read.pin.verify() { fail .Source(.Superseded) }
+    let members = LspMembers {}
+    for i in 0u64..kept_rows.len() {
+        let d = read.defs[kept_rows[i]]
+        if !defs[i].has_span || defs[i].is_upstream_std || !d.loaded { continue }
+        let origin = LspNavOrigin { rel: defs[i].path.clone(), pkg: d.name.pkg.clone() }
+        if d.tag == "struct" {
+            lsp_collect_fields(mut members, type_resolver, origin, d.name.ns, i, defs[i], k2_def_source(read, d), d.prefix.to_u64())
+        }
+        if d.tag == "fn" && d.name.label.contains(".") && !d.private {
+            lsp_collect_method(mut members, type_resolver, origin, d.name.ns, i, k2_def_source(read, d))
+        }
+        if !d.private && (d.tag == "fn" || d.tag == "struct" || d.tag == "enum" || d.tag == "const") && !d.name.label.contains(".") {
+            members.names.push_entry<str, u64>("${d.name.pkg}\n${d.name.ns}", i)
+        }
+    }
+    members.resolver = move type_resolver
+    be.members = move members
     be.defs = defs
     be.defs_by_path = defs_by_path
     be.expr_targets = expr_targets_by_def

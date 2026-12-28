@@ -50,6 +50,7 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     let loc: Option<u64> = cause.local
     let len: Option<u64> = cause.lender
     let par: Option<u64> = cause.param
+    let copy = "for `view T` use `.to_owned()` where it is kept (`.clone()` preserves a view), or clone an owned field before borrowing it"
     // A `for` element: `move` on its binder moves only the borrow; an owned clone always stands.
     if cause.binder is Option.Some(b) && raw_local_name(b, pres) is Option.Some(bname) {
         let bword = blood.drive_core.cause_local_word(cause, b, pres)
@@ -60,7 +61,7 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     if par is Option.Some(p) {
         let pname = raw_local_name(p, pres) ?? "<parameter>"
         let pword = blood.drive_core.cause_local_word(cause, p, pres)
-        let remedy = "return `-> view T from { $pname }` to hand it back, write `.clone()` where the view is kept, take `move` if the caller can give it up, or declare `from {}` on the service or trait op when its result owns what it returns"
+        let remedy = "return `-> view T from { $pname }` to hand it back, $copy, take `move` if the caller can give it up, or declare `from {}` on the service or trait op when its result owns what it returns"
         return match loc {
             Option.Some(l) if l != p => "${blood.drive_core.cause_local_word(cause, l, pres)} holds a view of $pword past its lender: $remedy"
             _ => "the view borrows $pword past its lender: $remedy"
@@ -69,13 +70,13 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     if len is Option.Some(n) {
         let lword = blood.drive_core.cause_local_word(cause, n, pres)
         let prefix = if raw_local_name(n, pres) is Option.Some { "local " } else { "" }
-        let remedy = "write `.clone()` where the view is kept (a local cannot escape via `from`), or `move` $lword if it is owned, or declare `from {}` on the service or trait op when its result owns what it returns"
+        let remedy = "$copy (a local cannot escape via `from`), or `move` $lword if it is owned, or declare `from {}` on the service or trait op when its result owns what it returns"
         return match loc {
             Option.Some(l) if l != n => "${blood.drive_core.cause_local_word(cause, l, pres)} holds a view of $prefix$lword past its scope: $remedy"
             _ => "the view borrows $prefix$lword past its scope: $remedy"
         }
     }
-    let remedy = "write `.clone()` where the view is kept (a store, a return or an argument), give the owner up with `move` if the caller can, return `-> view T from { <parameter> }` to hand that parameter back, or declare `from {}` on the service or trait op when its result owns what it returns"
+    let remedy = "$copy, give the owner up with `move` if the caller can, return `-> view T from { <parameter> }` to hand that parameter back, or declare `from {}` on the service or trait op when its result owns what it returns"
     match loc {
         Option.Some(l) => "${blood.drive_core.cause_local_word(cause, l, pres)} is a borrowed view kept past its lender: $remedy"
         Option.None => "the view is kept past what it borrows: $remedy"

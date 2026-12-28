@@ -5115,3 +5115,47 @@ test "lsp completion uses the live prefix and skips members, comments and litera
     many.push("al")
     assert lsp_completions(many, many.len()).len() == 64
 }
+
+test "lsp semantic completion follows a nested generic receiver across files and respects shadowing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "lsp-members")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let lib = """
+        namespace app
+        pub struct Station { pub label: str, pub latitude: u64, priv secret: str }
+        pub struct Other { pub length: u64 }
+        pub struct Reading<T> { pub station: T }
+        pub fn Station.describe(s: Station) -> str { s.label.clone() }
+        pub fn Station.create(n: u64) -> u64 { n }
+        pub fn sampleTemp() -> u64 { 1 }
+        priv fn sampleHidden() -> u64 { 2 }
+        """
+        let src = "namespace app\nfn check(r: Reading<Station>) -> u64 { r.station.latitude }\n"
+        lt_put("$root/main.blood", src)?
+        lt_put("$root/lib.blood", lib)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let peer = blood.lsp.path_to_uri("$root/lib.blood")?
+        let root_uri = blood.lsp.path_to_uri(root)?
+        // This source-only project uses built-in types. A bootstrap compiler's
+        // sealed store does not belong to the test runner's binary identity.
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()?, std_store: .Some("0") })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
+        let at = lt_find_byte(src, "latitude")
+        lt_assert_loc_at(lt_def_at(mut be, uri, 1, src, at), peer, lib, lt_find_byte(lib, "latitude"), 8)
+        let doc = lt_doc(uri.clone(), 2, src.replace("latitude", ""))
+        let all = lsp_complete_doc(be, doc, at)
+        assert all.len() == 3
+        assert all.any({ it => it.label == "latitude" && it.kind == 5 && it.detail == "latitude: u64" })
+        assert all.any({ it => it.label == "label" && it.kind == 5 })
+        assert all.any({ it => it.label == "describe" && it.kind == 2 })
+        let changed = "namespace app\nfn check(s: Station) { let s = Other { length: 2 }; s.le }\n"
+        let scoped = lsp_complete_doc(be, lt_doc(uri.clone(), 3, changed.clone()), lt_find_byte(changed, "s.le") + 4)
+        assert scoped.len() == 1 && scoped[0].label == "length"
+        let sibling = src.replace("r.station.latitude", "sample")
+        let names = lsp_complete_doc(be, lt_doc(uri.clone(), 4, sibling.clone()), lt_find_byte(sibling, "sample") + 6)
+        assert names.len() == 1 && names[0].label == "sampleTemp"
+    }
+}
