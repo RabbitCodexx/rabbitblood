@@ -1,5 +1,59 @@
 <div align="center">
 
+# RabbitBlood
+
+**A Windows development fork of [Blood](https://github.com/anomalyco/blood)**
+
+[Compiler branch](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [Benchmarks](#what-we-measured) · [Roadmap](#work-in-progress)
+
+</div>
+
+> **All credit for the original Blood language goes to [Anomaly](https://github.com/anomalyco) and [the Blood contributors](https://github.com/anomalyco/blood/graphs/contributors).** They created the language, self-hosting compiler, standard library, tools and original documentation. RabbitBlood is an independent fork maintained by [RabbitCodexx](https://github.com/RabbitCodexx). Blood is [MIT licensed](LICENSE), copyright © 2026 Anomaly. Visit [blood-lang.org](https://blood-lang.org) for the official project.
+
+## Why RabbitBlood exists
+
+We want a Windows developer to open a Blood project, edit it, get accurate feedback and build a native application with one SDK. We also want to help Blood improve by sharing reproducible benchmarks, small test cases and focused fixes with the upstream community.
+
+**This page tracks experimental work.** The default `dev` branch keeps the original Blood sources. The compiler and SDK work live on the separate branches linked above. The [SDK guide](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) covers installation and usage. Building the installer from source requires a Windows toolchain.
+
+## What we’ve built
+
+| Area | Work in this fork |
+| --- | --- |
+| Windows x64 | [SDK packaging](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/Build.ps1), automatic Clang discovery, an offline guide, [native widgets and layouts](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-kit/sources/widgets) and [CPython module generation](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/rbpython.py). |
+| Editor | [Language server improvements](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk/compiler/drive/lsp) for expression types, trait completion, cross-file references and rename checks. Recent work speeds up edits that mix project methods with standard library calls. |
+| CPU performance | [RabbitDM](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) uses offline measurements to choose when eligible loops should run in parallel. Other experiments cover SIMD transforms, [INT8 projections and matrix multiplication](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk/pkg/blas). |
+| ARM64 | A [cross-build tool](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/portable.py) produces Windows DLLs and Android shared libraries with a C header for [self-contained floating-point functions](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/sources/compute.blood). |
+
+## What we measured
+
+On one Windows x64 machine, the median time to see an updated document symbol after a mixed edit fell **62%**, from 279 ms in SDK 16 to 106 ms in SDK 17. The compiler now looks up methods for known receiver types before searching the wider library. Ambiguous calls still use the full resolver.
+
+| Median elapsed time, lower is better | [Blood baseline](https://github.com/anomalyco/blood/commit/a32e09aa2251ea4b6508dac260d5becd4f2c07ac) | [SDK 16](https://github.com/RabbitCodexx/rabbitblood/commit/82587402ac9be20d32e932d51b713d10aa9f5ecc) | [SDK 17](https://github.com/RabbitCodexx/rabbitblood/commit/a9d6ea20f626fc05e428ab9f63a04a478ab3dbdb) |
+| --- | ---: | ---: | ---: |
+| Editor change with project methods and `Vec.len` | 279 ms | 279 ms | **106 ms** |
+| Warm release build, unchanged input | 345 ms | 292 ms | 281 ms |
+| Warm release build after an edit | 429 ms | 388 ms | 385 ms |
+| Type check after an edit | 104 ms | 104 ms | 111 ms |
+
+The [editor benchmark](https://github.com/RabbitCodexx/rabbitblood/blob/19c392adea47901c6622eeed053634e34f2c5cc2/editor_bench.py) used `--mixed` and 40 measured edits per compiler across four sessions. The [build benchmark](https://github.com/RabbitCodexx/rabbitblood/blob/19c392adea47901c6622eeed053634e34f2c5cc2/warm_bench.py) used nine measured pairs per mode and rotated compiler order. The editor result was consistent. Build times varied, and the type-check median got worse. These timings measure development tasks on pinned revisions.
+
+## Work in progress
+
+- **Faster feedback.** Investigate the slower type-check result, repeated Windows linking, save latency and reference searches.
+- **Correctness.** Expand ownership and rename tests, particularly for borrowed values, nested types and generics. Check optimized loops against scalar results before widening eligibility.
+- **ARM64 devices.** The [sample checks](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/portable_checks.py) passed 3,030 numeric cases per target on native Windows x64 and emulated Windows and Android ARM64. Full applications, native ARM64 compiler hosts and physical-device testing remain open.
+
+To help reproduce a result, include the branch, commit, toolchain, CPU, input and expected output. For the original language, follow [Blood’s contribution guidance](https://github.com/anomalyco/blood#issues-and-license).
+
+---
+
+## Original Blood README
+
+The original project’s documentation follows. Its installation instructions, benchmarks and contribution guidance refer to upstream Blood.
+
+<div align="center">
+
 <img src="docs/assets/blood.svg" alt="Blood" width="320">
 
 **A stupidly fast language for building anything.**
