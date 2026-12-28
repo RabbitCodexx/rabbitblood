@@ -368,12 +368,15 @@ test "drive cli: check in a directory with no workspace, package or store refuse
         assert refused_js.code == 2u8 && ct_valid_json(refused_js.text) && refused_js.text.contains("\"error\":\"no_project\"")
 
         // A real empty directory: the refusal names it and creates no .blood store there.
-        let dir = std.os.temp_dir("/tmp", "b2-no-project")?
+        let tmp = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-no-project")?
+        let dir = if std.os.windows() { tmp.replace("/", "\\") } else { tmp }
         defer { let _ = try std.os.remove_all(dir.clone()) }
         let sys = blood.drive_core.system_disk()
-        let db = "$dir/.blood/store-main"
+        let flavor = std.path.host_flavor()
+        let db = std.path.join_in(flavor, std.path.join_in(flavor, dir, ".blood"), "store-main")
         let plain = drive_run_default(mut sys, ["check"], db.clone(), id)
-        assert plain.code == 2u8 && plain.text.contains("no Blood workspace or package found in $dir") && plain.text.contains("--db")
+        assert plain.code == 2u8
+        assert plain.text.contains("no Blood workspace or package found in $dir") && plain.text.contains("--db")
         assert !(std.os.exists("$dir/.blood")?)
 
         // Only a bare check in a plain directory is refused: a manifest, an existing store and an
@@ -427,18 +430,32 @@ test "drive cli: std_store_candidates prioritizes versioned std-store-<suffix> a
     assert hint.contains("BLOOD_STD_STORE") && hint.contains("build --std-store") && !hint.contains("store-s52") && !hint.contains("/home/builder")
     provide { std.os.Libc } {
         // Real filesystem test: symlinked binary resolves ../share/blood/std-store-<suffix> ahead of generic std-store
-        let dir = std.os.temp_dir("/tmp", "b2-std-store-prec")?
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "b2-std-store-prec")?
         defer { let _ = try std.os.remove_all(dir.clone()) }
         let sys = blood.drive_core.system_disk()
         std.os.mkdir_all("$dir/opt/bin/std-store")?
         std.os.mkdir_all("$dir/opt/share/blood/std-store-0.1")?
         std.os.mkdir_all("$dir/usr/bin")?
-        blood.drive_core.disk_replace(mut sys, "$dir/opt/bin/blood-0.1", ct_bytes(""))?
+        let suffix = if std.os.windows() { ".exe" } else { "" }
+        let target = "$dir/opt/bin/blood-0.1$suffix"
+        let link = "$dir/usr/bin/blood$suffix"
+        blood.drive_core.disk_replace(mut sys, target, ct_bytes(""))?
         blood.drive_core.disk_replace(mut sys, "$dir/opt/bin/std-store/$K2_MANIFEST_NAME", ct_bytes("generic"))?
         blood.drive_core.disk_replace(mut sys, "$dir/opt/share/blood/std-store-0.1/$K2_MANIFEST_NAME", ct_bytes("ver"))?
-        let _ = blood.drive.pkg_process("/bin/ln", ["-s", "--", "$dir/opt/bin/blood-0.1", "$dir/usr/bin/blood"])?
-        let picked = resolve_std_store_for(mut sys, "$dir/local-db", "$dir/usr/bin/blood")? ?? ""
-        assert picked.ends_with("/opt/share/blood/std-store-0.1")
+        // std.os.symlink returns ENOSYS on Windows. Exercise both a
+        // versioned .exe and the unversioned fallback there.
+        let exe = if std.os.windows() {
+            let plain = "$dir/opt/bin/blood.exe"
+            blood.drive_core.disk_replace(mut sys, plain, ct_bytes(""))?
+            let generic = resolve_std_store_for(mut sys, "$dir/local-db", plain)? ?? ""
+            assert generic.replace("\\", "/").ends_with("/opt/bin/std-store")
+            target
+        } else {
+            provide { std.sys.SystemFs } { std.sys.Fs.symlink(target, link)? }
+            link
+        }
+        let picked = resolve_std_store_for(mut sys, "$dir/local-db", exe)? ?? ""
+        assert picked.replace("\\", "/").ends_with("/opt/share/blood/std-store-0.1")
     }
 }
 test "eval-dx: blood --version and -V exit 0 with compact hash and touch no store" {
@@ -1835,17 +1852,18 @@ test "drive cli: pkg_enclosing_package stops at nested .git directories, worktre
         blood.drive_core.disk_replace(mut sys, "$tmp/outer/self_wt/.git", ct_bytes("gitdir: $tmp/missing-worktree\n"))?
         blood.drive_core.disk_replace(mut sys, "$tmp/outer/self_wt/package.blood", ct_bytes("Package { name: \"self_wt\", entry: \"self_wt.main\" }\n"))?
 
-        assert blood.drive_core.pkg_enclosing_package(mut sys, "$tmp/outer/sub") == blood.drive_core.EnclosingPkg.Package { dir: "$tmp/outer" }
+        let outer = std.path.join_in(std.path.host_flavor(), tmp, "outer")
+        assert blood.drive_core.pkg_enclosing_package(mut sys, "$tmp/outer/sub") == blood.drive_core.EnclosingPkg.Package { dir: outer.clone() }
         for dir in ["$tmp/outer/repo_dir", "$tmp/outer/repo_dir/sub", "$tmp/outer/repo_file", "$tmp/outer/repo_file/sub"] {
             assert blood.drive_core.pkg_enclosing_package(mut sys, dir) is blood.drive_core.EnclosingPkg.None
             let err = ct_build_err(mut sys, bare, dir)
             assert err.contains("no package.blood found") && !err.contains("outer.main")
         }
         for dir in ["$tmp/outer/self_repo", "$tmp/outer/self_repo/sub"] {
-            assert blood.drive_core.pkg_enclosing_package(mut sys, dir) == blood.drive_core.EnclosingPkg.Package { dir: "$tmp/outer/self_repo" }
+            assert blood.drive_core.pkg_enclosing_package(mut sys, dir) == blood.drive_core.EnclosingPkg.Package { dir: std.path.join_in(std.path.host_flavor(), outer, "self_repo") }
         }
         for dir in ["$tmp/outer/self_wt", "$tmp/outer/self_wt/sub"] {
-            assert blood.drive_core.pkg_enclosing_package(mut sys, dir) == blood.drive_core.EnclosingPkg.Package { dir: "$tmp/outer/self_wt" }
+            assert blood.drive_core.pkg_enclosing_package(mut sys, dir) == blood.drive_core.EnclosingPkg.Package { dir: std.path.join_in(std.path.host_flavor(), outer, "self_wt") }
         }
         if !std.os.windows() {
             std.os.mkdir_all("$tmp/outer/repo_link/sub")?

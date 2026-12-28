@@ -692,6 +692,9 @@ priv fn lsp_backend_handle(
             }
             .Definition { id, result, token }
         }
+        .Completion { id, doc, byte_offset, token } => {
+            .Completion { id, result: lsp_completions(doc.text, byte_offset), token }
+        }
         .DocumentSymbols { id, doc, token } => {
             lsp_ensure_roots(mut be)
             let result: Vec<blood.lsp.DocumentSymbol> = match lsp_rel_path(be.cfg.root, doc.uri) {
@@ -790,4 +793,53 @@ priv fn lsp_run_stdio(move cfg: LspBackendConfig) -> u8 {
             }
         }
     }
+}
+
+/// Complete an identifier at its end in the live buffer, including drafts
+/// which lex but do not yet parse. Never consult disk or another document.
+/// Limit both lexer input and result count on this synchronous request path.
+priv fn lsp_completions(text: str, at: u64) -> Vec<blood.lsp.CompletionItem> {
+    if at == 0 || at > text.len() || text.len() > 262144 { return [] }
+    let tokens = try { blood.parse_lex(text)? } catch { blood.Rejected { .. } => return [] }
+    let prefix = for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.span.hi.to_u64() != at { continue }
+        if !(t.kind is .Word | .Context) { return [] }
+        if i > 0 && tokens[i - 1].text == "." { return [] }
+        break t.text.clone()
+    } else { "" }
+    if prefix == "" { return [] }
+    let out: Vec<blood.lsp.CompletionItem> = []
+    let seen: Set<str> = Set.new()
+    // CompletionItemKind values from LSP 3.17. Only suggest file-scope
+    // declarations. Member access requires a resolved receiver type.
+    let depth = 0u64
+    for i in 1u64..tokens.len() {
+        let prev = tokens[i - 1].text
+        if prev == "{" { depth += 1; continue }
+        if prev == "}" { if depth > 0 { depth -= 1 }; continue }
+        if depth != 0 { continue }
+        let kind: u32 = match prev {
+            "fn" => 3
+            "struct" => 22
+            "enum" => 13
+            "trait" | "service" => 8
+            "const" => 21
+            _ => continue
+        }
+        let name = tokens[i]
+        if !(name.kind is .Word | .Context) || name.text == prefix || !name.text.starts_with(prefix) { continue }
+        if i + 1 < tokens.len() && tokens[i + 1].text == "." { continue }
+        if seen.insert(name.text.clone()) {
+            out.push(blood.lsp.CompletionItem { label: name.text.clone(), kind })
+            if out.len() == 64 { return out }
+        }
+    }
+    for word in ["assert", "break", "catch", "const", "continue", "else", "enum", "fail", "fails", "fn", "for", "if", "impl", "let", "loop", "match", "move", "mut", "namespace", "needs", "priv", "provide", "pub", "return", "service", "struct", "test", "trait", "try", "type", "view", "while"] {
+        if word != prefix && word.starts_with(prefix) && seen.insert(word.clone()) {
+            out.push(blood.lsp.CompletionItem { label: word.clone(), kind: 14 })
+            if out.len() == 64 { break }
+        }
+    }
+    out
 }

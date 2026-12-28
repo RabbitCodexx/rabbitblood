@@ -224,6 +224,19 @@ pub struct TextDocumentSyncOptions {
     @std.Json(omit_empty: true) save: Option<SaveOptions> = .None,
 }
 
+/// Completion items contain their final labels and require no resolve request.
+@derive(std.Json, std.Eq, Copy)
+pub struct CompletionOptions {
+    @std.Json(rename_all: "camelCase") resolve_provider: bool = false,
+}
+
+/// LSP CompletionItem. The client inserts the label as plain text.
+@derive(std.Json, std.Eq)
+pub struct CompletionItem {
+    label: str,
+    kind: u32,
+}
+
 /// Capabilities advertised by `blood lsp`.
 @derive(std.Json, std.Eq)
 pub struct ServerCapabilities {
@@ -231,6 +244,7 @@ pub struct ServerCapabilities {
     text_document_sync: TextDocumentSyncOptions,
     hover_provider: bool,
     definition_provider: bool,
+    completion_provider: CompletionOptions = CompletionOptions {},
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
     folding_range_provider: bool,

@@ -5095,3 +5095,23 @@ pub fn other() {}
         )
     }
 }
+
+test "lsp completion uses the live prefix and skips members, comments and literals" {
+    let draft = "fn paint() {}\nfn paint() {}\nfn Panel.paint() {}\nfn run() { pai"
+    let names = lsp_completions(draft, draft.len())
+    assert names.len() == 1 && names[0].label == "paint" && names[0].kind == 3
+    let typed = "struct Panel {}\nfn run() { let p: Pan"
+    let types = lsp_completions(typed, typed.len())
+    assert types.len() == 1 && types[0].label == "Panel" && types[0].kind == 22
+    let keywords = lsp_completions("ret", 3)
+    assert keywords.len() == 1 && keywords[0].label == "return" && keywords[0].kind == 14
+    for src in ["// ret", "obj.ret", "retuX", "fn main() {", ""] {
+        assert lsp_completions(src, src.len()).len() == 0
+    }
+    assert lsp_completions("\"ret\"", 4).len() == 0
+    assert lsp_completions("ret", 99).len() == 0
+    let many = ""
+    for i in 0..90u64 { many.push("fn alpha$i() {}\n") }
+    many.push("al")
+    assert lsp_completions(many, many.len()).len() == 64
+}

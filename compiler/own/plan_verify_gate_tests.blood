@@ -1589,10 +1589,20 @@ priv fn pain136_k2_check(seal_mod: str, extra_path: str, extra_src: str, target:
     }
 }
 
+/// Run the same scrubbed child on every host without a shell or /usr/bin/env.
+priv fn gate_scrub_command(move exe: str) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let env = [e.clone() for e in inherited if !e.starts_with("BLOOD_RT_SCRUB=") && !e.starts_with("BLOOD_RT_NOCACHE=")]
+    env.push("BLOOD_RT_SCRUB=1")
+    env.push("BLOOD_RT_NOCACHE=1")
+    cmd.env = .Some(move env)
+    cmd
+}
+
 test "own plan gate: Pain #136 native build and execution drops overwritten heap fields without leaking, respects home priv sealing, and passes sanitizer" {
     provide { std.os.Libc } {
-        let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
-        let parent: str = if tmp != "" { tmp } else { "/tmp" }
+        let parent = blood.drive_core.host_temp_dir()
         let dir = std.os.temp_dir(parent, "own-pain136-native")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
 
@@ -1611,14 +1621,14 @@ test "own plan gate: Pain #136 native build and execution drops overwritten heap
         let app_mod = "namespace app;\nfn touch_pub(mut b: seal.Boxed) { b.pub_tag = b.pub_tag + 1u64 }\nfn main() -> u8 { let b = seal.mk_boxed(); let w: u64 = 0u64; while w < 8u64 { seal.replace_owners(mut b, w); seal.step_at_home(mut b, w); w = w + 1u64 }; let rss0 = std.perf.rss_bytes(); let i: u64 = 0u64; while i < 2048u64 { seal.replace_owners(mut b, i); seal.step_at_home(mut b, i); touch_pub(mut b); i = i + 1u64 }; let rss1 = std.perf.rss_bytes(); if rss0 is std.Option.Some { value: r0 } && rss1 is std.Option.Some { value: r1 } { if r1 > r0 + 16777216u64 { let _ = seal.consume_boxed(move b); return 2u8 } }; let total = seal.consume_boxed(move b); if total == 4198u64 { 0u8 } else { 3u8 } }\n"
 
         // Build and execute `app.main` natively under both default cache and SCRUB + NOCACHE.
-        let out_bin = "$dir/pain136_app.bin"
+        let out_bin = if std.os.windows() { "$dir/pain136_app.exe" } else { "$dir/pain136_app.bin" }
         pain136_k2_build([("src/seal.blood", move seal_mod), ("src/app.blood", move app_mod)], "app.main", out_bin.clone(), "$dir/objs", 136)?
 
         let cmd_cached = std.sys.command(out_bin.clone())
         let out_cached: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run(cmd_cached)? }
         assert out_cached.status is std.sys.Exit.Code { code: 0 }
 
-        let cmd_san = std.sys.argv_command(["/usr/bin/env", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", out_bin])
+        let cmd_san = gate_scrub_command(move out_bin)
         cmd_san.stdout = std.sys.Stream.Capture
         let out_san: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run(cmd_san)? }
         assert out_san.status is std.sys.Exit.Code { code: 0 }
@@ -1706,17 +1716,16 @@ test "own plan gate: Stage 1C borrowed linear match, is, and let pass verify_bir
     assert gate_linear_closed("${pre}fn t(st: LinState) -> u64 { let acc: u64 = 0u64; let i: u64 = 0u64; while i < 4u64 { if st is LinState.Live { seal } { let Seal { tag, name, fd } = seal; acc = acc + tag + std.text.len(name) + peek_fd(fd) }; acc = acc + match st { LinState.Start { plan, tag } => peek_fd(plan) + tag, _ => 0u64 }; i = i + 1u64 }; acc }", ".t")? == "ok"
 
     provide { std.os.Libc } {
-        let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
-        let parent: str = if tmp != "" { tmp } else { "/tmp" }
+        let parent = blood.drive_core.host_temp_dir()
         let dir = std.os.temp_dir(parent, "own-s1c-borrow-native")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
 
         let app_mod = "namespace s1c_app;\nlinear struct Fd { raw: u64 }\nfn open_fd(raw: u64) -> Fd { Fd { raw } }\nfn close_fd(move f: Fd) -> u64 { let Fd { raw } = move f; raw }\nlinear struct Seal { count: u64, label: str, items: std.Vec<u64>, fd: Fd }\nlinear enum Phase { Start { plan: Fd, tag: u64 }, Live { seal: Seal }, Closed }\nfn mk_live(n: u64) -> Phase { let items = std.Vec.new<u64>(); items.push(n); items.push(n + 1u64); Phase.Live { seal: Seal { count: n, label: std.text.concat(\"0123456789abcdef0123456789abcdef-\", \"live\"), items: move items, fd: open_fd(10u64 + n) } } }\nfn peek_seal(s: Seal) -> u64 { let Seal { count, label, items, fd } = s; count + label.len + items.len() + fd.raw }\nfn peek_phase(p: Phase) -> u64 { match p { Phase.Start { plan, tag } => plan.raw + tag, Phase.Live { seal } => peek_seal(seal), Phase.Closed => 0u64 } }\nfn close_phase(move p: Phase) -> u64 { match move p { Phase.Start { plan, tag } => close_fd(move plan) + tag, Phase.Live { seal } => { let Seal { count, label, items, fd } = move seal; count + label.len + items.len() + close_fd(move fd) }, Phase.Closed => 0u64 } }\nfn main() -> u8 { let p = mk_live(3u64); let acc: u64 = 0u64; let i: u64 = 0u64; while i < 32u64 { acc = acc + peek_phase(p); if p is Phase.Live { seal } { acc = acc + seal.count }; i = i + 1u64 }; let fin = close_phase(move p); if acc + fin == 1911u64 { 0u8 } else { 1u8 } }\n"
 
-        let out_bin = "$dir/s1c_borrow.bin"
+        let out_bin = if std.os.windows() { "$dir/s1c_borrow.exe" } else { "$dir/s1c_borrow.bin" }
         pain136_k2_build([("src/s1c_app.blood", app_mod)], "s1c_app.main", out_bin.clone(), "$dir/objs", 137)?
 
-        let cmd_san = std.sys.argv_command(["/usr/bin/env", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", out_bin])
+        let cmd_san = gate_scrub_command(move out_bin)
         cmd_san.stdout = std.sys.Stream.Capture
         let out_san: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run(cmd_san)? }
         assert out_san.status is std.sys.Exit.Code { code: 0 }
@@ -2329,17 +2338,16 @@ test "own plan gate: S2 handles stack-closure captures, post-ScopeEnd callable i
     // `Local`/`Ordinary` slot-lent aggregates, pruned-S2 `LendingTemp` retention, inline-array and
     // stack-closure S2 lenders, branch-move `Maybe` S2 lenders, and owning `str` lenders together.
     provide { std.os.Libc } {
-        let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
-        let parent: str = if tmp != "" { tmp } else { "/tmp" }
+        let parent = blood.drive_core.host_temp_dir()
         let dir = std.os.temp_dir(parent, "own-s2-scope-native")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
 
         let app_mod = "namespace s2_app;\n@derive(Copy) struct ViewBox { v: view u64, tag: u64 }\nstruct MoveBits { a: u64, b: u64 }\nfn id_vv(x: view (view u64)) -> view (view u64) { x }\nfn read_vv(x: view (view u64)) -> u64 { x.to_owned().to_owned() }\nfn keep_vv(outer: view (view u64), b: ViewBox) -> view (view u64) { let _ = b.v.to_owned(); outer }\nfn take_move_bits(move p: MoveBits) -> u64 { p.a + p.b }\nfn apply_cl(f: |u64| -> u64, a: u64) -> u64 { f(a) }\nfn step(boxes: [ViewBox], outer_vv: view (view u64), i: u64) -> u64 {\n    let h = boxes[0];\n    let c1: u64 = h.v.to_owned() + h.tag;\n    let c2: u64 = { let g = boxes[0]; let vv = id_vv(g.v); read_vv(vv) + g.tag };\n    let n3: u64 = 0u64;\n    let kept: view (view u64) = { let g2 = boxes[0]; let vv2 = id_vv(g2.v); n3 = read_vv(vv2) + g2.tag; keep_vv(outer_vv, g2) };\n    let c3: u64 = n3 + read_vv(kept);\n    let c4: u64 = { let arr: [u64; 3] = [i + 1u64, i + 2u64, i + 3u64]; let sl: [u64] = arr[0..2]; sl[0] + sl[1] };\n    let c5: u64 = { let x: u64 = i + 5u64; apply_cl(|n: u64| -> u64 { x + n }, 3u64) };\n    let p = MoveBits { a: i + 4u64, b: 9u64 };\n    let c6: u64 = if (i & 1u64) == 0u64 { take_move_bits(move p) } else { let va: view u64 = p.a; va.to_owned() };\n    let c7: u64 = { let s: str = std.text.concat(\"0123456789abcdef0123456789abcdef-\", \"tail\"); let vs: view str = s[0..10]; vs.len };\n    c1 + c2 + c3 + c4 + c5 + c6 + c7\n}\nfn main() -> u8 {\n    let anchor: u64 = 11u64;\n    let box_v: view u64 = anchor;\n    let out_v: view u64 = anchor;\n    let outer_vv: view (view u64) = id_vv(out_v);\n    let boxes_arr: [ViewBox; 1] = [ViewBox { v: box_v, tag: 7u64 }];\n    let boxes: [ViewBox] = boxes_arr[0..1];\n    let acc: u64 = 0u64;\n    let i: u64 = 0u64;\n    while i < 32u64 {\n        acc = acc + step(boxes, outer_vv, i);\n        i = i + 1u64\n    };\n    if acc == 5008u64 { 0u8 } else { 1u8 }\n}\n"
 
-        let out_bin = "$dir/s2_scope.bin"
+        let out_bin = if std.os.windows() { "$dir/s2_scope.exe" } else { "$dir/s2_scope.bin" }
         pain136_k2_build([("src/s2_app.blood", app_mod)], "s2_app.main", out_bin.clone(), "$dir/objs", 138)?
 
-        let cmd_san = std.sys.argv_command(["/usr/bin/env", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", out_bin])
+        let cmd_san = gate_scrub_command(move out_bin)
         cmd_san.stdout = std.sys.Stream.Capture
         let out_san: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run(cmd_san)? }
         assert out_san.status is std.sys.Exit.Code { code: 0 }
@@ -4444,8 +4452,7 @@ test "own plan gate: borrowed coalesce and match mutations avoid BorrowedWrite" 
 
 test "own plan gate: borrowed coalesce and conditional loop take isolate lender on VM and native" {
     provide { std.os.Libc } {
-        let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
-        let parent: str = if tmp != "" { tmp } else { "/tmp" }
+        let parent = blood.drive_core.host_temp_dir()
         let dir = std.os.temp_dir(parent, "own-lender-iso")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
 
@@ -4503,11 +4510,9 @@ test "own plan gate: borrowed coalesce and conditional loop take isolate lender 
         let ix = blood.eval.test_index(m)
         assert blood.eval.vm_named(m, ix, "iso.main") is .Value { bits: 0 }
 
-        let out_bin = "$dir/iso.bin"
+        let out_bin = if std.os.windows() { "$dir/iso.exe" } else { "$dir/iso.bin" }
         blood.eval.vnt_k2_build(move closed, out_bin, "$dir/objs", .Test, 4285)?
-        let cmd = std.sys.argv_command([
-            "/usr/bin/env", "BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", out_bin,
-        ])
+        let cmd = gate_scrub_command(move out_bin)
         cmd.stdout = .Capture
         let out: std.sys.Output = provide { std.sys.SystemProcess } {
             std.sys.Process.run(cmd)?

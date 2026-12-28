@@ -568,7 +568,9 @@ priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actu
                 if formal is Option.Some(blood.TyNode.View) || formal is Option.Some(blood.TyNode.Mut) || formal is Option.Some(blood.TyNode.Slice) { continue }
             }
             let ty = sg_arg_ty(ctx.g, args[ai])
-            let text = ctx.domains.type_own[blood.Ordinal.index(ty)].is_str || ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Param
+            let open = ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Param
+                && sg_ty_may_borrow(ctx.g, ctx.env, ctx.domains, ty)
+            let text = ctx.domains.type_own[blood.Ordinal.index(ty)].is_str || open
             if ctx.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.View { elem } { text = ctx.domains.type_own[blood.Ordinal.index(elem)].is_str }
             if !text { continue }
             if flow_arg_path(ctx.g, ctx.domains, args[ai]) is Option.Some(path) {

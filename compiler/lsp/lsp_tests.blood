@@ -66,6 +66,7 @@ priv fn null_reply(move action: LspAction) -> LspReply {
         },
         .Hover { id, token, .. } => .Hover { id, result: .None, token },
         .Definition { id, token, .. } => .Definition { id, result: .None, token },
+        .Completion { id, token, .. } => .Completion { id, result: [], token },
         .DocumentSymbols { id, token, .. } => .DocumentSymbols { id, result: [], token },
         .WorkspaceSymbols { id, token, .. } => .WorkspaceSymbols { id, result: [], token },
     }
@@ -154,6 +155,7 @@ fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) -> LspR
                 token,
             }
         },
+        LspAction.Completion { id, token, .. } => .Completion { id, result: [], token },
         LspAction.DocumentSymbols { id, token, .. } => {
             LspReply.DocumentSymbols {
                 id,
@@ -178,6 +180,7 @@ priv fn lsp_test_action_token(ev: LspEvent) -> u64 {
             LspAction.Hover { token, .. } => token,
             LspAction.Definition { token, .. } => token,
             LspAction.DocumentSymbols { token, .. } => token,
+            LspAction.Completion { token, .. } => token,
             LspAction.WorkspaceSymbols { token, .. } => token,
             _ => 0u64,
         },
@@ -360,6 +363,7 @@ test "lsp protocol: InitializeResult and recursive DocumentSymbol round-trip wit
     assert wire.contains("\"documentSymbolProvider\":true")
     assert wire.contains("\"workspaceSymbolProvider\":true")
     assert wire.contains("\"foldingRangeProvider\":true")
+    assert wire.contains("\"completionProvider\"")
     assert wire.contains("\"serverInfo\":{\"name\":\"blood\",\"version\":\"0.0.5\"}")
     let init_back: InitializeResult = std.json.decode<InitializeResult>(wire)?
     assert init_back == init_res
@@ -1473,6 +1477,25 @@ test "lsp server: single didClose clear parity and stale versioned diagnostic gu
         }
     }
     assert step_close.len() == 1u64 && step_close[0u64].contains("\"diagnostics\":[]")
+
+    // Closing a file drops its draft. A workspace check may immediately
+    // publish a real on-disk error for that same URI.
+    let disk = apply_after_action(mut s1, .Diagnostics {
+        batch: [build_publish_diagnostics(uri, .None, [lsp_test_diag("on disk")])],
+        active_uris: .None,
+    }, .Some(uri.clone()))
+    assert disk.len() == 1 && disk[0].contains("on disk")
+    assert s1.published_uris.contains(uri)
+    // A stale version and an unrelated disk report must not suppress the clear.
+    let stale = apply_after_action(mut s1, .Diagnostics {
+        batch: [
+            build_publish_diagnostics(uri, .Some(1), [lsp_test_diag("old draft")]),
+            build_publish_diagnostics(cross, .None, [lsp_test_diag("other file")]),
+        ],
+        active_uris: .None,
+    }, .Some(uri.clone()))
+    assert stale.len() == 2 && stale[0].contains("other file") && stale[1].contains("\"diagnostics\":[]")
+    assert !s1.published_uris.contains(uri) && s1.published_uris.contains(cross)
 
     let s2: Server = Server.new("0.0.14")
     let h2: RecordingHost = lsp_test_host()
