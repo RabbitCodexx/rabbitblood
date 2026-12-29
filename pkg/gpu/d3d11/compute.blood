@@ -1,0 +1,54 @@
+/// Synchronous hardware compute on Windows. Each call owns its device,
+/// buffers and context. No caller-owned pointer survives a call.
+namespace gpu.d3d11
+
+@derive(Copy)
+pub enum Error {
+    Shape
+    Limit
+    Unavailable
+    Shader
+    Resource
+    Readback
+}
+
+/// Opt in explicitly at the entry point with `provide { Device }`.
+pub extern service Device {
+    priv fn run(
+        op: u32, rows: u32, cols: u32, inner: u32, scale: f32,
+        a: [f32], b: [f32], mut out: [f32],
+    ) -> i32 = "rb_d3d11_compute"
+}
+
+priv fn result(code: i32) fails { Error } {
+    match code {
+        0 => ()
+        1 => fail Error.Shape
+        2 => fail Error.Limit
+        3 => fail Error.Unavailable
+        4 => fail Error.Shader
+        5 => fail Error.Resource
+        _ => fail Error.Readback
+    }
+}
+
+/// Write scale*x + y. Empty vectors do not open a device.
+pub fn axpy(scale: f32, x: [f32], y: [f32], mut out: [f32]) needs { Device } fails { Error } {
+    if x.len() != y.len() || out.len() != x.len() { fail Error.Shape }
+    if x.is_empty() { return }
+    if x.len() > 65535 * 256 { fail Error.Limit }
+    result(Device.run(0, 1, x.len().to_u32(), 1, scale, x, y, mut out))?
+}
+
+/// Multiply two packed row-major matrices. Require exact buffer sizes.
+/// Bound each buffer to 64 MiB and each dispatch to 2^29 multiply-adds.
+pub fn matmul(
+    m: u64, n: u64, k: u64, a: [f32], b: [f32], mut out: [f32],
+) needs { Device } fails { Error } {
+    if m == 0 || n == 0 || k == 0 { fail Error.Shape }
+    if m > 65535 * 16 || n > 65535 * 16 || k > 16777216 { fail Error.Limit }
+    if m * k > 16777216 || k * n > 16777216 || m * n > 16777216
+        || m * n > 536870912 / k { fail Error.Limit }
+    if a.len() != m * k || b.len() != k * n || out.len() != m * n { fail Error.Shape }
+    result(Device.run(1, m.to_u32(), n.to_u32(), k.to_u32(), 1.0f32, a, b, mut out))?
+}

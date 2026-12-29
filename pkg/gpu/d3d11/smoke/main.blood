@@ -1,0 +1,38 @@
+/// Hardware-only check. Run explicitly on Windows, including headless machines
+/// with a real graphics driver. A missing device is an error.
+namespace gpu.d3d11.smoke
+
+pub fn main() -> u8 {
+    provide { gpu.d3d11.Device } {
+        let a = [0.0f32; 1024]
+        let b = [0.0f32; 1024]
+        let c = [-99.0f32; 1025]
+        for i in 0..1024 {
+            a[i] = (i % 13).to_f32() - 6.0f32
+            b[i] = (i % 11).to_f32() - 4.0f32
+        }
+        for size in [1u64, 255u64, 256u64, 257u64, 1024u64] {
+            c[size] = -99.0f32
+            gpu.d3d11.axpy(0.25f32, a[0..size], b[0..size], mut c[0..size]) ?? return 1
+            for i in 0..size {
+                if c[i] != 0.25f32 * a[i] + b[i] { return 2 }
+            }
+            if c[size] != -99.0f32 { return 3 }
+        }
+        for n in [1u64, 15u64, 16u64, 17u64, 31u64] {
+            let m = 19u64
+            let k = 23u64
+            c[m * n] = -99.0f32
+            gpu.d3d11.matmul(m, n, k, a[0..(m * k)], b[0..(k * n)], mut c[0..(m * n)]) ?? return 4
+            for i in 0..m {
+                for j in 0..n {
+                    let sum = 0.0f32
+                    for p in 0..k { sum += a[i * k + p] * b[p * n + j] }
+                    if c[i * n + j] != sum { return 5 }
+                }
+            }
+            if c[m * n] != -99.0f32 { return 6 }
+        }
+        0
+    }
+}

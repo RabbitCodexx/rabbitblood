@@ -1,0 +1,17 @@
+namespace gpu.d3d11
+
+test "shape and dispatch limits are checked before device access" {
+    provide { Device } {
+        let output = [19.0f32; 2]
+        let x = [2.0f32; 2]
+        axpy(0.0f32, [], [], mut output[0..0])?
+        assert (try axpy(1.0f32, x, x[0..1], mut output)) is .Err(.Shape)
+        assert (try matmul(0, 1, 2, x, x, mut output)) is .Err(.Shape)
+        assert (try matmul(1, 1, 2, x, x, mut output)) is .Err(.Shape)
+        assert (try matmul(2, 1, 2, x, x, mut output)) is .Err(.Shape)
+        assert (try matmul(1, 2, 2, x, x, mut output)) is .Err(.Shape)
+        assert (try matmul(1, 1, 18446744073709551615u64, x, x, mut output)) is .Err(.Limit)
+        assert (try matmul(1024, 1024, 1024, x, x, mut output)) is .Err(.Limit)
+        assert output[0] == 19.0f32 && output[1] == 19.0f32
+    }
+}

@@ -1,0 +1,10 @@
+/// Opt-in Windows hardware compute. The portable gpu package stays FFI-free.
+Package {
+    name: "gpu.d3d11"
+    src: "."
+    ffi: Ffi {
+        symbols: ["rb_d3d11_compute"]
+        common: Link { c_sources: ["compute.c"] }
+        windows: Link { libs: ["d3d11", "d3dcompiler"] }
+    }
+}

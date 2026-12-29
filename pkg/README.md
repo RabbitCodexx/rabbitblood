@@ -112,6 +112,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ffv1` (early): reads and writes FFV1 lossless video frames
 - `flac` (early): reads and writes FLAC audio
 - `gpu`: building blocks for GPU hosts, with a simulator for tests
+- `gpu.d3d11`, `gpu.d3d11.smoke` (early) provide Windows hardware compute and a [native GPU check](gpu/d3d11/README.md) in RabbitBlood
 - `image`, `image.cabi`: decodes, resizes and encodes images, also from C and WebAssembly
 - `materials`: twenty OpenPBR materials and procedural surfaces
 - `motion`: springs, easing curves and sequences
