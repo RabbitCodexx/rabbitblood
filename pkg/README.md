@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's own packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
+`blood pkg add csv` fetches the matching release. `blood map 'csv.*' --docs` lists its API. Most packages have a README. Expect more bugs and changes in less-tested *early* packages.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -111,8 +111,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `color`: color spaces, corrections and `.cube` LUTs
 - `ffv1` (early): reads and writes FFV1 lossless video frames
 - `flac` (early): reads and writes FLAC audio
-- `gpu`: building blocks for GPU hosts, with a simulator for tests
-- `gpu.d3d11`, `gpu.d3d11.smoke` (early) provide Windows hardware compute and a [native GPU check](gpu/d3d11/README.md) in RabbitBlood
+- `gpu`, `gpu.d3d11`, `gpu.d3d11.smoke`: GPU primitives, a simulator and Windows compute with a hardware test
 - `image`, `image.cabi`: decodes, resizes and encodes images, also from C and WebAssembly
 - `materials`: twenty OpenPBR materials and procedural surfaces
 - `motion`: springs, easing curves and sequences
