@@ -33,7 +33,8 @@ a time. With a non-transposed right-hand matrix, `Ref.sgemm` accumulates
 independent columns in SIMD lanes. It shares a tile of B across four
 output rows and uses a wider column loop for leftover rows. Each dot
 product still adds in increasing order of the inner dimension. The scalar
-path covers transposed B and narrow tails. No packing buffer is required.
+path covers transposed B and rows narrower than eight floats. No packing
+buffer is required.
 
 For contiguous particle or activation updates, callers can combine an
 AXPY and scale into one pass through the destination.
@@ -126,12 +127,16 @@ non-transposed product with packed row strides of k, n and n. Supply
 provide `std.tasks.PoolTasks`. The package itself acquires no scheduler
 capability. One worker, fewer than eight rows, or at most 131072 scalar
 products selects the serial path. Larger jobs divide the output into
-disjoint groups of rows, preserving the serial accumulation order.
+disjoint groups of rows, preserving the serial accumulation order. At
+64 or more rows per worker, SGEMM schedules up to eight groups per
+worker so that idle workers can pick up remaining rows.
 Use `Blas.sgemm` for arbitrary strides or transpose flags.
 
 For a non-transposed right operand, the reference provider computes
 independent columns in groups of eight floats or four doubles. Four rows
-share each load from the right operand. Short column tails use scalar
-arithmetic. Each output accumulates in increasing inner-index order, and
+share each load from the right operand. For a partial group in a row of
+at least eight floats, SGEMM reads the last eight valid columns and
+writes only the unfinished columns. Narrower rows and DGEMM tails use
+scalar arithmetic. Each output accumulates in increasing inner-index order, and
 zero beta ignores the old output even when it contains NaNs. Both paths
 use the original strides and require no packed copy or temporary matrix.

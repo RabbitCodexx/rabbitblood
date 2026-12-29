@@ -281,11 +281,24 @@ priv fn store_product(mut c: [f32], off: u64, beta: f32, alpha: simd<f32, 8>, ac
     std.simd.f32x8.store_slice(old + alpha * acc, mut c, off)
 }
 
+/// The last vector can overlap columns already computed. Only store its
+/// suffix so beta never reads an earlier result or touches row padding.
+priv fn store_product_suffix(
+    mut c: [f32], end: u64, width: u64, beta: f32, alpha: f32, acc: simd<f32, 8>,
+) {
+    let values = acc.to_array()
+    for lane in (8 - width)..8 {
+        let off = end - 8 + lane
+        let old = if beta == 0.0f32 { 0.0f32 } else if beta == 1.0f32 { c[off] } else { beta * c[off] }
+        c[off] = old + alpha * values[lane]
+    }
+}
+
 /// Validated row-major product with contiguous columns of B. SIMD lanes
 /// are independent columns, so each dot product still adds in increasing
 /// p order. Reuse two loads from B for four rows without packing or scratch.
 /// validate_gemm bounds all offsets. Each full tile ends inside its
-/// logical row, and the scalar remainder never touches row padding.
+/// logical row. Load the final eight columns for any partial vector.
 @overflow(wrap)
 priv fn product_rows(
     m: u64, n: u64, k: u64, alpha: f32, a: [f32], ai: u64, ap: u64,
@@ -293,7 +306,8 @@ priv fn product_rows(
 ) {
     let scale = std.simd.f32x8.splat(alpha)
     let zero = std.simd.f32x8.splat(0.0f32)
-    let rows = m - m % 4
+    // Packed parallel products can also pass rows narrower than one vector.
+    let rows = if n < 8 { 0u64 } else { m - m % 4 }
     let cols = n - n % 16
     let full = n - n % 8
     let i: u64 = 0
@@ -335,31 +349,50 @@ priv fn product_rows(
             store_product(mut c, (i + 3) * ldc + j + 8, beta, scale, s31)
             j += 16
         }
-        // An eight-column tail is still a complete vector. Share each
-        // load of B across four rows here too, including n in 8..16.
-        if j < full {
+        // At most one full vector and one suffix. Here rows > 0 implies n >= 8.
+        while j < n {
+            let col = std.num.min(j, n - 8)
             let s0 = zero
             let s1 = zero
             let s2 = zero
             let s3 = zero
             for p in 0..k {
-                let v = std.simd.f32x8.load_slice(b, p * ldb + j)
+                let v = std.simd.f32x8.load_slice(b, p * ldb + col)
                 let off = i * ai + p * ap
                 s0 = s0 + std.simd.f32x8.splat(a[off]) * v
                 s1 = s1 + std.simd.f32x8.splat(a[off + ai]) * v
                 s2 = s2 + std.simd.f32x8.splat(a[off + 2 * ai]) * v
                 s3 = s3 + std.simd.f32x8.splat(a[off + 3 * ai]) * v
             }
+            if j == full {
+                let end = i * ldc + n
+                store_product_suffix(mut c, end, n - full, beta, alpha, s0)
+                store_product_suffix(mut c, end + ldc, n - full, beta, alpha, s1)
+                store_product_suffix(mut c, end + 2 * ldc, n - full, beta, alpha, s2)
+                store_product_suffix(mut c, end + 3 * ldc, n - full, beta, alpha, s3)
+                break
+            }
             store_product(mut c, i * ldc + j, beta, scale, s0)
             store_product(mut c, (i + 1) * ldc + j, beta, scale, s1)
             store_product(mut c, (i + 2) * ldc + j, beta, scale, s2)
             store_product(mut c, (i + 3) * ldc + j, beta, scale, s3)
+            j += 8
         }
         i += 4
     }
-    // Cover leftover rows (including batch size one) and partial tiles.
-    for r in 0..m {
-        let j = if r < rows { full } else { 0u64 }
+    // Cover leftover rows, including batch size one.
+    for r in rows..m {
+        if n < 8 {
+            for col in 0..n {
+                let sum = 0.0f32
+                for p in 0..k { sum += a[r * ai + p * ap] * b[p * ldb + col] }
+                let off = r * ldc + col
+                let old = if beta == 0.0f32 { 0.0f32 } else if beta == 1.0f32 { c[off] } else { beta * c[off] }
+                c[off] = old + alpha * sum
+            }
+            continue
+        }
+        let j = 0u64
         // A single activation row cannot share B loads with other rows.
         // Keep four independent vectors live to amortize the A broadcast.
         while n - j >= 32 {
@@ -391,13 +424,13 @@ priv fn product_rows(
             store_product(mut c, r * ldc + j, beta, scale, acc)
             j += 8
         }
-        while j < n {
-            let acc = 0.0f32
-            for p in 0..k { acc += a[r * ai + p * ap] * b[p * ldb + j] }
-            let off = r * ldc + j
-            let old = if beta == 0.0f32 { 0.0f32 } else if beta == 1.0f32 { c[off] } else { beta * c[off] }
-            c[off] = old + alpha * acc
-            j += 1
+        if j < n {
+            let acc = zero
+            for p in 0..k {
+                let v = std.simd.f32x8.splat(a[r * ai + p * ap])
+                acc = acc + v * std.simd.f32x8.load_slice(b, p * ldb + (n - 8))
+            }
+            store_product_suffix(mut c, r * ldc + n, n - j, beta, alpha, acc)
         }
     }
 }
@@ -804,7 +837,10 @@ pub fn sgemm_parallel(
         product_rows(m, n, k, alpha, a, k, 1, b, n, beta, mut c, n)
         return
     }
-    let rows = ((m - 1) / workers / 4 + 1) * 4
+    // Leave work for idle workers to steal on tall products. Keep the
+    // original split on short matrices and align every start to four rows.
+    let tiles = if m / workers >= 64 { 8u64 } else { 1u64 }
+    let rows = ((m - 1) / workers / tiles / 4 + 1) * 4
     std.tasks.par_for_chunks_mut(mut c[0..(m * n)], rows * n, |idx: u64, mut chunk: [f32]| -> () {
         let first = idx * rows
         let count = chunk.len() / n

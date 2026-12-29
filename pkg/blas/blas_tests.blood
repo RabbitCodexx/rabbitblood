@@ -744,14 +744,16 @@ test "row-major f32 products preserve accumulation order, beta and padding acros
         for i in 0..64 { a[i] = ((i * 13 % 17).to_f32() - 8.0f32) * 0.21f32 }
         for i in 0..256 { b[i] = ((i * 19 % 29).to_f32() - 14.0f32) * 0.27f32 }
         for m in [1u64, 3u64, 4u64, 5u64] {
-            for n in [7u64, 8u64, 15u64, 16u64, 17u64, 24u64, 33u64] {
+            for n in 1u64..36u64 {
                 for trans in [Transpose.NoTrans, Transpose.Trans] {
                     for beta in [0.0f32, 1.0f32, -0.3f32] {
                         let c = [17.0f32; 180]
                         if beta == 0.0f32 {
                             for i in 0..m { for j in 0..n { c[i * 36 + j] = std.f32.NAN } }
                         }
-                        Blas.sgemm(trans, .NoTrans, m, n, 7, -1.2f32, a, 9, b, 36, beta, mut c, 36)?
+                        // No readable padding after the last input or output row.
+                        Blas.sgemm(trans, .NoTrans, m, n, 7, -1.2f32, a, 9,
+                            b[0..(216 + n)], 36, beta, mut c[0..((m - 1) * 36 + n)], 36)?
                         for i in 0..5 {
                             for j in 0..36 {
                                 let value = 17.0f32
@@ -861,10 +863,11 @@ test "packed SGEMM preserves row tails, beta and output padding" {
 test "parallel eight-column strips stay within their assigned rows" {
     provide { Ref, std.tasks.PoolTasks } {
         let m = 129u64
-        let k = 129u64
+        // Even seven columns should exceed the serial work threshold.
+        let k = 149u64
         let a = std.buf.filled<f32>(m * k, 0.0f32)
         for i in 0..a.len() { a.set(i, (i % 19).to_f32() - 7.0f32) }
-        for n in [8u64, 9u64, 24u64, 31u64] {
+        for n in [1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 23u64, 24u64, 31u64, 33u64] {
             let b = std.buf.filled<f32>(k * n, 0.0f32)
             for i in 0..b.len() { b.set(i, (i % 23).to_f32() - 10.0f32) }
             let c = std.buf.filled<f32>(m * n + 1, std.f32.NAN)
