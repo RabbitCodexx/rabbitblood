@@ -616,6 +616,30 @@ test "cache_override_dir rejects ASCII control bytes and is_valid_slot_name vali
     }
 }
 
+test "Windows boundary identity agrees with full stat on existing and missing paths" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc } {
+        let scratch = std.os.temp_dir(host_temp_dir(), "ws-id")?
+        defer { std.os.remove_all(scratch) ?? () }
+        let child = "$scratch/été"
+        std.os.mkdir_all(child)?
+        let root = std.os.physical_path(scratch)?
+        let leaf = std.os.physical_path(child)?
+        let rid = host_path_file_id_follow(root)
+        let lid = host_path_file_id_follow(leaf)
+        assert rid is .Some && lid is .Some && rid != lid
+        assert std.sys.win_resolved_file_id(root) == rid
+        assert std.sys.win_resolved_file_id(leaf) == lid
+        assert boundary_file_id(leaf) == lid
+        assert boundary_file_id("$leaf/missing") is .None
+        assert path_is_inside_boundary(.Windows, .Windows, leaf, leaf, "different", rid)
+        // A stale identity at this exact path must not stop a fresh walk.
+        let .Some(root_id) = rid else { assert false; return }
+        let stale: Option<(str, std.sys.FileId)> = .Some((leaf.clone(), root_id))
+        assert check_boundary_ancestry(.Windows, .Windows, leaf, leaf, "different", rid, mut stale)
+    }
+}
+
 test "batched cache checks resolve each candidate and every checkout independently" {
     if std.os.target() is .Wasm { return }
     provide { std.os.Libc } {

@@ -568,6 +568,15 @@ priv fn cache_path_is_abs(flavor: std.path.PathFlavor, path: str) -> bool {
     }
 }
 
+/// A containment walk needs identity, not timestamps or allocation size.
+/// Open every ancestor afresh, retaining the full stat path on any miss.
+priv fn boundary_file_id(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    if std.os.target() is .Windows && std.sys.win_resolved_file_id(path) is .Some(id) {
+        return .Some(id)
+    }
+    host_path_file_id_follow(path)
+}
+
 priv fn path_is_inside_boundary(
     flavor: std.path.PathFlavor,
     style: PathStyle,
@@ -575,6 +584,22 @@ priv fn path_is_inside_boundary(
     phys_ancestor: str,
     target: str,
     target_id: Option<std.sys.FileId>,
+) -> bool needs { std.os.Libc } {
+    let verified: Option<(str, std.sys.FileId)> = .None
+    check_boundary_ancestry(flavor, style, phys_cache, phys_ancestor, target, target_id, mut verified)
+}
+
+/// One verified ancestor per boundary, discarded before the next batch.
+/// Each candidate is resolved independently. Only join a completed walk
+/// at the same physical path with a fresh, matching Windows file ID.
+priv fn check_boundary_ancestry(
+    flavor: std.path.PathFlavor,
+    style: PathStyle,
+    phys_cache: str,
+    phys_ancestor: str,
+    target: str,
+    target_id: Option<std.sys.FileId>,
+    mut verified: Option<(str, std.sys.FileId)>,
 ) -> bool needs { std.os.Libc } {
     let same_text = if flavor is .Windows {
         std.text.lower(phys_cache) == std.text.lower(target)
@@ -586,11 +611,24 @@ priv fn path_is_inside_boundary(
     }
     if target_id is .Some(tid) {
         let anc = phys_ancestor.clone()
+        let candidate: Option<std.sys.FileId> = .None
+        let complete = true
         while anc != "" {
-            if host_path_file_id_follow(anc) is .Some(aid) && aid == tid {
-                return true
+            if boundary_file_id(anc) is .Some(aid) {
+                if aid == tid { return true }
+                if flavor is .Windows {
+                    if verified is .Some((path, id)) && path == anc && id == aid { return false }
+                    if anc == phys_ancestor { candidate = .Some(aid) }
+                }
+            } else {
+                complete = false
             }
-            if std.path.is_root_in(flavor, anc) { break }
+            if std.path.is_root_in(flavor, anc) {
+                if complete && verified is .None && candidate is .Some(id) {
+                    verified = .Some((phys_ancestor.clone(), id))
+                }
+                break
+            }
             let next = host_path_parent_dir(anc, style)
             if next == "" || next == anc { break }
             anc = next
@@ -639,7 +677,8 @@ priv fn mountinfo_matching_root(
 }
 
 /// Resolve the checkout boundaries once for this batch. Each cache path
-/// still gets a separate physical resolution, ancestry walk and alias check.
+/// still gets a separate physical resolution and alias check. Windows
+/// ancestry walks may share a verified suffix within this call only.
 pub fn check_cache_paths_outside_checkout(
     cache_paths: [str],
     checkout_roots: [str],
@@ -657,13 +696,13 @@ pub fn check_cache_paths_outside_checkout(
     for i in 0..checkout_roots.len() {
         let checkout_root = checkout_roots[i]
         let phys_checkout = workspace_physical_path(checkout_root)?
-        let checkout_id = host_path_file_id_follow(phys_checkout)
+        let checkout_id = boundary_file_id(phys_checkout)
         if scope is .GitWorktree {
             let boundary = git_worktree_root(phys_checkout, checkout_id) ?? phys_checkout.clone()
             let boundary_id = if boundary == phys_checkout {
                 checkout_id
             } else {
-                host_path_file_id_follow(boundary)
+                boundary_file_id(boundary)
             }
             push_checkout_boundary(mut targets, boundary, boundary_id)
         }
@@ -673,6 +712,8 @@ pub fn check_cache_paths_outside_checkout(
     let style = host_path_style()
     let mountinfo_loaded = false
     let mountinfo_table: Option<str> = .None
+    let verified: Vec<Option<(str, std.sys.FileId)>> = []
+    for _ in 0..targets.len() { verified.push(.None) }
     for i in 0..cache_paths.len() {
         let cache_root = cache_paths[i]
         let abs_cache = if cache_path_is_abs(flavor, cache_root) {
@@ -733,7 +774,8 @@ pub fn check_cache_paths_outside_checkout(
             phys_cache = std.path.join_in(flavor, phys_cache, seg)
         }
         for j in 0..targets.len() {
-            if path_is_inside_boundary(flavor, style, phys_cache, phys_ancestor, targets[j].path, targets[j].id) {
+            if check_boundary_ancestry(flavor, style, phys_cache, phys_ancestor,
+                targets[j].path, targets[j].id, mut verified[j]) {
                 fail .CacheInsideCheckout { cache: cache_root.clone(), root: targets[j].path.clone() }
             }
         }

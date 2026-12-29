@@ -24,6 +24,31 @@ priv fn win_query_file_id_info(h: u64) -> Option<std.sys.FileId> {
     } else { .None }
 }
 
+/// Fetch only FileIdInfo for a resolved path. Callers needing metadata,
+/// trailing-separator validation or error details must still use stat.
+/// Follow reparse points and never fall back to a truncated file index.
+pub fn std.sys.win_resolved_file_id(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        let stk = std.sys.WinWideScratch { units: [0; 272] }
+        let heap: Vec<u16> = Vec.new()
+        let enc = win_encode_path_errno(path, mut stk, mut heap) ?? return .None
+        let ptr = match enc.storage {
+            .Stack => win_wide_scratch_addr(stk)
+            .Heap => win_fs_u16_ptr(heap.view_of())
+        }
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(ptr), WIN_FILE_READ_ATTRIBUTES, std.sys.WIN_SHARE_ALL,
+                .None, WIN_OPEN_EXISTING, WIN_FLAG_BACKUP_SEMANTICS, 0u64,
+            )
+        }
+        let live = win_wide_keep_alive_nul(enc, stk, heap.view_of())
+        if h == std.os.WIN_INVALID_HANDLE { return .None }
+        defer { let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) } }
+        if live { win_query_file_id_info(h) } else { .None }
+    } else { .None }
+}
+
 /// Applies POSIX write-bit clearance (`mode & 0o222 == 0`) to `FILE_ATTRIBUTE_READONLY` on `raw`
 /// via `SetFileInformationByHandle(FileBasicInfo)`, clearing `FILE_ATTRIBUTE_NORMAL` when setting
 /// `READONLY` (never emitting invalid `0x81`). When `raw` was opened `O_RDONLY` without
