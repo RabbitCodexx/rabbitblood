@@ -638,7 +638,9 @@ priv fn mountinfo_matching_root(
     .None
 }
 
-priv fn check_cache_paths_outside_checkout(
+/// Resolve the checkout boundaries once for this batch. Each cache path
+/// still gets a separate physical resolution, ancestry walk and alias check.
+pub fn check_cache_paths_outside_checkout(
     cache_paths: [str],
     checkout_roots: [str],
     scope: CheckoutScope,

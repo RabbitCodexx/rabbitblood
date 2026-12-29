@@ -716,26 +716,29 @@ priv fn cli_check_cache_dir_override_in(
     fmt: blood.diag.RenderFormat,
 ) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
     let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    let pkg_raw = blood.drive_core.env_text("BLOOD_PKG_CACHE")
+    let obj_raw = blood.drive_core.env_text("BLOOD_OBJ_CACHE")
+    let selected = blood.emit.emit_host_obj_cache_select(obj_raw, env)
     if env.cache_dir != "" {
         let .Some(clean) = blood.host.cache_override_dir(env.flavor, env.cache_dir) else {
             return .Some(cli_invalid_cache_path_refusal(env.cache_dir, fmt))
         }
-        if cli_check_cache_path_outside(clean, override_root, .GitWorktree, fmt) is .Some(refusal) {
-            return .Some(refusal)
-        }
-        let bin_id = join_cache_subdirs(env.flavor, clean, blood.emit.IDENTITY_CACHE_SUBDIRS)
-        if cli_check_cache_path_outside(bin_id, override_root, .GitWorktree, fmt) is .Some(refusal) {
-            return .Some(refusal)
+        if override_root is .Some(root) {
+            let bin_id = join_cache_subdirs(env.flavor, clean, blood.emit.IDENTITY_CACHE_SUBDIRS)
+            let paths: Vec<str> = [clean, bin_id]
+            // Preserve package-before-object error ordering for explicit overrides.
+            if pkg_raw == "" && selected is .Default { dir, .. } { paths.push(dir.clone()) }
+            let checked = try blood.drive_core.check_cache_paths_outside_checkout(paths.view_of(), [root.clone()], .GitWorktree)
+            if checked is .Err(err) { return .Some(render_workspace_store_error(err, fmt)) }
+            if pkg_raw == "" && selected is .Default { .. } { return .None }
         }
     }
-    let pkg_raw = blood.drive_core.env_text("BLOOD_PKG_CACHE")
     if pkg_raw != "" {
         if cli_check_one_cache_override(env.flavor, pkg_raw, override_root, fmt) is .Some(refusal) {
             return .Some(refusal)
         }
     }
-    let obj_raw = blood.drive_core.env_text("BLOOD_OBJ_CACHE")
-    match blood.emit.emit_host_obj_cache_select(obj_raw, env) {
+    match selected {
         .Invalid => .Some(cli_invalid_cache_path_refusal(obj_raw, fmt))
         .Override(dir) => cli_check_cache_path_outside(dir, override_root, .GitWorktree, fmt)
         .Default { dir, .. } => if env.cache_dir != "" {
@@ -752,13 +755,7 @@ priv fn cli_cache_candidates_outside(
     boundaries: [str],
     scope: blood.drive_core.CheckoutScope,
 ) -> bool needs { std.os.Libc } {
-    for boundary in boundaries {
-        for cand in cands {
-            let chk = try blood.drive_core.check_cache_outside_checkout(cand, boundary, scope)
-            if chk is .Err(_) { return false }
-        }
-    }
-    true
+    (try blood.drive_core.check_cache_paths_outside_checkout(cands, boundaries, scope)).is_ok()
 }
 
 /// Resolves the `toolchain` directory holding `k2-tables/` without warning, creating a fallback
@@ -916,12 +913,19 @@ priv fn cli_resolve_invocation_db_with(
     let id_boundaries: Vec<str> = []
     let cwd_default_root: Option<str> = .None
     let (boundary_root, extra_project_root, cwd_boundary_root): (Option<str>, Option<str>, Option<str>) = if disk.is_system() {
-        let br = cli_invocation_boundary_root(mut disk, project_root, launch_dir)
+        // A normal invocation rooted at its physical launch directory has
+        // just walked these same parents. Loads, overrides, aliases and
+        // subdirectory launches still need independent root discovery.
+        let at_root = root_override is .None && !(inv.cmd is .Load)
+            && project_root is .Some(root) && root == launch_dir && cwd_start == project_root
+        let br = if at_root { project_root.clone() } else {
+            cli_invocation_boundary_root(mut disk, project_root, launch_dir)
+        }
         if cli_check_cache_dir_override(br, inv.format) is .Some(refusal) {
             return .Err(refusal)
         }
         if br is .Some(b) { id_boundaries.push(b.clone()) }
-        let extra: Option<str> = if project_root is .Some(pr)
+        let extra: Option<str> = if !at_root && project_root is .Some(pr)
             && (try std.os.physical_path(pr)) is .Ok(phys_pr)
             && br != .Some(phys_pr.clone()) {
             .Some(phys_pr)

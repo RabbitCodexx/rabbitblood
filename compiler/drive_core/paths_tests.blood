@@ -616,6 +616,35 @@ test "cache_override_dir rejects ASCII control bytes and is_valid_slot_name vali
     }
 }
 
+test "batched cache checks resolve each candidate and every checkout independently" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let scratch = std.os.temp_dir(host_temp_dir(), "ws-batch")?
+        defer { std.os.remove_all(scratch) ?? () }
+        let pkg = "$scratch/repo/sub"
+        let sibling = "$scratch/other"
+        let base = "$scratch/cache"
+        std.os.mkdir_all("$scratch/repo/.git")?
+        std.os.mkdir_all(pkg)?
+        std.os.mkdir_all("$sibling/.git")?
+        std.os.mkdir_all(base)?
+        let roots = [pkg.clone(), sibling.clone()]
+        let candidates = [base.clone(), "$base/v1/bin-id", "$base/objs"]
+        assert (try check_cache_paths_outside_checkout(candidates, roots, .GitWorktree)).is_ok()
+        let inside = "$sibling/new/bin-id"
+        let denied = try check_cache_paths_outside_checkout([base.clone(), inside.clone()], roots, .Project)
+        assert denied is .Err(.CacheInsideCheckout { cache, .. }) && cache == inside
+        let neighbor = "$scratch/repo/objects"
+        assert (try check_cache_paths_outside_checkout([base.clone(), neighbor.clone()], roots, .Project)).is_ok()
+        assert (try check_cache_paths_outside_checkout([base.clone(), neighbor.clone()], roots, .GitWorktree)) is .Err(.CacheInsideCheckout)
+        // Windows may resolve ".." before probing the missing component.
+        // The normalized destination is in the repo either way.
+        let parent = "$base/missing/../../repo/objects"
+        let invalid = try check_cache_paths_outside_checkout([base.clone(), parent.clone()], roots, .GitWorktree)
+        assert invalid is .Err(.Unusable) || invalid is .Err(.CacheInsideCheckout)
+    }
+}
+
 test "check_cache_outside_checkout checks project and git work tree boundaries" {
     if std.os.target() is .Windows || std.os.target() is .Wasm { return }
     provide { std.os.Libc } {
@@ -1311,7 +1340,8 @@ test "WorkspaceStore.resolve_leased: shared lock lifecycle, read-only no-create,
         defer { std.os.remove_all(scratch) ?? () }
         let repo = "$scratch/repo"
         let cache = "$scratch/cache"
-        std.os.mkdir(repo, 0o700)?
+        // The runner's temp directory can itself be inside a git checkout.
+        std.os.mkdir_all("$repo/.git")?
         let cache_arg: Option<str> = .Some(cache.clone())
 
         // Absent ReadOnly creates nothing and returns no lease.
@@ -1455,7 +1485,7 @@ test "WorkspaceStore.probe_origin_at: live, deleted, replaced, unmounted dev, an
         let parent = "$scratch/parent"
         let repo = "$parent/repo"
         let cache = "$scratch/cache"
-        std.os.mkdir_all(repo)?
+        std.os.mkdir_all("$repo/.git")?
         let ws = WorkspaceStore.resolve(repo, .None, .ReadWrite, .Some(cache.clone()))?
         let slot_path = "$cache/v1/ws/${ws.key}"
         let origin_path = "$slot_path/$WORKSPACE_ORIGIN_LEAF"
