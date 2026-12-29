@@ -860,6 +860,34 @@ test "packed SGEMM preserves row tails, beta and output padding" {
     }
 }
 
+test "wide panels honor transposed inputs, strides, beta and exact final rows" {
+    provide { Ref } {
+        let m = 8u64
+        let k = 257u64
+        let a = std.buf.filled<f32>(k * m, 0.0f32)
+        for i in 0..a.len() { a.set(i, (i % 7).to_f32() - 3.0f32) }
+        for n in [512u64, 2048u64] {
+            let ldb = n + 3
+            let ldc = n + 5
+            let b = std.buf.filled<f32>((k - 1) * ldb + n, 0.0f32)
+            for i in 0..b.len() { b.set(i, (i % 13).to_f32() - 6.0f32) }
+            let c = std.buf.filled<f32>((m - 1) * ldc + n, 14.0f32)
+            Blas.sgemm(.Trans, .NoTrans, m, n, k, 0.5f32, a.view_of(), m,
+                b.view_of(), ldb, -0.25f32, mut c.view_of_mut(), ldc)?
+            for i in 0..m {
+                for j in 0..n {
+                    let acc = 0.0f32
+                    for p in 0..k { acc += a.view_of()[p * m + i] * b.view_of()[p * ldb + j] }
+                    assert c.view_of()[i * ldc + j] == 0.5f32 * acc - 3.5f32
+                }
+                if i + 1 < m {
+                    for j in n..ldc { assert c.view_of()[i * ldc + j] == 14.0f32 }
+                }
+            }
+        }
+    }
+}
+
 test "parallel eight-column strips stay within their assigned rows" {
     provide { Ref, std.tasks.PoolTasks } {
         let m = 129u64

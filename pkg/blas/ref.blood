@@ -294,6 +294,74 @@ priv fn store_product_suffix(
     }
 }
 
+/// Four rows and sixteen columns. Both traversals share this reduction
+/// so the order of operations for each output remains identical.
+@inline(always)
+@overflow(wrap)
+priv fn product_tile(
+    i: u64, j: u64, k: u64, scale: simd<f32, 8>, a: [f32], ai: u64, ap: u64,
+    b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64,
+) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let s00 = zero
+    let s01 = zero
+    let s10 = zero
+    let s11 = zero
+    let s20 = zero
+    let s21 = zero
+    let s30 = zero
+    let s31 = zero
+    for p in 0..k {
+        let off = p * ldb + j
+        let lo = std.simd.f32x8.load_slice(b, off)
+        let hi = std.simd.f32x8.load_slice(b, off + 8)
+        let a0 = std.simd.f32x8.splat(a[i * ai + p * ap])
+        s00 = s00 + a0 * lo
+        s01 = s01 + a0 * hi
+        let a1 = std.simd.f32x8.splat(a[(i + 1) * ai + p * ap])
+        s10 = s10 + a1 * lo
+        s11 = s11 + a1 * hi
+        let a2 = std.simd.f32x8.splat(a[(i + 2) * ai + p * ap])
+        s20 = s20 + a2 * lo
+        s21 = s21 + a2 * hi
+        let a3 = std.simd.f32x8.splat(a[(i + 3) * ai + p * ap])
+        s30 = s30 + a3 * lo
+        s31 = s31 + a3 * hi
+    }
+    store_product(mut c, i * ldc + j, beta, scale, s00)
+    store_product(mut c, i * ldc + j + 8, beta, scale, s01)
+    store_product(mut c, (i + 1) * ldc + j, beta, scale, s10)
+    store_product(mut c, (i + 1) * ldc + j + 8, beta, scale, s11)
+    store_product(mut c, (i + 2) * ldc + j, beta, scale, s20)
+    store_product(mut c, (i + 2) * ldc + j + 8, beta, scale, s21)
+    store_product(mut c, (i + 3) * ldc + j, beta, scale, s30)
+    store_product(mut c, (i + 3) * ldc + j + 8, beta, scale, s31)
+}
+
+/// Traverse a narrow panel of B across all assigned rows before moving
+/// on. Every panel is a multiple of 16 and every row group is complete.
+@inline(never)
+@overflow(wrap)
+priv fn product_panels(
+    m: u64, n: u64, k: u64, scale: simd<f32, 8>, a: [f32], ai: u64, ap: u64,
+    b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64,
+) {
+    let width = if n >= 2048 { 32u64 } else { 64u64 }
+    let base = 0u64
+    while base < n {
+        let i = 0u64
+        while i < m {
+            let j = base
+            while j < base + width {
+                product_tile(i, j, k, scale, a, ai, ap, b, ldb, beta, mut c, ldc)
+                j += 16
+            }
+            i += 4
+        }
+        base += width
+    }
+}
+
 /// Validated row-major product with contiguous columns of B. SIMD lanes
 /// are independent columns, so each dot product still adds in increasing
 /// p order. Reuse two loads from B for four rows without packing or scratch.
@@ -306,6 +374,11 @@ priv fn product_rows(
 ) {
     let scale = std.simd.f32x8.splat(alpha)
     let zero = std.simd.f32x8.splat(0.0f32)
+    // A single four-row group cannot reuse a panel across groups.
+    if m >= 8 && n >= 512 && n % 64 == 0 && k >= 256 && m % 4 == 0 {
+        product_panels(m, n, k, scale, a, ai, ap, b, ldb, beta, mut c, ldc)
+        return
+    }
     // Packed parallel products can also pass rows narrower than one vector.
     let rows = if n < 8 { 0u64 } else { m - m % 4 }
     let cols = n - n % 16
@@ -314,39 +387,7 @@ priv fn product_rows(
     while i < rows {
         let j: u64 = 0
         while j < cols {
-            let s00 = zero
-            let s01 = zero
-            let s10 = zero
-            let s11 = zero
-            let s20 = zero
-            let s21 = zero
-            let s30 = zero
-            let s31 = zero
-            for p in 0..k {
-                let off = p * ldb + j
-                let lo = std.simd.f32x8.load_slice(b, off)
-                let hi = std.simd.f32x8.load_slice(b, off + 8)
-                let a0 = std.simd.f32x8.splat(a[i * ai + p * ap])
-                s00 = s00 + a0 * lo
-                s01 = s01 + a0 * hi
-                let a1 = std.simd.f32x8.splat(a[(i + 1) * ai + p * ap])
-                s10 = s10 + a1 * lo
-                s11 = s11 + a1 * hi
-                let a2 = std.simd.f32x8.splat(a[(i + 2) * ai + p * ap])
-                s20 = s20 + a2 * lo
-                s21 = s21 + a2 * hi
-                let a3 = std.simd.f32x8.splat(a[(i + 3) * ai + p * ap])
-                s30 = s30 + a3 * lo
-                s31 = s31 + a3 * hi
-            }
-            store_product(mut c, i * ldc + j, beta, scale, s00)
-            store_product(mut c, i * ldc + j + 8, beta, scale, s01)
-            store_product(mut c, (i + 1) * ldc + j, beta, scale, s10)
-            store_product(mut c, (i + 1) * ldc + j + 8, beta, scale, s11)
-            store_product(mut c, (i + 2) * ldc + j, beta, scale, s20)
-            store_product(mut c, (i + 2) * ldc + j + 8, beta, scale, s21)
-            store_product(mut c, (i + 3) * ldc + j, beta, scale, s30)
-            store_product(mut c, (i + 3) * ldc + j + 8, beta, scale, s31)
+            product_tile(i, j, k, scale, a, ai, ap, b, ldb, beta, mut c, ldc)
             j += 16
         }
         // At most one full vector and one suffix. Here rows > 0 implies n >= 8.

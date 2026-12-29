@@ -134,7 +134,10 @@ Use `Blas.sgemm` for arbitrary strides or transpose flags.
 
 For a non-transposed right operand, the reference provider computes
 independent columns in groups of eight floats or four doubles. Four rows
-share each load from the right operand. For a partial group in a row of
+share each load from the right operand. On wide, aligned FP32 products,
+the kernel traverses a narrow panel of the right operand across row
+groups before advancing to the next panel. This improves locality without
+packing the input or changing reduction order. For a partial group in a row of
 at least eight floats, SGEMM reads the last eight valid columns and
 writes only the unfinished columns. Narrower rows and DGEMM tails use
 scalar arithmetic. Each output accumulates in increasing inner-index order, and
