@@ -1,10 +1,10 @@
 <div align="center">
 
-# RabbitBlood
+<h1><img src="docs/assets/rabbitblood/svg/rabbitblood.svg" alt="RabbitBlood" width="580"></h1>
 
-**A Windows development fork of [Blood](https://github.com/anomalyco/blood)**
+**Native Windows applications and GPU inference without the CUDA Toolkit**
 
-[Compiler integration](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [Benchmarks](#what-we-measured) · [Roadmap](#work-in-progress)
+[Compiler integration](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [GPU inference](#nvidia-inference-without-cuda) · [Benchmarks](#what-we-measured) · [Press kit](docs/assets/rabbitblood/)
 
 </div>
 
@@ -12,7 +12,19 @@
 
 ## Why RabbitBlood exists
 
-We want a Windows developer to open a Blood project, edit it, get accurate feedback and build a native application with one SDK. We also want to help Blood improve by sharing reproducible benchmarks, small test cases and focused fixes with the upstream community.
+Our goal is a **universal programming language** that lets developers use Blood for a desktop application, its command-line tools and the AI models it runs. We’re starting with native Windows x64 development. We want the same source to travel across machines, with the compiler and runtime choosing the hardware each machine can use. Platform coverage is still a work in progress.
+
+We also want to help Blood improve by sharing reproducible benchmarks, small test cases and focused fixes with the upstream community.
+
+## NVIDIA inference without CUDA
+
+The [Windows integration branch](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler/pkg/gpu/d3d11) runs supported INT8 inference on NVIDIA GPUs through Direct3D 11. **No CUDA Toolkit, CUDA runtime or cuBLAS is required.** The application uses Windows and the installed graphics driver.
+
+For a supported two-layer network, the compiler selects a Windows implementation that keeps the hidden layer on the GPU. The first shader writes the activations into a buffer that the next shader reads directly. Only the inputs and final scores cross the CPU/GPU boundary during a warmed inference. The automatic policy checks results against the CPU and measures both paths before switching.
+
+On a GeForce RTX 4070 SUPER, a trained digit classifier processed a batch of 1,797 images in **0.142 ms** on the warmed GPU versus **1.751 ms** on the RabbitBlood CPU path. Both returned the same scores and classified **97.83%** correctly. For a single image, the CPU was faster and automatic mode stayed on CPU. The first GPU plan took about a quarter of a second to start.
+
+[Read the measurements and limitations](https://github.com/RabbitCodexx/rabbitblood/tree/274c588e33938123273c69b5262f8cb6f7653405/pkg/gpu/d3d11) · [UCI handwritten digit dataset](https://doi.org/10.24432/C50P49) · [Download the press kit](https://raw.githubusercontent.com/RabbitCodexx/rabbitblood/main/docs/assets/rabbitblood/RabbitBlood-Press-Kit.zip)
 
 ## Choose a branch
 
