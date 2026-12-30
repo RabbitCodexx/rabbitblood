@@ -1,5 +1,5 @@
-/// Synchronous hardware compute on Windows. Each call owns its device,
-/// buffers and context. No caller-owned pointer survives a call.
+/// Synchronous hardware compute on Windows. Prepared products and
+/// projections retain their device resources, never a borrowed pointer.
 namespace gpu.d3d11
 
 @derive(Copy)
@@ -14,6 +14,11 @@ pub enum Error {
 
 /// Opt in explicitly at the entry point with `provide { Device }`.
 pub extern service Device {
+    priv fn open_i8(m: u32, n: u32, k: u32, w: [i8], mut id: u64) -> i32 = "rb_d3d11_open_i8"
+    priv fn open_f32(m: u32, n: u32, k: u32, w: [f32], mut id: u64) -> i32 = "rb_d3d11_open_f32"
+    priv fn step_i8(id: u64, x: [i8], mut out: [i32]) -> i32 = "rb_d3d11_step_i8"
+    priv fn step_f32(id: u64, x: [f32], mut out: [f32]) -> i32 = "rb_d3d11_step_f32"
+    priv fn release(id: u64) = "rb_d3d11_close"
     priv fn run(
         op: u32, rows: u32, cols: u32, inner: u32, scale: f32,
         a: [f32], b: [f32], mut out: [f32],
@@ -45,10 +50,14 @@ pub fn axpy(scale: f32, x: [f32], y: [f32], mut out: [f32]) needs { Device } fai
 pub fn matmul(
     m: u64, n: u64, k: u64, a: [f32], b: [f32], mut out: [f32],
 ) needs { Device } fails { Error } {
+    validate_shape(m, n, k)?
+    if a.len() != m * k || b.len() != k * n || out.len() != m * n { fail Error.Shape }
+    result(Device.run(1, m.to_u32(), n.to_u32(), k.to_u32(), 1.0f32, a, b, mut out))?
+}
+
+priv fn validate_shape(m: u64, n: u64, k: u64) fails { Error } {
     if m == 0 || n == 0 || k == 0 { fail Error.Shape }
     if m > 65535 * 16 || n > 65535 * 16 || k > 16777216 { fail Error.Limit }
     if m * k > 16777216 || k * n > 16777216 || m * n > 16777216
         || m * n > 536870912 / k { fail Error.Limit }
-    if a.len() != m * k || b.len() != k * n || out.len() != m * n { fail Error.Shape }
-    result(Device.run(1, m.to_u32(), n.to_u32(), k.to_u32(), 1.0f32, a, b, mut out))?
 }

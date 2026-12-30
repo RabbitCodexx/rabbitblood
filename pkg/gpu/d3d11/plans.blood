@@ -1,0 +1,202 @@
+/// Reusable, fixed-shape matrix operations. Native IDs never escape
+/// these linear owners. Only the input changes between calls.
+namespace gpu.d3d11
+
+@derive(Copy)
+pub enum Policy { Auto, Cpu, Gpu }
+
+@derive(Copy)
+pub enum Route { Cpu, Measuring, Gpu }
+
+@derive(Copy)
+priv struct Selection {
+    priv id: u64
+    priv automatic: bool
+    priv pending: u64
+    priv trials: u64
+    priv wins: u64
+}
+
+priv fn eligible(m: u64, n: u64, k: u64) -> bool {
+    m * n >= 4096 && m * n * k >= 33554432
+}
+
+// Device and shader startup can cost hundreds of milliseconds on Windows.
+// Let short-lived plans finish without incurring it.
+priv fn warmup(automatic: bool, m: u64, n: u64, k: u64) -> u64 {
+    if automatic && eligible(m, n, k) { 65u64 } else { 0u64 }
+}
+
+priv fn selected(s: Selection) -> Route {
+    if s.pending != 0 { return .Measuring }
+    if s.id == 0 { return .Cpu }
+    if s.automatic && s.trials < 4 { .Measuring } else { .Gpu }
+}
+
+priv fn retire(mut s: Selection) needs { Device } {
+    if s.id != 0 { Device.release(s.id) }
+    s.id = 0
+}
+
+/// First dispatch checks correctness only. Require two of three subsequent
+/// trials to save over one eighth of CPU time, including upload and readback.
+priv fn observe(mut s: Selection, correct: bool, start: u64, middle: u64, stop: u64) needs { Device } {
+    if !correct || middle <= start || stop <= middle {
+        retire(mut s)
+        return
+    }
+    let cpu = middle - start
+    if s.trials != 0 && stop - middle < cpu - cpu / 8 { s.wins += 1 }
+    s.trials += 1
+    if s.trials == 4 && s.wins < 2 { retire(mut s) }
+}
+
+pub linear struct Projection {
+    priv m: u64
+    priv n: u64
+    priv k: u64
+    priv weights: buf<i8>
+    priv scratch: buf<i32>
+    priv selection: Selection
+}
+
+/// Snapshot N by K signed weights. Forced GPU mode propagates device errors.
+pub fn prepare_q8(
+    m: u64, n: u64, k: u64, weights: [i8], policy: Policy = .Auto,
+) -> Projection needs { Device } fails { Error } {
+    validate_shape(m, n, k)?
+    if k > 131071 { fail Error.Limit }
+    if weights.len() != n * k { fail Error.Shape }
+    let id = 0u64
+    let automatic = policy is .Auto
+    if policy is .Gpu {
+        let status = Device.open_i8(m.to_u32(), n.to_u32(), k.to_u32(), weights, mut id)
+        result(status)?
+    }
+    let host_len = if policy is .Gpu { 0u64 } else { weights.len() }
+    let host = std.buf.filled<i8>(host_len, 0)
+    host.copy_from_slice(0, weights, 0, host_len)
+    let scratch = std.buf.new<i32>()
+    let pending = warmup(automatic, m, n, k)
+    let selection = Selection { id, automatic, pending, trials: 0, wins: 0 }
+    Projection { m, n, k, weights: host, scratch, selection }
+}
+
+pub fn route(p: Projection) -> Route { selected(p.selection) }
+
+/// Exact signed 32-bit accumulation for X times W-transpose.
+/// During calibration return the CPU answer and compare every GPU element.
+pub fn project(mut p: Projection, x: [i8], mut out: [i32]) needs { Device, std.tasks.Tasks } fails { Error } {
+    if x.len() != p.m * p.k || out.len() != p.m * p.n { fail Error.Shape }
+    if p.selection.pending != 0 {
+        p.selection.pending -= 1
+        if p.selection.pending == 0 {
+            let status = Device.open_i8(p.m.to_u32(), p.n.to_u32(), p.k.to_u32(), p.weights.view_of(), mut p.selection.id)
+            if status == 0 { p.scratch = std.buf.filled<i32>(out.len(), 0) }
+        }
+    }
+    if route(p) is .Gpu {
+        let status = Device.step_i8(p.selection.id, x, mut out)
+        if status == 0 { return }
+        if !p.selection.automatic { result(status)? }
+        retire(mut p.selection)
+    }
+    let start = std.perf.now_ns()
+    cpu_projection(p.m, p.n, p.k, x, p.weights.view_of(), mut out)
+    if p.selection.id == 0 { return }
+    let middle = std.perf.now_ns()
+    let status = Device.step_i8(p.selection.id, x, mut p.scratch.view_of_mut())
+    let stop = std.perf.now_ns()
+    let correct = status == 0
+    if correct {
+        let gpu = p.scratch.view_of()
+        for i in 0..out.len() {
+            if out[i] != gpu[i] { correct = false; break }
+        }
+    }
+    observe(mut p.selection, correct, start, middle, stop)
+    if !(route(p) is .Measuring) { p.scratch = std.buf.new<i32>() }
+}
+
+pub fn close_q8(move p: Projection) needs { Device } {
+    let Projection { selection, .. } = move p
+    retire(mut selection)
+}
+
+pub linear struct Product {
+    priv m: u64
+    priv n: u64
+    priv k: u64
+    priv weights: buf<f32>
+    priv scratch: buf<f32>
+    priv selection: Selection
+}
+
+/// Snapshot the K by N right operand. Forced GPU mode propagates device errors.
+pub fn prepare_product(
+    m: u64, n: u64, k: u64, weights: [f32], policy: Policy = .Auto,
+) -> Product needs { Device } fails { Error } {
+    validate_shape(m, n, k)?
+    if weights.len() != n * k { fail Error.Shape }
+    let id = 0u64
+    let automatic = policy is .Auto
+    if policy is .Gpu {
+        let status = Device.open_f32(m.to_u32(), n.to_u32(), k.to_u32(), weights, mut id)
+        result(status)?
+    }
+    let host_len = if policy is .Gpu { 0u64 } else { weights.len() }
+    let host = std.buf.filled<f32>(host_len, 0.0f32)
+    host.copy_from_slice(0, weights, 0, host_len)
+    let scratch = std.buf.new<f32>()
+    let pending = warmup(automatic, m, n, k)
+    let selection = Selection { id, automatic, pending, trials: 0, wins: 0 }
+    Product { m, n, k, weights: host, scratch, selection }
+}
+
+pub fn product_route(p: Product) -> Route { selected(p.selection) }
+
+/// Compute X times B. Later GPU outputs may differ by floating-point rounding.
+/// During calibration return the CPU answer and compare every GPU element.
+pub fn multiply(mut p: Product, x: [f32], mut out: [f32]) needs { Device, std.tasks.Tasks } fails { Error } {
+    if x.len() != p.m * p.k || out.len() != p.m * p.n { fail Error.Shape }
+    if p.selection.pending != 0 {
+        p.selection.pending -= 1
+        if p.selection.pending == 0 {
+            let status = Device.open_f32(p.m.to_u32(), p.n.to_u32(), p.k.to_u32(), p.weights.view_of(), mut p.selection.id)
+            if status == 0 { p.scratch = std.buf.filled<f32>(out.len(), 0.0f32) }
+        }
+    }
+    if product_route(p) is .Gpu {
+        let status = Device.step_f32(p.selection.id, x, mut out)
+        if status == 0 { return }
+        if !p.selection.automatic { result(status)? }
+        retire(mut p.selection)
+    }
+    let start = std.perf.now_ns()
+    blas.sgemm_parallel(p.m, p.n, p.k, 1.0f32, x, p.weights.view_of(), 0.0f32, mut out) ?? fail Error.Shape
+    if p.selection.id == 0 { return }
+    let middle = std.perf.now_ns()
+    let status = Device.step_f32(p.selection.id, x, mut p.scratch.view_of_mut())
+    let stop = std.perf.now_ns()
+    let correct = status == 0
+    if correct {
+        let gpu = p.scratch.view_of()
+        for i in 0..out.len() {
+            if out[i].to_bits() != gpu[i].to_bits() { correct = false; break }
+        }
+    }
+    observe(mut p.selection, correct, start, middle, stop)
+    if !(product_route(p) is .Measuring) { p.scratch = std.buf.new<f32>() }
+}
+
+pub fn close_product(move p: Product) needs { Device } {
+    let Product { selection, .. } = move p
+    retire(mut selection)
+}
+
+/// Apply per-channel combined input/weight scales and bias to a batch.
+pub fn dequantize(sums: [i32], scales: [f32], bias: [f32], mut out: [f32]) fails { Error } {
+    let n = scales.len()
+    if n == 0 || n != bias.len() || sums.len() != out.len() || sums.len() % n != 0 { fail Error.Shape }
+    for i in 0..sums.len() { out[i] = sums[i].to_f32() * scales[i % n] + bias[i % n] }
+}

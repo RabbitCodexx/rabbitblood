@@ -3,7 +3,7 @@
 namespace gpu.d3d11.smoke
 
 pub fn main() -> u8 {
-    provide { gpu.d3d11.Device } {
+    provide { gpu.d3d11.Device, std.tasks.PoolTasks } {
         let a = [0.0f32; 1024]
         let b = [0.0f32; 1024]
         let c = [-99.0f32; 1025]
@@ -32,6 +32,54 @@ pub fn main() -> u8 {
                 }
             }
             if c[m * n] != -99.0f32 { return 6 }
+        }
+        {
+            let p = gpu.d3d11.prepare_product(16, 16, 16, b[0..256], .Gpu) ?? return 7
+            defer { gpu.d3d11.close_product(move p) }
+            let saved = b[0]
+            b[0] = 99.0f32
+            for run in 0..4 {
+                a[0] = run.to_f32()
+                gpu.d3d11.multiply(mut p, a[0..256], mut c[0..256]) ?? return 8
+                for i in 0..16 {
+                    for j in 0..16 {
+                        let sum = 0.0f32
+                        for k in 0..16 {
+                            let right = if k == 0 && j == 0 { saved } else { b[k * 16 + j] }
+                            sum += a[i * 16 + k] * right
+                        }
+                        if c[i * 16 + j] != sum { return 9 }
+                    }
+                }
+            }
+        }
+        for k in [1u64, 2u64, 3u64, 4u64, 7u64, 15u64, 16u64, 17u64, 65u64] {
+            let w = [0i8; 1105]
+            let x = [0i8; 1235]
+            let y = [-11i32; 324]
+            for i in 0..(17 * k) { w[i] = ((i * 73 % 256).to_i32() - 128).to_i8() }
+            let plan = gpu.d3d11.prepare_q8(19, 17, k, w[0..(17 * k)], .Gpu) ?? return 10
+            defer { gpu.d3d11.close_q8(move plan) }
+            for run in 0..4 {
+                for i in 0..(19 * k) { x[i] = (((i * 57 + run) % 256).to_i32() - 128).to_i8() }
+                gpu.d3d11.project(mut plan, x[0..(19 * k)], mut y[0..323]) ?? return 11
+                for i in 0..19 {
+                    for j in 0..17 {
+                        let sum = 0i64
+                        for t in 0..k { sum += x[i * k + t].to_i64() * w[j * k + t].to_i64() }
+                        if y[i * 17 + j].to_i64() != sum { return 12 }
+                    }
+                }
+                if y[323] != -11 { return 13 }
+            }
+        }
+        {
+            let x = std.buf.filled<i8>(131071, -128)
+            let y = [0i32; 1]
+            let plan = gpu.d3d11.prepare_q8(1, 1, 131071, x.view_of(), .Gpu) ?? return 14
+            defer { gpu.d3d11.close_q8(move plan) }
+            gpu.d3d11.project(mut plan, x.view_of(), mut y) ?? return 15
+            if y[0] != 2147467264 { return 16 }
         }
         0
     }

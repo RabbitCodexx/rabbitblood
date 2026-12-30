@@ -2,8 +2,13 @@
 Package {
     name: "gpu.d3d11"
     src: "."
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "blas" }]
     ffi: Ffi {
-        symbols: ["rb_d3d11_compute"]
+        symbols: [
+            "rb_d3d11_compute", "rb_d3d11_open_i8", "rb_d3d11_open_f32",
+            "rb_d3d11_step_i8", "rb_d3d11_step_f32", "rb_d3d11_close",
+        ]
         common: Link { c_sources: ["compute.c"] }
         windows: Link { libs: ["d3d11", "d3dcompiler"] }
     }
