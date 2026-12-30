@@ -1,0 +1,92 @@
+/// Two signed INT8 layers. Hidden activation is clamp(ReLU(sum) >> shift, 0, 127).
+/// Both matrices use rows of output channels. Only the final i32 sums leave the device.
+namespace gpu.d3d11
+
+pub linear struct Mlp {
+    priv m: u64
+    priv h: u64
+    priv n: u64
+    priv k: u64
+    priv shift: u32
+    priv first: buf<i8>
+    priv second: buf<i8>
+    priv sums: buf<i32>
+    priv hidden: buf<i8>
+    priv scratch: buf<i32>
+    priv selection: Selection
+}
+
+pub fn prepare_mlp(
+    m: u64, h: u64, n: u64, k: u64, shift: u32, first: [i8], second: [i8], policy: Policy = .Auto,
+) -> Mlp needs { Device } fails { Error } {
+    validate_shape(m, h, k)?
+    validate_shape(m, n, h)?
+    if k > 131071 || h > 131071 || shift > 30 { fail Error.Limit }
+    if first.len() != h * k || second.len() != n * h { fail Error.Shape }
+    let id = 0u64
+    if policy is .Gpu {
+        result(Device.open_mlp(m.to_u32(), h.to_u32(), n.to_u32(), k.to_u32(), shift, first, second, mut id))?
+    }
+    let automatic = policy is .Auto
+    let pending = if automatic && (eligible(m, h, k) || eligible(m, n, h)) { 65u64 } else { 0u64 }
+    let selection = Selection { id, automatic, pending, trials: 0, wins: 0 }
+    let a = std.buf.filled<i8>(if id == 0 { first.len() } else { 0u64 }, 0)
+    let b = std.buf.filled<i8>(if id == 0 { second.len() } else { 0u64 }, 0)
+    a.copy_from_slice(0, first, 0, a.len())
+    b.copy_from_slice(0, second, 0, b.len())
+    let count = if id == 0 { m * h } else { 0u64 }
+    Mlp {
+        m, h, n, k, shift, first: a, second: b, selection,
+        sums: std.buf.filled<i32>(count, 0), hidden: std.buf.filled<i8>(count, 0),
+        scratch: std.buf.new<i32>(),
+    }
+}
+
+pub fn mlp_route(p: Mlp) -> Route { selected(p.selection) }
+
+/// The compiler selects a target entry for the graph as a unit. Measure
+/// both layers together, including transfers, against the exact host path.
+pub fn infer(mut p: Mlp, x: [i8], mut out: [i32]) needs { Device, std.tasks.Tasks } fails { Error } {
+    if x.len() != p.m * p.k || out.len() != p.m * p.n { fail Error.Shape }
+    if p.selection.pending != 0 {
+        p.selection.pending -= 1
+        if p.selection.pending == 0 {
+            let status = Device.auto_mlp(
+                p.m.to_u32(), p.h.to_u32(), p.n.to_u32(), p.k.to_u32(), p.shift,
+                p.first.view_of(), p.second.view_of(), mut p.selection.id,
+            )
+            if status == 0 { p.scratch = std.buf.filled<i32>(out.len(), 0) }
+        }
+    }
+    if mlp_route(p) is .Gpu {
+        let status = Device.step_mlp(p.selection.id, x, mut out)
+        if status == 0 { return }
+        if !p.selection.automatic { result(status)? }
+        retire(mut p.selection)
+    }
+    let start = std.perf.now_ns()
+    cpu_projection(p.m, p.h, p.k, x, p.first.view_of(), mut p.sums.view_of_mut())
+    activate(p.sums.view_of(), p.shift, mut p.hidden.view_of_mut())
+    cpu_projection(p.m, p.n, p.h, p.hidden.view_of(), p.second.view_of(), mut out)
+    if p.selection.id == 0 { return }
+    let middle = std.perf.now_ns()
+    let status = Device.step_mlp(p.selection.id, x, mut p.scratch.view_of_mut())
+    let stop = std.perf.now_ns()
+    let correct = status == 0
+    if correct {
+        let gpu = p.scratch.view_of()
+        for i in 0..out.len() {
+            if out[i] != gpu[i] { correct = false; break }
+        }
+    }
+    observe(mut p.selection, correct, start, middle, stop)
+    if !(mlp_route(p) is .Measuring) { p.scratch = std.buf.new<i32>() }
+}
+
+pub fn close_mlp(move p: Mlp) needs { Device } {
+    let Mlp { selection, .. } = move p
+    retire(mut selection)
+}
+
+/// Drop shared device and shader references. Live plans keep their own references.
+pub fn trim() needs { Device } { Device.trim_cache() }

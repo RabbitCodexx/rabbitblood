@@ -41,6 +41,13 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
 /// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names). Returns `None`
 /// when no rewrite applies (zero allocation on the hot path). // kaizen:allow-compat
 pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+    // Versioned RabbitDM graph ABI. Only the opt-in two-layer INT8 operation
+    // has a resident Windows lowering. The portable entry declines hardware
+    // so its caller executes the exact Blood reference. Never rewrite BLAS
+    // or scalar arithmetic, which carry no device or quantization contract.
+    if t is .X86_64Windows && symbol == "rb_auto_mlp_i8_v1" {
+        return .Some("rb_d3d11_mlp_i8_v1")
+    }
     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
         return Option.Some("__errno")
     }

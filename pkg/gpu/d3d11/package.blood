@@ -8,6 +8,7 @@ Package {
         symbols: [
             "rb_d3d11_compute", "rb_d3d11_open_i8", "rb_d3d11_open_f32",
             "rb_d3d11_step_i8", "rb_d3d11_step_f32", "rb_d3d11_close",
+            "rb_auto_mlp_i8_v1", "rb_d3d11_mlp_i8_v1", "rb_d3d11_infer_i8", "rb_d3d11_trim",
         ]
         common: Link { c_sources: ["compute.c"] }
         windows: Link { libs: ["d3d11", "d3dcompiler"] }

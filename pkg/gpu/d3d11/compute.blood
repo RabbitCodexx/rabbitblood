@@ -19,6 +19,14 @@ pub extern service Device {
     priv fn step_i8(id: u64, x: [i8], mut out: [i32]) -> i32 = "rb_d3d11_step_i8"
     priv fn step_f32(id: u64, x: [f32], mut out: [f32]) -> i32 = "rb_d3d11_step_f32"
     priv fn release(id: u64) = "rb_d3d11_close"
+    priv fn auto_mlp(
+        m: u32, h: u32, n: u32, k: u32, shift: u32, a: [i8], b: [i8], mut id: u64,
+    ) -> i32 = "rb_auto_mlp_i8_v1"
+    priv fn open_mlp(
+        m: u32, h: u32, n: u32, k: u32, shift: u32, a: [i8], b: [i8], mut id: u64,
+    ) -> i32 = "rb_d3d11_mlp_i8_v1"
+    priv fn step_mlp(id: u64, x: [i8], mut out: [i32]) -> i32 = "rb_d3d11_infer_i8"
+    priv fn trim_cache() = "rb_d3d11_trim"
     priv fn run(
         op: u32, rows: u32, cols: u32, inner: u32, scale: f32,
         a: [f32], b: [f32], mut out: [f32],

@@ -35,3 +35,10 @@ priv fn cpu_projection(m: u64, n: u64, k: u64, x: [i8], w: [i8], mut out: [i32])
         cpu_rows(n, k, x[(first * k)..((first + count) * k)], w, mut chunk)
     })
 }
+
+priv fn activate(sums: [i32], shift: u32, mut hidden: [i8]) {
+    for i in 0..sums.len() {
+        let scaled = std.num.max(0i32, sums[i]) >> shift.to_i32()
+        hidden[i] = std.num.min(127i32, scaled).to_i8()
+    }
+}

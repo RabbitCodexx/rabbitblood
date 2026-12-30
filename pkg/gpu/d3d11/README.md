@@ -80,6 +80,68 @@ CPU-identical FP32 is required. Setup can dominate even dozens of calls,
 and selection does not track later changes in system load.
 
 
+## Two-layer inference without CUDA
+
+`prepare_mlp(m, h, n, k, shift, first, second)` describes one fixed-shape
+INT8 network. Use the same workspace, FFI opt-in and providers as above.
+
+```blood
+let first = [2i8, -1i8, -4i8, 5i8, 127i8, 127i8]
+let second = [2i8, 1i8, -1i8]
+let net = gpu.d3d11.prepare_mlp(1, 3, 1, 2, 1, first, second) ?? return 1
+defer { gpu.d3d11.close_mlp(move net) }
+let scores = [0i32; 1]
+gpu.d3d11.infer(mut net, [3i8, 1i8], mut scores) ?? return 2
+if scores[0] != -123 { return 3 }
+```
+
+For M × K inputs, provide H × K then N × H signed byte weights. Each
+projection uses an INT32 accumulator. The hidden activation clamps negative
+sums to zero, shifts right by 0–30 bits, then saturates at 127. The last
+layer returns M × N INT32 scores. Both K and H must fit the signed
+accumulation bound. This operation has no bias or arbitrary model loader.
+
+RabbitBlood's Windows x64 LLVM backend maps the versioned automatic graph
+entry to the Direct3D implementation. The portable entry declines GPU
+execution and leaves the CPU reference in control. This lowering requires
+the opt-in package and applies to this operation only. If either layer
+meets the size thresholds, the automatic policy measures the entire
+network on calls 65–68. Inspect `mlp_route(net)` or pass a final `.Cpu`
+or `.Gpu` argument to force a route. The tiny example stays on CPU.
+
+On GPU the first dispatch applies the activation and packs four hidden
+bytes per word. The second reads that same buffer after its writable
+binding is removed. Only input and final scores cross the host boundary
+per inference. Device weights are uploaded once per plan. This uses
+the Windows D3D11 runtime and installed hardware driver, without the
+CUDA Toolkit, cuBLAS or a CUDA runtime dependency.
+
+### Windows x64 measurements
+
+On an NVIDIA GeForce RTX 4070 SUPER a 64 → 1,024 → 10 classifier scored
+1,758 of 1,797 held-out [UCI handwritten digits](https://archive.ics.uci.edu/dataset/80/optical%2Brecognition%2Bof%2Bhandwritten%2B)
+correctly. A fixed seed generated signed first-layer weights. The second
+layer was fitted by ridge regression on the training split and quantized
+to INT8. CPU and GPU scores agreed exactly with an independent INT64
+reference. The same classifier with floating-point output weights
+got the same number correct. This result is specific to the tested model.
+
+| Path | Warm batch | Whole process, 384 batches |
+|---|---:|---:|
+| [Upstream Blood](https://github.com/anomalyco/blood/tree/c816a996a088017dea12f3ccbfe1c4534d9037bd) running the same CPU reference | 2.322 ms | 931 ms |
+| RabbitBlood CPU | 1.751 ms | 681 ms |
+| Two GPU projections with host activation | 1.170 ms | 712 ms |
+| GPU with resident activation | 0.142 ms | 336 ms |
+| Automatic | 0.154 ms | 451 ms |
+
+Medians from six rotated process runs per mode after a discarded round,
+release optimization level 3 with four workers. Warm timing excludes
+the first 68 calls and includes transfers. Process timing includes data
+loading, checksums, setup and shutdown. The machine was shared. For a
+single digit CPU took 0.003 ms versus 0.047 ms on GPU. Auto chose CPU.
+These figures measure this network and implementation, not general
+language speed or LLM throughput.
+
 ## Run the hardware check
 
 Use a Windows x64 native tools shell with Blood, Clang, LLD and the Windows SDK. From the workspace root, run the following commands with a new output directory.
@@ -90,6 +152,6 @@ Use a Windows x64 native tools shell with Blood, Clang, LLD and the Windows SDK.
 $LASTEXITCODE
 ```
 
-The script links the C runtime statically. The executable needs Windows, a working graphics driver and hardware supporting [DirectCompute shader model 5](https://learn.microsoft.com/en-us/windows/win32/direct3d11/direct3d-11-advanced-stages-compute-shader). It uses the OS shader compiler and Direct3D runtime. There is no vendor SDK, CUDA, separate shader file or software rendering fallback. Exit zero verifies 51 hardware dispatches. The smoke program covers five vector lengths, five matrix shapes, four products with a captured right operand, 36 signed projections across nine tail sizes and the maximum signed accumulation length. It checks all output values and guards the variable-length outputs with sentinels.
+The script links the C runtime statically. The executable needs Windows, a working graphics driver and hardware supporting [DirectCompute shader model 5](https://learn.microsoft.com/en-us/windows/win32/direct3d11/direct3d-11-advanced-stages-compute-shader). It uses the OS shader compiler and Direct3D runtime. There is no vendor SDK, CUDA, separate shader file or software rendering fallback. Exit zero verifies 55 hardware dispatches. The smoke program covers five vector lengths, five matrix shapes, four products with a captured right operand, 36 signed projections across nine tail sizes the maximum signed accumulation length and two two-layer inferences across a cache trim. It checks all output values and guards the variable-length outputs with sentinels.
 
-The regular `blood build gpu.d3d11.smoke.main --release` path uses the normal Windows runtime linkage. One-shot operations open a private hardware device on the default adapter per call. Prepared operations reuse it until the plan closes or falls back.
+The regular `blood build gpu.d3d11.smoke.main --release` path uses the normal Windows runtime linkage. One-shot and prepared operations share one hardware device on the default adapter and cache up to four shaders. Native submissions are serialized. Closing a plan releases its own buffers. Call `gpu.d3d11.trim()` to drop cached references when idle. Live plans retain the references they need. Initial driver startup can take hundreds of milliseconds.
