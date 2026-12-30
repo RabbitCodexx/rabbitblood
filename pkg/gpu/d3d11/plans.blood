@@ -33,6 +33,27 @@ priv fn selected(s: Selection) -> Route {
     if s.automatic && s.trials < 4 { .Measuring } else { .Gpu }
 }
 
+/// Start one asynchronous device check. False means callers can keep
+/// computing on CPU while the driver opens. No application data is queued.
+pub fn prewarm() -> bool needs { Device } fails { Error } {
+    let status = Device.prime()
+    if status == 7 { return false }
+    result(status)?
+    true
+}
+
+priv fn ready_to_measure(mut s: Selection) -> bool needs { Device } {
+    if s.pending == 0 { return false }
+    if s.pending > 1 {
+        s.pending -= 1
+        return false
+    }
+    let status = Device.prime()
+    if status == 7 { return false }
+    s.pending = 0
+    status == 0
+}
+
 priv fn retire(mut s: Selection) needs { Device } {
     if s.id != 0 { Device.release(s.id) }
     s.id = 0
@@ -88,12 +109,9 @@ pub fn route(p: Projection) -> Route { selected(p.selection) }
 /// During calibration return the CPU answer and compare every GPU element.
 pub fn project(mut p: Projection, x: [i8], mut out: [i32]) needs { Device, std.tasks.Tasks } fails { Error } {
     if x.len() != p.m * p.k || out.len() != p.m * p.n { fail Error.Shape }
-    if p.selection.pending != 0 {
-        p.selection.pending -= 1
-        if p.selection.pending == 0 {
-            let status = Device.open_i8(p.m.to_u32(), p.n.to_u32(), p.k.to_u32(), p.weights.view_of(), mut p.selection.id)
-            if status == 0 { p.scratch = std.buf.filled<i32>(out.len(), 0) }
-        }
+    if ready_to_measure(mut p.selection) {
+        let status = Device.open_i8(p.m.to_u32(), p.n.to_u32(), p.k.to_u32(), p.weights.view_of(), mut p.selection.id)
+        if status == 0 { p.scratch = std.buf.filled<i32>(out.len(), 0) }
     }
     if route(p) is .Gpu {
         let status = Device.step_i8(p.selection.id, x, mut out)
@@ -159,12 +177,9 @@ pub fn product_route(p: Product) -> Route { selected(p.selection) }
 /// During calibration return the CPU answer and compare every GPU element.
 pub fn multiply(mut p: Product, x: [f32], mut out: [f32]) needs { Device, std.tasks.Tasks } fails { Error } {
     if x.len() != p.m * p.k || out.len() != p.m * p.n { fail Error.Shape }
-    if p.selection.pending != 0 {
-        p.selection.pending -= 1
-        if p.selection.pending == 0 {
-            let status = Device.open_f32(p.m.to_u32(), p.n.to_u32(), p.k.to_u32(), p.weights.view_of(), mut p.selection.id)
-            if status == 0 { p.scratch = std.buf.filled<f32>(out.len(), 0.0f32) }
-        }
+    if ready_to_measure(mut p.selection) {
+        let status = Device.open_f32(p.m.to_u32(), p.n.to_u32(), p.k.to_u32(), p.weights.view_of(), mut p.selection.id)
+        if status == 0 { p.scratch = std.buf.filled<f32>(out.len(), 0.0f32) }
     }
     if product_route(p) is .Gpu {
         let status = Device.step_f32(p.selection.id, x, mut out)

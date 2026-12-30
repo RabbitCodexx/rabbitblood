@@ -93,6 +93,16 @@ pub fn main() -> u8 {
             gpu.d3d11.infer(mut p, [-3i8, 1i8], mut y[0..1]) ?? return 20
             if y[0] != 8 || y[1] != 77 { return 21 }
         }
+        {
+            let dims = [2u32, 1u32, 1u32, 1u32]
+            let weights = [2i8, -1i8, 3i8, -4i8]
+            let bias = [3i32, -2i32, 1i32]
+            let p = gpu.d3d11.prepare_dense(2, dims, [1u32, 1u32], weights, bias, .Gpu) ?? return 22
+            defer { gpu.d3d11.close_dense(move p) }
+            let y = [77i32; 3]
+            gpu.d3d11.predict(mut p, [3i8, 1i8, -3i8, 1i8], mut y[0..2]) ?? return 23
+            if y[0] != -19 || y[1] != 1 || y[2] != 77 { return 24 }
+        }
         0
     }
 }

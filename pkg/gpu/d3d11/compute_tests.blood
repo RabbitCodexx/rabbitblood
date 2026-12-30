@@ -1,5 +1,60 @@
 namespace gpu.d3d11
 
+test "dense graphs validate each layer and the bias headroom before allocation" {
+    let w = [1i8; 6]
+    let bias = [0i32; 3]
+    assert (try checked_width(1, [2u32], [], w, bias)) is .Err(.Shape)
+    assert (try checked_width(1, [2u32, 2u32, 1u32], [], w, bias)) is .Err(.Shape)
+    assert (try checked_width(1, [2u32, 2u32, 1u32], [31u32], w, bias)) is .Err(.Limit)
+    assert (try checked_width(1, [2u32, 3u32], [], w[0..5], bias)) is .Err(.Shape)
+    assert (try checked_width(1, [2u32, 3u32], [], w, bias[0..2])) is .Err(.Shape)
+    assert (try checked_width(1, [1u32; 10], [0u32; 8], w, bias)) is .Err(.Shape)
+    assert (try checked_width(4096, [256u32, 512u32, 1u32], [1u32], w, bias)) is .Err(.Limit)
+    bias[2] = 2147450879
+    assert checked_width(1, [2u32, 2u32, 1u32], [30u32], w, bias)? == 2
+    bias[2] += 1
+    assert (try checked_width(1, [2u32, 2u32, 1u32], [30u32], w, bias)) is .Err(.Limit)
+    bias[2] = -2147450880
+    assert (try checked_width(1, [2u32, 2u32, 1u32], [0u32], w, bias)) is .Err(.Limit)
+}
+
+test "dense prediction snapshots weights, shifts and biases and checks both slices" {
+    provide { Device, std.tasks.PoolTasks } {
+        let dims = [2u32, 1u32, 1u32, 1u32]
+        let shifts = [1u32, 1u32]
+        let weights = [2i8, -1i8, 3i8, -4i8]
+        let bias = [3i32, -2i32, 1i32]
+        let plan = prepare_dense(2, dims, shifts, weights, bias)?
+        defer { close_dense(move plan) }
+        dims[0] = 0
+        shifts[1] = 0
+        weights[0] = 0
+        bias[0] = 0
+        let x = [3i8, 1i8, -3i8, 1i8]
+        let y = [77i32; 2]
+        assert dense_route(plan) is .Cpu
+        assert (try predict(mut plan, x[0..3], mut y)) is .Err(.Shape)
+        assert (try predict(mut plan, x, mut y[0..1])) is .Err(.Shape)
+        assert y[0] == 77 && y[1] == 77
+        predict(mut plan, x, mut y)?
+        assert y[0] == -19 && y[1] == 1
+    }
+}
+
+test "single affine and deepest graph support channel bias without wrapping" {
+    provide { Device, std.tasks.PoolTasks } {
+        let single = prepare_dense(1, [1u32, 1u32], [], [-128i8], [2147467263i32], .Cpu)?
+        defer { close_dense(move single) }
+        let y = [0i32; 1]
+        predict(mut single, [-128i8], mut y)?
+        assert y[0] == 2147483647
+        let deep = prepare_dense(1, [1u32; 9], [0u32; 7], [1i8; 8], [1i32; 8], .Cpu)?
+        defer { close_dense(move deep) }
+        predict(mut deep, [1i8], mut y)?
+        assert y[0] == 9
+    }
+}
+
 test "fixed point activation uses ReLU then shift then saturation" {
     let y = [0i8; 7]
     activate([-2147467264i32, -1i32, 0i32, 3i32, 253i32, 254i32, 2147467264i32], 1, mut y)

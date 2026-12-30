@@ -911,7 +911,12 @@ test "target_c_symbol_alias rewrites stat family to INODE64 on x86_64 macOS only
     assert ir_arm.contains("@fstat()")
 }
 
-test "RabbitDM lowers only the versioned automatic INT8 graph on Windows x64" {
+test "RabbitDM lowers only versioned automatic INT8 graphs on Windows x64" {
+    assert target_c_symbol_alias(.X86_64Windows, "rb_auto_dense_i8_v1") == .Some("rb_d3d11_dense_i8_v1")
+    assert target_c_symbol_alias(.X86_64Windows, "rb_auto_dense_i8_v2") is .None
+    assert target_c_symbol_alias(.X86_64Windows, "rb_d3d11_dense_i8_v1") is .None
+    assert target_c_symbol_alias(.Aarch64Windows, "rb_auto_dense_i8_v1") is .None
+    assert target_c_symbol_alias(.X86_64Linux, "rb_auto_dense_i8_v1") is .None
     assert target_c_symbol_alias(.X86_64Windows, "rb_auto_mlp_i8_v1") == .Some("rb_d3d11_mlp_i8_v1")
     assert target_c_symbol_alias(.X86_64Windows, "rb_auto_mlp_i8_v2") is .None
     assert target_c_symbol_alias(.X86_64Windows, "rb_d3d11_mlp_i8_v1") is .None

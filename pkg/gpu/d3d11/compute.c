@@ -57,7 +57,7 @@ static HRESULT buffer(ID3D11Device *device, UINT bytes, UINT bind,
 // The operands are signed bytes, packed in groups of four with zero padding.
 // Shader Model 5 has integer arithmetic but no vendor-specific DP4A dependency.
 static const char quantized[] =
-    "cbuffer Shape : register(b0) { uint rows; uint cols; uint groups; float shift; };"
+    "cbuffer Shape : register(b0) { uint rows; uint cols; uint groups; float shift; uint biased; };"
     "StructuredBuffer<uint> x : register(t0);"
     "StructuredBuffer<uint> w : register(t1);"
     "RWStructuredBuffer<int> dst : register(u0);"
@@ -69,7 +69,9 @@ static const char quantized[] =
     "    int4 b = unpack4(w[p * cols + id.x]);"
     "    total += a * b;"
     "  }"
-    "  return total.x + total.y + total.z + total.w;"
+    "  int sum = total.x + total.y + total.z + total.w;"
+    "  if (biased) sum += asint(w[groups * cols + id.x]);"
+    "  return sum;"
     "}"
     "[numthreads(16,16,1)] void project(uint3 id : SV_DispatchThreadID) {"
     "  if (id.x < cols && id.y < rows) dst[id.y * cols + id.x] = projection(id.xy);"
@@ -94,7 +96,12 @@ static ID3D11Device *shared_device;
 static ID3D11DeviceContext *shared_ctx;
 static ID3D11ComputeShader *shaders[4];
 
+// Access only under gate. A cold probe never waits for a busy context.
+enum { COLD, QUEUED, READY, FAILED_PROBE };
+static int probe_state;
+
 static void trim_cache(void) {
+    probe_state = COLD;
     for (unsigned i = 0; i < 4; ++i) { DROP(shaders[i]); shaders[i] = NULL; }
     DROP(shared_ctx);
     DROP(shared_device);
@@ -111,7 +118,7 @@ typedef struct Plan {
     ID3D11ShaderResourceView *views[2];
     ID3D11UnorderedAccessView *uav;
     uint8_t *padded;
-    UINT op, m, n, k;
+    UINT op, m, n, k, contract;
     uint64_t id;
 } Plan;
 
@@ -132,18 +139,19 @@ static void release_plan(Plan *p) {
     memset(p, 0, sizeof(*p));
 }
 
-static int prepare(Plan *p, UINT op, UINT m, UINT n, UINT k, float scale, const void *b, ID3D11Buffer *previous) {
+static int prepare(Plan *p, UINT op, UINT m, UINT n, UINT k, float scale, const void *b, ID3D11Buffer *previous, const int32_t *bias) {
     const UINT groups = (k + 3) / 4;
     const UINT width = op >= 2 ? groups : (op == 0 ? n : k);
     const UINT bytes = m * (op == 3 ? (n + 3) / 4 : n) * 4;
-    const UINT weight_bytes = (op >= 2 ? groups : k) * n * 4;
+    const UINT weight_bytes = ((op >= 2 ? groups : k) + (bias != NULL)) * n * 4;
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     ID3DBlob *code = NULL;
-    const struct { UINT rows, cols, inner; float scale; } params = {m, n, width, scale};
+    const struct { UINT rows, cols, inner; float scale; UINT biased, pad[3]; } params =
+        {m, n, width, scale, bias != NULL, {0}};
     const char *entries[] = {"axpy", "product", "project", "activate"};
     uint8_t *packed = NULL;
     int status = 3;
-    p->op = op; p->m = m; p->n = n; p->k = k;
+    p->contract = p->op = op; p->m = m; p->n = n; p->k = k;
     if (shared_device && FAILED(ID3D11Device_GetDeviceRemovedReason(shared_device))) {
         trim_cache();
         if (previous) goto cleanup;
@@ -183,6 +191,8 @@ static int prepare(Plan *p, UINT op, UINT m, UINT n, UINT k, float scale, const 
                        left < 4 ? left : 4);
             }
         }
+        // An extra channel row stores signed biases. No extra shader view or upload.
+        if (bias) memcpy(packed + groups * n * 4, bias, n * 4);
         b = packed;
     }
     CHECK(buffer(p->device, sizeof(params), D3D11_BIND_CONSTANT_BUFFER, &params, &p->constants));
@@ -237,7 +247,7 @@ static int execute(Plan *p, const void *x, void *out) {
     }
     ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)p->input, 0, NULL, x, 0, 0);
     dispatch(p);
-    if (p->tail) { p = p->tail; dispatch(p); }
+    while (p->tail) { p = p->tail; dispatch(p); }
     ID3D11DeviceContext_ClearState(ctx);
     ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)p->readback, (ID3D11Resource *)p->output);
     if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)p->readback, 0,
@@ -245,6 +255,7 @@ static int execute(Plan *p, const void *x, void *out) {
     int status = 6;
     if (mapped.pData && SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(p->device))) {
         memcpy(out, mapped.pData, p->m * p->n * 4);
+        if (p->device == shared_device) probe_state = READY;
         status = 0;
     }
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)p->readback, 0);
@@ -278,7 +289,7 @@ int32_t rb_d3d11_compute(uint32_t op, uint32_t m, uint32_t n, uint32_t k, float 
 #ifdef _WIN32
     Plan p = {0};
     AcquireSRWLockExclusive(&gate);
-    int status = prepare(&p, op, m, n, k, scale, b, NULL);
+    int status = prepare(&p, op, m, n, k, scale, b, NULL, NULL);
     if (!status) status = execute(&p, a, out);
     release_plan(&p);
     ReleaseSRWLockExclusive(&gate);
@@ -298,7 +309,7 @@ static int create(uint32_t op, uint32_t m, uint32_t n, uint32_t k, const void *b
     AcquireSRWLockExclusive(&gate);
     for (unsigned i = 0; i < PLAN_COUNT && sequence < UINT64_MAX; ++i) {
         if (plans[i].id) continue;
-        status = prepare(&plans[i], op, m, n, k, 1, b, NULL);
+        status = prepare(&plans[i], op, m, n, k, 1, b, NULL, NULL);
         if (!status) *id = plans[i].id = ++sequence;
         break;
     }
@@ -317,7 +328,9 @@ static int forward(uint32_t op, uint64_t id, const void *x, uint64_t nx, void *o
     for (unsigned i = 0; i < PLAN_COUNT; ++i) {
         Plan *p = &plans[i];
         if (p->id != id) continue;
-        if (p->op != op || nx != (uint64_t)p->m*p->k || no != (uint64_t)p->m*(p->tail ? p->tail->n : p->n)) status = 1;
+        Plan *last = p;
+        while (last->tail) last = last->tail;
+        if (p->contract != op || nx != (uint64_t)p->m*p->k || no != (uint64_t)p->m*last->n) status = 1;
         else status = execute(p, x, out);
         break;
     }
@@ -374,10 +387,10 @@ int32_t rb_d3d11_mlp_i8_v1(MLP_ARGS) {
     for (unsigned i = 0; i < PLAN_COUNT && sequence < UINT64_MAX; ++i) {
         Plan *p = &plans[i];
         if (p->id) continue;
-        status = prepare(p, 3, m, h, k, (float)shift, a, NULL);
+        status = prepare(p, 3, m, h, k, (float)shift, a, NULL, NULL);
         if (status) break;
         p->tail = (Plan *)calloc(1, sizeof(Plan));
-        status = p->tail ? prepare(p->tail, 2, m, n, h, 0, b, p->output) : 5;
+        status = p->tail ? prepare(p->tail, 2, m, n, h, 0, b, p->output, NULL) : 5;
         if (status) release_plan(p);
         else *id = p->id = ++sequence;
         break;
@@ -400,4 +413,121 @@ void rb_d3d11_trim(void) {
     trim_cache();
     ReleaseSRWLockExclusive(&gate);
 #endif
+}
+
+// The worker uses a private one-element fixture, never an application buffer.
+// Pin a hosting DLL while the worker can execute its code. The executable
+// itself lives until process exit. Only one start can be pending at a time.
+#ifdef _WIN32
+static DWORD WINAPI prime_device(void *owner) {
+    AcquireSRWLockExclusive(&gate);
+    if (probe_state == QUEUED) {
+        Plan p = {0};
+        int8_t x = -7;
+        int32_t y = 0;
+        // Prime the activation and final projection together. The first
+        // activation can otherwise compile on the first measured request.
+        int status = prepare(&p, 3, 1, 1, 1, 0, &x, NULL, NULL);
+        if (!status) {
+            p.tail = (Plan *)calloc(1, sizeof(Plan));
+            status = p.tail ? prepare(p.tail, 2, 1, 1, 1, 0, &x, p.output, NULL) : 5;
+        }
+        if (!status) status = execute(&p, &x, &y);
+        release_plan(&p);
+        probe_state = (!status && y == -343) ? READY : FAILED_PROBE;
+    }
+    ReleaseSRWLockExclusive(&gate);
+    if (owner) FreeLibraryAndExitThread((HMODULE)owner, 0);
+    return 0;
+}
+#endif
+
+// 0 ready, 7 pending, other codes mean the caller stays on CPU.
+int32_t rb_d3d11_prime(void) {
+#ifdef _WIN32
+    if (!TryAcquireSRWLockExclusive(&gate)) return 7;
+    if (probe_state == COLD) {
+        HMODULE owner = NULL;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                               (LPCWSTR)&prime_device, &owner)) {
+            if (owner == GetModuleHandleW(NULL)) owner = NULL;
+            probe_state = QUEUED;
+            HANDLE worker = CreateThread(NULL, 0, prime_device, owner, 0, NULL);
+            if (worker) CloseHandle(worker);
+            else {
+                if (owner) FreeLibrary(owner);
+                probe_state = FAILED_PROBE;
+            }
+        } else probe_state = FAILED_PROBE;
+    }
+    int status = (probe_state == READY) ? 0 : (probe_state == QUEUED ? 7 : 3);
+    ReleaseSRWLockExclusive(&gate);
+    return status;
+#else
+    return 3;
+#endif
+}
+
+#define DENSE_ARGS uint32_t m, const uint32_t *dims, uint64_t nd, \
+                   const uint32_t *shifts, uint64_t ns, const int8_t *w, uint64_t nw, \
+                   const int32_t *bias, uint64_t nb, uint64_t *id
+
+int32_t rb_auto_dense_i8_v1(DENSE_ARGS) {
+    (void)m; (void)dims; (void)nd; (void)shifts; (void)ns;
+    (void)w; (void)nw; (void)bias; (void)nb; (void)id;
+    return 3;
+}
+
+int32_t rb_d3d11_dense_i8_v1(DENSE_ARGS) {
+    if (!dims || !w || !bias || !id || nd < 2 || nd > 9 || ns != nd-2 || (ns && !shifts)) return 1;
+    uint64_t weights = 0, channels = 0;
+    for (uint64_t j = 0; j+1 < nd; ++j) {
+        uint32_t k = dims[j], n = dims[j+1];
+        if (!valid(m,n,k) || k > 131071 || (j < ns && shifts[j] > 30)) return 2;
+        weights += (uint64_t)n*k;
+        channels += n;
+        if (weights > 16777216 || m*weights > 536870912 || channels > 1048560) return 2;
+    }
+    if (weights != nw || channels != nb) return 1;
+    uint64_t offset = 0;
+    for (uint64_t j = 0; j+1 < nd; ++j) {
+        int32_t limit = INT32_MAX - (int32_t)dims[j] * 16384;
+        for (uint32_t i = 0; i < dims[j+1]; ++i) {
+            int32_t v = bias[offset++];
+            if (v < -limit || v > limit) return 2;
+        }
+    }
+#ifdef _WIN32
+    int status = 5;
+    AcquireSRWLockExclusive(&gate);
+    for (unsigned i = 0; i < PLAN_COUNT && sequence < UINT64_MAX; ++i) {
+        Plan *head = &plans[i], *p = head;
+        if (p->id) continue;
+        ID3D11Buffer *previous = NULL;
+        for (uint64_t j = 0; j+1 < nd; ++j) {
+            UINT k = dims[j], n = dims[j+1];
+            status = prepare(p, j < ns ? 3 : 2, m, n, k, j < ns ? (float)shifts[j] : 0,
+                             w, previous, bias);
+            if (status || j == ns) break;
+            previous = p->output;
+            p->tail = (Plan *)calloc(1, sizeof(Plan));
+            if (!p->tail) { status = 5; break; }
+            p = p->tail;
+            w += n*k;
+            bias += n;
+        }
+        if (status) release_plan(head);
+        else { head->contract = 4; *id = head->id = ++sequence; }
+        break;
+    }
+    ReleaseSRWLockExclusive(&gate);
+    return status;
+#else
+    return 3;
+#endif
+}
+#undef DENSE_ARGS
+
+int32_t rb_d3d11_run_dense(uint64_t id, const int8_t *x, uint64_t nx, int32_t *y, uint64_t ny) {
+    return forward(4, id, x, nx, y, ny);
 }

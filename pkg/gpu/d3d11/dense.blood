@@ -1,0 +1,118 @@
+/// One to eight packed row-major signed affine layers. Each hidden layer
+/// stores a saturated ReLU after a zero-fill right shift. Final scores are i32.
+namespace gpu.d3d11
+
+pub linear struct Dense {
+    priv batch: u64
+    priv dims: buf<u32>
+    priv shifts: buf<u32>
+    priv weights: buf<i8>
+    priv bias: buf<i32>
+    priv sums: buf<i32>
+    priv a: buf<i8>
+    priv b: buf<i8>
+    priv scratch: buf<i32>
+    priv selection: Selection
+}
+
+priv fn checked_width(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32],
+) -> u64 fails { Error } {
+    if dims.len() < 2 || dims.len() > 9 || shifts.len() != dims.len() - 2 { fail Error.Shape }
+    let total = 0u64
+    let channels = 0u64
+    let width = 0u64
+    for j in 0..(dims.len() - 1) {
+        let k = dims[j].to_u64()
+        let n = dims[j + 1].to_u64()
+        validate_shape(m, n, k)?
+        if k > 131071 || (j < shifts.len() && shifts[j] > 30) { fail Error.Limit }
+        total += n * k
+        channels += n
+        if total > 16777216 || m * total > 536870912 || channels > 1048560 { fail Error.Limit }
+        width = std.num.max(width, n)
+    }
+    if total != weights.len() || channels != bias.len() { fail Error.Shape }
+    // Every partial sum, including the final bias addition, must fit i32.
+    let at = 0u64
+    for j in 0..(dims.len() - 1) {
+        let limit = 2147483647i32 - dims[j].to_i32() * 16384
+        for i in 0..dims[j + 1].to_u64() {
+            let value = bias[at + i]
+            if value < -limit || value > limit { fail Error.Limit }
+        }
+        at += dims[j + 1].to_u64()
+    }
+    width
+}
+
+pub fn prepare_dense(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32], policy: Policy = .Auto,
+) -> Dense needs { Device } fails { Error } {
+    let width = checked_width(m, dims, shifts, weights, bias)?
+    let automatic = policy is .Auto
+    let id = 0u64
+    if policy is .Gpu { result(Device.open_dense(m.to_u32(), dims, shifts, weights, bias, mut id))? }
+    let shape = std.buf.filled<u32>(dims.len(), 0)
+    shape.copy_from_slice(0, dims, 0, dims.len())
+    let scales = std.buf.filled<u32>(shifts.len(), 0)
+    scales.copy_from_slice(0, shifts, 0, shifts.len())
+    let w = std.buf.filled<i8>(if id == 0 { weights.len() } else { 0u64 }, 0)
+    let offsets = std.buf.filled<i32>(if id == 0 { bias.len() } else { 0u64 }, 0)
+    w.copy_from_slice(0, weights, 0, w.len())
+    offsets.copy_from_slice(0, bias, 0, offsets.len())
+    let count = if id == 0 { m * width } else { 0u64 }
+    let pending = if automatic && m * width >= 4096 && m * weights.len() >= 33554432 { 8u64 } else { 0u64 }
+    let selection = Selection { id, automatic, pending, trials: 0, wins: 0 }
+    Dense {
+        batch: m, dims: shape, shifts: scales, weights: w, bias: offsets, selection,
+        sums: std.buf.filled<i32>(count, 0),
+        a: std.buf.filled<i8>(if shifts.len() > 0 { count } else { 0u64 }, 0),
+        b: std.buf.filled<i8>(if shifts.len() > 1 { count } else { 0u64 }, 0),
+        scratch: std.buf.new<i32>(),
+    }
+}
+
+pub fn dense_route(p: Dense) -> Route { selected(p.selection) }
+
+pub fn predict(mut p: Dense, x: [i8], mut out: [i32]) needs { Device, std.tasks.Tasks } fails { Error } {
+    let dims = p.dims.view_of()
+    if x.len() != p.batch * dims[0].to_u64() || out.len() != p.batch * dims[dims.len() - 1].to_u64() {
+        fail Error.Shape
+    }
+    if ready_to_measure(mut p.selection) {
+        let status = Device.auto_dense(
+            p.batch.to_u32(), dims, p.shifts.view_of(), p.weights.view_of(), p.bias.view_of(), mut p.selection.id,
+        )
+        if status == 0 { p.scratch = std.buf.filled<i32>(out.len(), 0) }
+    }
+    if dense_route(p) is .Gpu {
+        let status = Device.step_dense(p.selection.id, x, mut out)
+        if status == 0 { return }
+        if !p.selection.automatic { result(status)? }
+        retire(mut p.selection)
+    }
+    let start = std.perf.now_ns()
+    dense_cpu(
+        p.batch, dims, p.shifts.view_of(), p.weights.view_of(), p.bias.view_of(), x,
+        mut p.sums.view_of_mut(), mut p.a.view_of_mut(), mut p.b.view_of_mut(), mut out,
+    )
+    if p.selection.id == 0 { return }
+    let middle = std.perf.now_ns()
+    let status = Device.step_dense(p.selection.id, x, mut p.scratch.view_of_mut())
+    let stop = std.perf.now_ns()
+    let correct = status == 0
+    if correct {
+        let gpu = p.scratch.view_of()
+        for i in 0..out.len() {
+            if out[i] != gpu[i] { correct = false; break }
+        }
+    }
+    observe(mut p.selection, correct, start, middle, stop)
+    if !(dense_route(p) is .Measuring) { p.scratch = std.buf.new<i32>() }
+}
+
+pub fn close_dense(move p: Dense) needs { Device } {
+    let Dense { selection, .. } = move p
+    retire(mut selection)
+}

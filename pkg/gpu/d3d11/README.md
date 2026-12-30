@@ -70,8 +70,9 @@ pub fn main() -> u8 {
 
 Automatic mode keeps small products on CPU, including the example above.
 For at least 4,096 output elements and 33,554,432 multiply-adds, calls 1–64
-run on CPU. Call 65 opens the hardware device. Calls 65–68 return CPU results
-and compare every GPU output, bitwise for FP32. Two of the three warmed
+run on CPU for single projections and products. Call 65 starts a background
+probe. When ready, the next four calls return CPU results and compare every
+GPU output, bitwise for FP32. Two of the three warmed
 dispatches must save over 12.5% including transfers. A mismatch, unusable
 timing or hardware failure selects CPU. Subsequent GPU errors retry on CPU
 within the same call. Successful later dispatches skip the comparison.
@@ -104,9 +105,9 @@ accumulation bound. This operation has no bias or arbitrary model loader.
 RabbitBlood's Windows x64 LLVM backend maps the versioned automatic graph
 entry to the Direct3D implementation. The portable entry declines GPU
 execution and leaves the CPU reference in control. This lowering requires
-the opt-in package and applies to this operation only. If either layer
-meets the size thresholds, the automatic policy measures the entire
-network on calls 65–68. Inspect `mlp_route(net)` or pass a final `.Cpu`
+the opt-in package. If either layer meets the size thresholds, the
+automatic policy starts probing on call 8 and measures the whole network
+once ready. Inspect `mlp_route(net)` or pass a final `.Cpu`
 or `.Gpu` argument to force a route. The tiny example stays on CPU.
 
 On GPU the first dispatch applies the activation and packs four hidden
@@ -116,7 +117,72 @@ per inference. Device weights are uploaded once per plan. This uses
 the Windows D3D11 runtime and installed hardware driver, without the
 CUDA Toolkit, cuBLAS or a CUDA runtime dependency.
 
-### Windows x64 measurements
+## Biased dense inference on Windows x64
+
+Use `prepare_dense` for one to eight affine layers. Provide the widths
+including the input, one right shift per hidden layer, all signed INT8
+weight rows in layer order, and one signed INT32 bias per output channel
+in layer order. This fragment uses the same providers as above.
+
+```blood
+let dims = [2u32, 1u32, 1u32, 1u32]
+let w = [2i8, -1i8, 3i8, -4i8]
+let bias = [3i32, -2i32, 1i32]
+let net = gpu.d3d11.prepare_dense(2, dims, [1u32, 1u32], w, bias) ?? return 1
+defer { gpu.d3d11.close_dense(move net) }
+let scores = [0i32; 2]
+gpu.d3d11.predict(mut net, [3i8, 1i8, -3i8, 1i8], mut scores) ?? return 2
+if scores[0] != -19 || scores[1] != 1 { return 3 }
+```
+
+For each layer, add its bias to the dot product. Each hidden layer applies
+ReLU, shifts right by 0–30 bits and saturates at 127. The last layer returns
+signed INT32 scores without activation. Each hidden buffer stays on the
+device and is rebound for the next shader. Both implementations require
+`abs(bias) <= 2147483647 - 16384 * input_width`. A plan accepts at most
+16,777,216 weights, 1,048,560 total channels and 536,870,912 multiply-adds
+per batch. These limits also apply when forcing CPU.
+
+The automatic compiler lowering selects the native graph entry on Windows
+x64. It requires this package and a compatible compiler. There is no
+automatic conversion of arbitrary loops or third-party model formats.
+A dense plan with at least 33,554,432 multiply-adds and a widest layer
+of at least 4,096 batch outputs starts probing on call 8. Inspect
+`dense_route(net)` for the current execution path. Pass `.Gpu` as the
+last argument to require hardware or `.Cpu` to keep execution on CPU.
+
+### Startup and validation
+
+The automatic path starts one background worker with a private one-element
+fixture. It opens Direct3D and runs both activation and projection while
+predictions continue on CPU. A failed probe keeps execution on CPU.
+The optional `prewarm()` starts or polls that same worker and returns
+false while pending. Device creation still takes time. Explicit GPU calls,
+resource cleanup and other native operations can wait for the device lock.
+Use `trim()` when idle to discard cached state and permit a fresh probe.
+
+On a GeForce RTX 4070 SUPER, the median slowest call in a 384-call test
+of the two-layer digit model below fell from 230.6 to 2.9 ms. Median
+whole-process time fell from 410 to 373 ms across six paired runs.
+The change overlaps startup with CPU work. An explicit cold GPU request
+still took about 230 ms on the following three-layer models.
+
+| Classifier | Upstream CPU | RabbitBlood CPU | Resident GPU | Auto | INT8 accuracy |
+|---|---:|---:|---:|---:|---:|
+| [MNIST](https://www.tensorflow.org/datasets/catalog/mnist) | 2.446 ms | 1.556 ms | 0.218 ms | 0.217 ms | 98.34% |
+| [Fashion-MNIST](https://github.com/zalandoresearch/fashion-mnist) | 2.511 ms | 1.591 ms | 0.217 ms | 0.221 ms | 89.30% |
+
+Warm medians per 1,000 images, five rotated processes per path, 400
+calls per process with the final 150 timed for this table. Compiled at
+release level 3 with four workers. [Upstream Blood](https://github.com/anomalyco/blood/tree/72579602c80ae5f85b8baca9ab1403e4ec05ec10)
+ran the same CPU kernel. Each 784 → 256 → 128 → 10 network was trained
+on CPU and quantized with hidden shifts 11 and 8. The original FP32
+models scored 98.35% and 89.25% respectively. Quantization changed 15
+and 73 predictions. The CPU and GPU INT8 scores agreed exactly with an
+independent INT64 implementation on both complete 10,000-image test sets.
+These results apply to the tested models and hardware.
+
+### Earlier Windows x64 measurements
 
 On an NVIDIA GeForce RTX 4070 SUPER a 64 → 1,024 → 10 classifier scored
 1,758 of 1,797 held-out [UCI handwritten digits](https://archive.ics.uci.edu/dataset/80/optical%2Brecognition%2Bof%2Bhandwritten%2B)
@@ -152,6 +218,6 @@ Use a Windows x64 native tools shell with Blood, Clang, LLD and the Windows SDK.
 $LASTEXITCODE
 ```
 
-The script links the C runtime statically. The executable needs Windows, a working graphics driver and hardware supporting [DirectCompute shader model 5](https://learn.microsoft.com/en-us/windows/win32/direct3d11/direct3d-11-advanced-stages-compute-shader). It uses the OS shader compiler and Direct3D runtime. There is no vendor SDK, CUDA, separate shader file or software rendering fallback. Exit zero verifies 55 hardware dispatches. The smoke program covers five vector lengths, five matrix shapes, four products with a captured right operand, 36 signed projections across nine tail sizes the maximum signed accumulation length and two two-layer inferences across a cache trim. It checks all output values and guards the variable-length outputs with sentinels.
+The script links the C runtime statically. The executable needs Windows, a working graphics driver and hardware supporting [DirectCompute shader model 5](https://learn.microsoft.com/en-us/windows/win32/direct3d11/direct3d-11-advanced-stages-compute-shader). It uses the OS shader compiler and Direct3D runtime. There is no vendor SDK, CUDA, separate shader file or software rendering fallback. Exit zero verifies 58 hardware dispatches. The smoke program covers five vector lengths, five matrix shapes, four products with a captured right operand, 36 signed projections across nine tail sizes the maximum signed accumulation length and two two-layer inferences across a cache trim and a biased three-layer prediction. It checks all output values and guards the variable-length outputs with sentinels.
 
 The regular `blood build gpu.d3d11.smoke.main --release` path uses the normal Windows runtime linkage. One-shot and prepared operations share one hardware device on the default adapter and cache up to four shaders. Native submissions are serialized. Closing a plan releases its own buffers. Call `gpu.d3d11.trim()` to drop cached references when idle. Live plans retain the references they need. Initial driver startup can take hundreds of milliseconds.
