@@ -109,11 +109,7 @@ priv fn compile_probe_closed_home(src: str, want: str) -> ProbeBody fails { std.
 }
 
 priv fn compile_probe_slots(src: str, want: str, slots: ProbeSlots, home: ProbeHome) -> ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
-    compile_probe_with_prelude(OWN_STD, src, want, slots, home)?
-}
-
-priv fn compile_probe_with_prelude(prelude: str, src: str, want: str, slots: ProbeSlots, home: ProbeHome) -> ProbeBody fails { NotFound, blood.Rejected, blood.Unsupported } {
-    let full = "${prelude}\n${src}"
+    let full = "${OWN_STD}\n${src}"
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
     let deps = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
     let row_names: Vec<str> = []

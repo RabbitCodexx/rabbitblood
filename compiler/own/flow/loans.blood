@@ -515,8 +515,7 @@ priv fn flow_seed_entry_loans(
         let binder = ctx.g.locals.rows[i].binder
         let has_steps = ctx.d.tree.paths[ix].steps.len() > 0
         // A moved value owns its storage and lends nothing, unless it may carry a borrow.
-        if binder == blood.Binder.Move && handle == HandleKind.Storage && !has_steps
-            && !sg_ty_may_borrow(ctx.g, ctx.env, ctx.d, ctx.g.locals.rows[i].ty) { continue }
+        if binder == blood.Binder.Move && handle == HandleKind.Storage && !has_steps && !flow_may_borrow(ctx.d, ctx.g.locals.rows[i].ty) { continue }
         // A `mut` handle reached through a viewed parameter, a `view`, or a folded/cut slot that
         // absorbs an unslotted `view` (e.g. past `MAX_VIEW_PATHS`) lends nothing writable.
         let behind_view = flow_behind_view(ctx.d, path)
@@ -822,9 +821,9 @@ priv fn flow_note_borrow_free(
     }
 }
 
-/// Cache body-local evidence for copied values and non-lent takes. The
-/// destination type decides whether a copy can retain a borrow.
-priv fn flow_note_read_borrow_free(
+/// Records borrow-free types for a non-lent `Release.Take` `Op.Read` so `flow_step_read` keeps
+/// stripping entry storage loans on `std.Storable`-bounded generics while preserving open ones.
+priv fn flow_note_take_borrow_free(
     ctx: FlowLoanCtx,
     dst: blood.cfg.TempId,
     site: blood.cfg.UseId,
@@ -835,12 +834,6 @@ priv fn flow_note_read_borrow_free(
     let dti = blood.Ordinal.index(dst)
     if ui >= ctx.g.uses.rows.len() || ui >= ctx.m.releases.len() { return }
     if dti >= ctx.m.temp_mode.len() { return }
-    if ctx.m.releases[ui] == .Copy || ctx.g.uses.rows[ui].how == .Copy {
-        if dti < ctx.g.temps.rows.len() {
-            flow_note_borrow_free(ctx, ctx.g.temps.rows[dti], mut loans, mut type_borrow_checked)
-        }
-        return
-    }
     if ctx.m.releases[ui] != .Take || ctx.m.temp_mode[dti] == .Lent { return }
     let pi = blood.Ordinal.index(ctx.g.uses.rows[ui].place)
     if pi < ctx.g.places.rows.len() {
@@ -1289,7 +1282,7 @@ priv fn flow_loans(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, m: ModeRes
         }
         if op is .Read { dst, site, .. } {
             if has_storable {
-                flow_note_read_borrow_free(ctx, dst, site, mut loans, mut type_borrow_checked)
+                flow_note_take_borrow_free(ctx, dst, site, mut loans, mut type_borrow_checked)
             }
             let ui = blood.Ordinal.index(site)
             let dti = blood.Ordinal.index(dst)
