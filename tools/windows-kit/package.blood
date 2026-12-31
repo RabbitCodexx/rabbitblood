@@ -1,0 +1,7 @@
+/// `windows-kit`: builds RabbitBlood's own Windows x64 link files, with no
+/// Microsoft file in them, and checks a program linked with them.
+Package {
+    name: "windows-kit"
+    src: "src"
+    entry: "windows_kit.main"
+}

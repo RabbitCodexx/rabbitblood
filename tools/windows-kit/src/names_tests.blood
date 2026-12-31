@@ -1,0 +1,18 @@
+namespace windows_kit
+
+test "import names leave out what our own startup code defines" {
+    let dump = "Export {\n  Ordinal: 1\n  Name: ReadFile\n}\nExport {\n  Name: __chkstk\n}\nExport {\n  Name: ?mangled@@YA\n}\nExport {\n  Name: \n}\nExport {\n  Name: CloseHandle\n  RVA: 0x10\n}\nExport {\n  Name: ReadFile\n}\n"
+    assert export_names(dump) == ["CloseHandle", "ReadFile"]
+    for name in OWN { assert export_names("  Name: $name\n").len() == 0 }
+}
+
+test "only plain names go into a definition file" {
+    for good in ["_exit", "WSAPoll", "d3d11", "x"] { assert plain_name(good) }
+    for bad in ["", "3d", "a b", "a==b", "?x@@", "a.b", "\n"] { assert !plain_name(bad) }
+    assert definition("a.dll", ["f", "g"]) == "LIBRARY a.dll\nEXPORTS\nf\ng\n"
+}
+
+test "an old name is aliased only when the runtime lacks it" {
+    assert old_name_aliases(["_strdup", "_read", "read"]) == ["strdup == _strdup"]
+    assert old_name_aliases([]) == []
+}

@@ -1,0 +1,162 @@
+/// Usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT
+///
+/// Writes OUT/rabbit-toolchain: `lld-link.exe`, `LLVM-C.dll` and `lib/` with
+/// import libraries, startup code and interface numbers. Copy the folder beside
+/// `blood.exe`. LLVM_BIN needs clang, llvm-lib, llvm-dlltool, llvm-readobj,
+/// lld-link and LLVM-C.dll. The finished kit has no Clang in it.
+namespace windows_kit
+
+/// An import library and the Windows DLL whose functions it names.
+priv struct Import { pub lib: str, pub dll: str }
+
+/// DLLs that are part of Windows 10 and later.
+priv fn imports() -> Vec<Import> {
+    let out: Vec<Import> = [
+        Import { lib: "ucrt", dll: "ucrtbase.dll" },
+        Import { lib: "d3dcompiler", dll: "D3DCOMPILER_47.dll" },
+    ]
+    for name in [
+        "kernel32", "bcrypt", "ws2_32", "advapi32", "user32", "gdi32", "shell32", "ole32", "oleaut32",
+        "d3d11", "d3d12", "dxgi", "dwrite", "dcomp", "dwmapi", "imm32", "ntdll",
+    ] { out.push(Import { lib: name.clone(), dll: "$name.dll" }) }
+    out
+}
+
+/// Names our startup code defines. `kernel32.dll` and `ntdll.dll` export some of
+/// them too, and an import would silently replace ours.
+priv const OWN: [str; 13] = [
+    "__chkstk", "_fltused", "_tls_index", "_tls_used", "atexit", "printf", "fprintf", "vprintf",
+    "vfprintf", "snprintf", "vsnprintf", "sprintf", "main",
+]
+
+/// POSIX names whose Windows form starts with an underscore.
+priv const OLD_NAMES: [str; 54] = [
+    "access", "chdir", "chmod", "close", "creat", "dup", "dup2", "eof", "fdopen", "fileno", "filelength", "getch",
+    "getche", "getcwd", "getpid", "isatty", "itoa", "kbhit", "locking", "lseek", "ltoa", "memccpy", "memicmp",
+    "mkdir", "mktemp", "open", "pclose", "popen", "putch", "putenv", "read", "rmdir", "setmode", "strcmpi",
+    "strdup", "stricmp", "strlwr", "strnicmp", "strnset", "strrev", "strset", "strupr", "swab", "tell",
+    "tempnam", "tzset", "umask", "ungetch", "unlink", "utime", "wcsdup", "wcsicmp", "wcsnicmp", "write",
+]
+
+/// Whether `name` can go in a definition file unquoted.
+pub fn plain_name(name: str) -> bool {
+    if name == "" || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if name.byte(i) != 95u8 && !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// The exported function names in `llvm-readobj --coff-exports` output, sorted,
+/// without the names our own code defines.
+pub fn export_names(dump: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in dump.lines() {
+        let rest = raw.trim().strip_prefix("Name: ") ?? continue
+        let name = rest.trim().clone()
+        if plain_name(name) && !OWN.any(|own| own == name) { out.push(name) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// A module definition file: the DLL and its names, one on a line.
+pub fn definition(dll: str, names: Vec<str>) -> str {
+    "LIBRARY $dll\nEXPORTS\n${std.text.join(names, "\n")}\n"
+}
+
+/// `old == new` lines for each POSIX name the runtime has only in its `_` form.
+pub fn old_name_aliases(runtime: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in OLD_NAMES {
+        if runtime.any(|n| n == "_$name") && !runtime.any(|n| n == name) { out.push("$name == _$name") }
+    }
+    out
+}
+
+/// Where a build reads its tools and sources, and where it writes.
+priv struct Paths { pub bin: str, pub src: str, pub tmp: str, pub lib: str }
+
+/// Run one LLVM tool and return its output. Print the tool's own message when it fails.
+priv fn run(bin: str, tool: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("$bin/$tool.exe")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) ?? {
+        std.sys.Stdio.eprintln("windows-kit: cannot start $bin/$tool.exe")
+        return .None
+    }
+    if out.status is .Code { code: 0u8 } { return .Some(out.stdout) }
+    std.sys.Stdio.eprintln("windows-kit: $tool failed\n${out.stderr}")
+    .None
+}
+
+/// Compile the startup sources and pack them under the names a link already asks for.
+priv fn startup(at: Paths) -> Option<()> needs { std.sys.Process, std.sys.Stdio } {
+    let target = "--target=x86_64-pc-windows-msvc"
+    for unit in ["common", "exe", "dll", "stdio", "shell_ids", "graphics_ids"] {
+        // `-nostdinc`: a Microsoft header cannot slip in.
+        run(at.bin, "clang", [target.clone(), "-nostdinc", "-ffreestanding", "-fno-builtin", "-O2", "-Wall", "-Wextra", "-Werror", "-c", "${at.src}/$unit.c", "-o", "${at.tmp}/$unit.obj"])?
+    }
+    run(at.bin, "clang", [target, "-c", "${at.src}/chkstk.s", "-o", "${at.tmp}/chkstk.obj"])?
+    let archives: [(str, Vec<str>); 5] = [
+        ("msvcrt", ["${at.tmp}/common.obj", "${at.tmp}/exe.obj", "${at.tmp}/dll.obj"]),
+        ("vcruntime", ["${at.tmp}/chkstk.obj"]),
+        ("legacy_stdio_definitions", ["${at.tmp}/stdio.obj"]),
+        ("uuid", ["${at.tmp}/shell_ids.obj"]),
+        ("dxguid", ["${at.tmp}/graphics_ids.obj"]),
+    ]
+    for (name, members) in archives {
+        let args: Vec<str> = ["-nologo", "-out:${at.lib}/$name.lib"]
+        for m in members { args.push(m.clone()) }
+        run(at.bin, "llvm-lib", args)?
+    }
+    .Some(())
+}
+
+priv fn import_library(at: Paths, name: str, text: str) -> Option<()>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs }
+{
+    std.sys.write_text("${at.tmp}/$name.def", text) ?? return .None
+    run(at.bin, "llvm-dlltool", ["-m", "i386:x86-64", "-d", "${at.tmp}/$name.def", "-l", "${at.lib}/$name.lib"])?
+    .Some(())
+}
+
+priv fn build(at: Paths, kit: str) -> Option<()>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+{
+    let root = std.sys.Env.var("SystemRoot") ?? return .None
+    std.sys.Fs.make_dir_all(at.lib) ?? return .None
+    std.sys.Fs.make_dir_all(at.tmp) ?? return .None
+    startup(at)?
+    for item in imports() {
+        let names = export_names(run(at.bin, "llvm-readobj", ["--coff-exports", "$root/System32/${item.dll}"])?)
+        // An empty list would make a library that links nothing.
+        if names.len() == 0 { std.sys.Stdio.eprintln("windows-kit: no exports in ${item.dll}"); return .None }
+        import_library(at, item.lib, definition(item.dll, names))?
+        if item.lib == "ucrt" {
+            import_library(at, "oldnames", definition(item.dll, old_name_aliases(names)))?
+        }
+    }
+    let waits: Vec<str> = ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"]
+    import_library(at, "synchronization", definition("api-ms-win-core-synch-l1-2-0.dll", waits))?
+    for tool in ["lld-link.exe", "LLVM-C.dll"] {
+        std.sys.Fs.copy_file("${at.bin}/$tool", "$kit/$tool") ?? return .None
+    }
+    .Some(())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT")
+            return 2
+        }
+        let kit = "${args[2]}/rabbit-toolchain"
+        let at = Paths { bin: args[0].clone(), src: args[1].clone(), tmp: "${args[2]}/work", lib: "$kit/lib" }
+        if build(at, kit) is .None { return 1 }
+        std.sys.Stdio.eprintln("wrote $kit")
+        0
+    }
+}
