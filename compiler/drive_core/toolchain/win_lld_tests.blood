@@ -119,6 +119,16 @@ test "Blood manages a sibling .pdb only for Windows and only when ld_flags name 
     assert coff_only.is_coff() && WinPdbMode.for_profile(coff_only, []) is .External
 }
 
+test "Windows PE output rejects ambiguous or reserved leaves" {
+    for name in ["", ".", "..", "nul.txt", "COM1 .dll", "app.exe.", "app.exe ", "file:stream",
+                 "dir\\file", "ab?", "a*b", "one\ntwo", ".BLOOD-STAGE-OWNER", "Blood-Embed.Res"] {
+        assert !windows_pe_leaf_valid(name)
+    }
+    for name in ["app.exe", "library.dll", "A Test 2.exe", "東京.dll", "console", "com11.exe"] {
+        assert windows_pe_leaf_valid(name)
+    }
+}
+
 test "Windows direct linker discovery needs absolute tool and library paths" {
     assert parse_win_clang_dry_run(.Windows, " \"lld-link.exe\" \"-libpath:C:/SDK/lib\"") is .None
     assert parse_win_clang_dry_run(.Windows, " \"C:lld-link.exe\" \"-libpath:C:/SDK/lib\"") is .None
@@ -162,6 +172,7 @@ test "drive test_runner: link_win_lld_argv translates EXE, Debug, Release, and C
     assert exe_argv[0] == "--rsp-quoting=posix" && exe_argv[1] == "/NOLOGO" && exe_argv[2] == "/DEFAULTLIB:oldnames"
     assert exe_argv.contains("@dist/app.rsp") && exe_argv.contains("/OUT:dist/app.tmp")
     assert exe_argv.contains("/Brepro") && exe_argv.contains("/NODEFAULTLIB:libcmt") && exe_argv.contains("/STACK:8388608")
+    assert exe_argv.contains("/DYNAMICBASE") && exe_argv.contains("/HIGHENTROPYVA") && exe_argv.contains("/NXCOMPAT")
     assert exe_argv.contains("/OPT:NOREF") && exe_argv.contains("/INCREMENTAL:NO") && exe_argv.contains("/DEBUG:NONE")
     assert !exe_argv.contains("/DEBUG") && !exe_argv.contains("/pdbaltpath:%_PDB%") && !exe_argv.contains("/DLL")
     assert exe_argv.contains("/LIBPATH:C:\\deps\\lib") && exe_argv.contains("/LIBPATH:C:\\MSVC\\lib\\x64")
