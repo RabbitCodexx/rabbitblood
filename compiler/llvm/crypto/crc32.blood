@@ -25,7 +25,7 @@ pub fn emit_crc32_ieee(mut out: str, mut fe: FnEmitter, c: FnCtx, dst: u32, crc:
     let dr = reg_ssa(fe, data)
     let cr = reg_ssa(fe, crc)
     let rr = reg_ssa(fe, dst)
-    let callee: str = push_crc32_ieee_helpers(c.target, c.simd_isa, c.target_attrs, mut fe.traps)
+    let callee: str = push_crc32_ieee_helpers(c.target, c.simd_isa, c.target_attrs, fe_unit_unwind(fe), mut fe.traps)
     emit_ir1(mut out, fe, "  %crc_p_~n = extractvalue { ptr, i64 } ~0, 0\n  %crc_l_~n = extractvalue { ptr, i64 } ~0, 1\n", n, dr)
     if fe.monotonic_contracts && !(fe.steps is StepCount.Off) {
         emit_ir0(mut out, fe, "  call fastcc void @__blood_step_n(i64 %crc_l_~n)\n", n)
@@ -371,9 +371,9 @@ priv fn crc32_arm_dispatch_ir(probe: str) -> str {
     out
 }
 
-priv fn push_crc32_arm_helpers(attrs: TargetCpuAttrs, tail: CrcTailMode, mut traps: TrapSiteTable) {
+priv fn push_crc32_arm_helpers(attrs: TargetCpuAttrs, tail: CrcTailMode, unwind: UnitUnwind, target: LlvmTarget, mut traps: TrapSiteTable) {
     traps.sites.push(c_decl("llvm.aarch64.neon.pmull64", "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind readnone"))
-    traps.sites.push(target_feature_attr_row("#3", "+aes", attrs))
+    traps.sites.push(target_feature_attr_row("#3", "+aes", attrs, unwind, target))
     if tail is CrcTailMode.ArmTbl {
         traps.sites.push(global_row("@__blood_crc32_shuf", crc32_shuf_global(), true))
     }
@@ -387,7 +387,7 @@ priv fn push_crc32_arm_helpers(attrs: TargetCpuAttrs, tail: CrcTailMode, mut tra
 /// rows cleanly). Shuffle intrinsic declarations (`pshuf.b.128` / `tbl1.v16i8`) and external C
 /// runtime probe declarations (`getauxval` / `IsProcessorFeaturePresent`) are registered in
 /// [[push_crc32_ieee_decls]] so they deduplicate with `push_lane_op_decls` and `push_sha256_decls`.
-priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
+priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, unwind: UnitUnwind, mut traps: TrapSiteTable) -> str {
     let ptr: PtrWidth = target_ptr_width(target)
     traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw_raw", crc32_sw_raw_ir(ptr), true))
     if clmul_hw_disabled(target, attrs) {
@@ -396,7 +396,7 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
     }
     let tail = crc32_tail_mode(target, isa, attrs)
     if target_is_apple_arm64(target) {
-        if isa is SimdIsa.NeonCrypto { push_crc32_arm_helpers(attrs, tail, mut traps); return "@__blood_crc32_ieee_arm" }
+        if isa is SimdIsa.NeonCrypto { push_crc32_arm_helpers(attrs, tail, unwind, target, mut traps); return "@__blood_crc32_ieee_arm" }
         traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
         return "@__blood_crc32_ieee_sw"
     }
@@ -404,7 +404,7 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
         LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
             push_x86_pclmul_decl(mut traps)
-            traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))
+            traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs, unwind, target))
             push_x86_has_pclmul(mut traps)
             if tail is CrcTailMode.X86Pshufb {
                 traps.sites.push(global_row("@__blood_crc32_shuf", crc32_shuf_global(), true))
@@ -416,14 +416,14 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
             "@__blood_crc32_ieee_dispatch"
         }
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => {
-            if isa is SimdIsa.NeonCrypto { push_crc32_arm_helpers(attrs, tail, mut traps); return "@__blood_crc32_ieee_arm" }
+            if isa is SimdIsa.NeonCrypto { push_crc32_arm_helpers(attrs, tail, unwind, target, mut traps); return "@__blood_crc32_ieee_arm" }
             let (glob, probe) = if target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
                 ("@__blood_hwcap_pmull", arm64_auxval_probe_ir("@__blood_hwcap_pmull", 16, "%bit", "%has"))
             } else {
                 ("@__blood_win_pmull", arm64_win_crypto_probe_ir("@__blood_win_pmull", "%ok", "%has"))
             }
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
-            push_crc32_arm_helpers(attrs, tail, mut traps)
+            push_crc32_arm_helpers(attrs, tail, unwind, target, mut traps)
             traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_dispatch", crc32_arm_dispatch_ir(probe), true))
             "@__blood_crc32_ieee_dispatch"

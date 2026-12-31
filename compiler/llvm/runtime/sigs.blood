@@ -272,6 +272,12 @@ pub fn unit_unwind_for(target: LlvmTarget, apple_objc: bool, mode: RtMode) -> Un
     else { unit_unwind(target, apple_objc) }
 }
 
+/// Effective unwind policy after promoting `UnitUnwind.None` to `UnitUnwind.Tables` when `mode`
+/// requests line tables (`LocateMode.Profile` or `LocateMode.Lines`).
+pub fn unit_unwind_effective(u: UnitUnwind, mode: LocateMode) -> UnitUnwind {
+    if locate_line_tables(mode) && u is UnitUnwind.None { UnitUnwind.Tables } else { u }
+}
+
 /// The leading `attributes #0` words for `u`.
 pub fn unit_unwind_words(u: UnitUnwind) -> str {
     match u { UnitUnwind.None => "nounwind", UnitUnwind.Tables => "nounwind uwtable", UnitUnwind.Foreign => "uwtable(sync)" }
@@ -313,10 +319,13 @@ pub fn merge_target_cpu_attrs(attrs: TargetCpuAttrs, extra: str) -> TargetCpuAtt
 /// Builds a deduplicable LLVM attribute-group row (e.g. `#3` or `#4`) that preserves `attrs`'s
 /// `"target-cpu"` (omitting `"native"`) and appends `extra` onto `attrs.features` so LLVM never
 /// drops negative feature overrides (such as `-avx512f` or `-avx`) on masked native builds.
-/// When `attrs` is empty, emits `attributes <group> = { nounwind "target-features"="<extra>" }\n`.
-pub fn target_feature_attr_row(group: str, extra: str, attrs: TargetCpuAttrs) -> EmitRow {
+/// Propagates `unwind` (via [[unit_unwind_words]]) and [[unit_stack_probe_attrs]] for `target`
+/// so Windows COFF feature helpers emit `.pdata`/`.xdata` (`uwtable`) and native stack-probe
+/// limits matching `attributes #0`, `#6`, and `#16 + eff_mask`.
+pub fn target_feature_attr_row(group: str, extra: str, attrs: TargetCpuAttrs, unwind: UnitUnwind, target: LlvmTarget) -> EmitRow {
+    let probe = unit_stack_probe_attrs(target)
     let suffix = target_cpu_attr_suffix(merge_target_cpu_attrs(attrs, extra))
-    named_row("attributes ${group}", "attributes ${group} = { nounwind${suffix} }\n")
+    named_row("attributes ${group}", "attributes ${group} = { ${unit_unwind_words(unwind)}${probe}${suffix} }\n")
 }
 
 /// The unit attribute records for `u`.

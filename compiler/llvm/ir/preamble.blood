@@ -19,7 +19,7 @@ priv fn vec_reduce_or_decl(w: u64, elem: str) -> EmitRow {
     decl_row(sym, "declare ${elem} ${sym}(<${w} x ${elem}>) nounwind readnone")
 }
 
-pub fn collect_op_decls_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotprod: bool, attrs: TargetCpuAttrs, op: BirOp, mut memo: EmitMemo, mut set: Vec<EmitRow>) fails { BodyGap } {
+pub fn collect_op_decls_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotprod: bool, attrs: TargetCpuAttrs, unwind: UnitUnwind, op: BirOp, mut memo: EmitMemo, mut set: Vec<EmitRow>) fails { BodyGap } {
     match op {
         .Binary { operand_ty, op: bin, .. } => if m.types[operand_ty.to_u64()] is BirTypeNode.Scalar { scalar } {
             if overflow_op(bin, is_signed_int(scalar)) is Option.Some(prefix) {
@@ -46,12 +46,12 @@ pub fn collect_op_decls_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotp
         }
         .LaneBinary { ty, op: bin, .. } => push_lane_decls(m, target, ty, bin, mut set)
         .LaneOp { ty, kind, .. } => push_lane_op_decls(m, target, isa, dotprod, attrs, ty, kind, mut set)
-        .CryptoSha256Blocks { .. } => push_sha256_decls(target, isa, attrs, mut set)
+        .CryptoSha256Blocks { .. } => push_sha256_decls(target, isa, attrs, unwind, mut set)
         .Crc32Ieee { .. } => push_crc32_ieee_decls(target, isa, attrs, mut set)
         .CryptoAesCtrXor { .. } => push_aes_gcm_decls(target, isa, attrs, .AesCtr, mut set)
         .CryptoGhashBlocks { .. } => push_aes_gcm_decls(target, isa, attrs, .Ghash, mut set)
         .CryptoSha512Blocks { .. } => push_sha512_decls(target, isa, attrs, mut set)
-        .CryptoSha1Blocks { .. } => push_sha1_decls(target, isa, attrs, mut set)
+        .CryptoSha1Blocks { .. } => push_sha1_decls(target, isa, attrs, unwind, mut set)
         .RtSliceFromParts { .. } | .RtBufFromParts { .. } | .RtStrFromParts { .. } => set.push(c_decl("llvm.trap", DECL_TRAP))
         // Narrowing a C pointer field can trap in a constructor or a projected store.
         .RtMemcmp { .. } | .MakeStruct { .. } | .StorePlace { .. } =>

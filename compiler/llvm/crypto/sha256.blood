@@ -223,23 +223,23 @@ priv fn push_sha256_scalar_decls(ptr: PtrWidth, mut set: Vec<EmitRow>) {
     set.push(text_def_row("@__blood_sha256_scalar", sha256_scalar_ir(ptr), true))
 }
 
-priv fn push_sha256_arm_decls(attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+priv fn push_sha256_arm_decls(attrs: TargetCpuAttrs, unwind: UnitUnwind, target: LlvmTarget, mut set: Vec<EmitRow>) {
     set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
     set.push(c_decl("llvm.aarch64.crypto.sha256h", "declare <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
     set.push(c_decl("llvm.aarch64.crypto.sha256h2", "declare <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
     set.push(c_decl("llvm.aarch64.crypto.sha256su0", "declare <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32>, <4 x i32>) nounwind readnone"))
     set.push(c_decl("llvm.aarch64.crypto.sha256su1", "declare <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32>, <4 x i32>, <4 x i32>) nounwind readnone"))
-    set.push(target_feature_attr_row("#2", "+sha2", attrs))
+    set.push(target_feature_attr_row("#2", "+sha2", attrs, unwind, target))
     set.push(text_def_row("@__blood_sha256_arm", sha256_arm_ir(), true))
 }
 
 /// Emits internal SHA-256 helper definitions and LLVM intrinsic decls for `target`/`isa`/`attrs`.
-pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, unwind: UnitUnwind, mut set: Vec<EmitRow>) {
     let ptr: PtrWidth = target_ptr_width(target)
     let (_, decl) = sha256_plan(target, isa, attrs)
     match decl {
         .Scalar => push_sha256_scalar_decls(ptr, mut set)
-        .Arm => push_sha256_arm_decls(attrs, mut set)
+        .Arm => push_sha256_arm_decls(attrs, unwind, target, mut set)
         .X86Avx2 => {
             push_sha256_scalar_decls(ptr, mut set)
             set.push(c_decl("llvm.bswap.v4i32", DECL_BSWAP_V4I32))
@@ -252,7 +252,7 @@ pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs
             set.push(c_decl("llvm.x86.sha256msg1", "declare <4 x i32> @llvm.x86.sha256msg1(<4 x i32>, <4 x i32>) nounwind readnone"))
             set.push(c_decl("llvm.x86.sha256msg2", "declare <4 x i32> @llvm.x86.sha256msg2(<4 x i32>, <4 x i32>) nounwind readnone"))
             set.push(global_row("@__blood_cpuid_shani", "@__blood_cpuid_shani = internal global i8 0, align 1\n", true))
-            set.push(target_feature_attr_row("#2", "+sha,+ssse3,+sse4.1", attrs))
+            set.push(target_feature_attr_row("#2", "+sha,+ssse3,+sse4.1", attrs, unwind, target))
             if avx2 { set.push(text_def_row("@__blood_sha256_avx2", sha256_avx2_ir(), true)) }
             let sw_sym = if avx2 { "@__blood_sha256_avx2" } else { "@__blood_sha256_scalar" }
             set.push(text_def_row("@__blood_sha256_shani", sha256_shani_ir(), true))
@@ -266,7 +266,7 @@ pub fn push_sha256_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs
             }
             push_c_decls(mut set, [c_fn], target)
             push_sha256_scalar_decls(ptr, mut set)
-            push_sha256_arm_decls(attrs, mut set)
+            push_sha256_arm_decls(attrs, unwind, target, mut set)
             set.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
             set.push(text_def_row("@__blood_sha256_dispatch", sha256_arm_dispatch_ir(probe), true))
         }
@@ -382,12 +382,14 @@ priv enum ClmulHelperMode { Software, X86Pclmul, ArmPmull, ArmPmullLinuxProbe, A
 priv fn push_clmul_u64_helper(
     mode: ClmulHelperMode,
     attrs: TargetCpuAttrs,
+    unwind: UnitUnwind,
+    target: LlvmTarget,
     mut traps: TrapSiteTable,
 ) -> str {
     match mode {
         .X86Pclmul => {
             push_x86_pclmul_decl(mut traps)
-            traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))
+            traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs, unwind, target))
             push_x86_has_pclmul(mut traps)
             traps.allocs.push(text_def_row(
                 "@__blood_clmul_u64_pclmul", clmul_u64_pclmul_ir(), true,
@@ -400,7 +402,7 @@ priv fn push_clmul_u64_helper(
         }
         .ArmPmull => {
             traps.sites.push(c_decl("llvm.aarch64.neon.pmull64", "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind readnone"))
-            traps.sites.push(target_feature_attr_row("#3", "+aes", attrs))
+            traps.sites.push(target_feature_attr_row("#3", "+aes", attrs, unwind, target))
             traps.allocs.push(text_def_row("@__blood_clmul_u64_pmull", clmul_u64_pmull_ir(true), true))
             "@__blood_clmul_u64_pmull"
         }
@@ -411,7 +413,7 @@ priv fn push_clmul_u64_helper(
                 ("@__blood_win_pmull", arm64_win_crypto_probe_ir("@__blood_win_pmull", "%ok", "%has"))
             }
             traps.sites.push(c_decl("llvm.aarch64.neon.pmull64", "declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64) nounwind readnone"))
-            traps.sites.push(target_feature_attr_row("#3", "+aes", attrs))
+            traps.sites.push(target_feature_attr_row("#3", "+aes", attrs, unwind, target))
             traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
             traps.allocs.push(text_def_row("@__blood_clmul_u64_pmull", clmul_u64_pmull_ir(false), true))
             traps.allocs.push(text_def_row("@__blood_clmul_u64_sw", clmul_u64_sw_ir(), true))

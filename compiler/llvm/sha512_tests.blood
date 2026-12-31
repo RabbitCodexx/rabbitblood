@@ -48,7 +48,7 @@ test "clang lowers CryptoSha512Blocks directly on Apple Silicon and returns fals
 
         // macOS arm64 (NeonCrypto): direct call, #5 = +sha3, no runtime probe.
         let ir_mac = sha512_ir_for("aarch64-apple-darwin", SimdIsa.NeonCrypto, TargetCpuAttrs {})?
-        assert ir_mac.contains("attributes #5 = { nounwind \"target-features\"=\"+sha3\" }")
+        assert ir_mac.contains("attributes #5 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+sha3\" }")
         assert ir_mac.contains("@__blood_sha512_arm") && ir_mac.contains("@__blood_sha512_k")
         assert !ir_mac.contains("getauxval") && !ir_mac.contains("@__blood_hwcap_sha512")
         let asm_mac = simd_compile_asm(cc, "sha512_mac", "aarch64-apple-darwin", ["-O3"], ir_mac)?
@@ -95,7 +95,7 @@ test "clang lowers CryptoSha512Blocks on AArch64 Linux through a cached HWCAP_SH
         let isas: Vec<SimdIsa> = [SimdIsa.Neon, SimdIsa.NeonCrypto]
         for isa in isas {
             let ir = sha512_ir_for("aarch64-unknown-linux-gnu", isa, TargetCpuAttrs {})?
-            assert ir.contains("attributes #5 = { nounwind \"target-features\"=\"+sha3\" }")
+            assert ir.contains("attributes #5 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+sha3\" }")
             assert ir.contains("@__blood_hwcap_sha512") && ir.contains("@__blood_try_sha512")
             assert ir.contains("@getauxval(i64 16)") && ir.contains("and i64 %hwcap, 2228224") && ir.contains("icmp eq i64 %b, 2228224")
             assert std.text.count(ir, "declare i64 @getauxval") == 1
@@ -113,7 +113,7 @@ test "clang lowers CryptoSha512Blocks on AArch64 Linux through a cached HWCAP_SH
 
         // Explicit +sha3 with NeonCrypto lowers directly, with no probe; plain Neon still probes.
         let ir_direct = sha512_ir_for("aarch64-unknown-linux-gnu", SimdIsa.NeonCrypto, TargetCpuAttrs { cpu: "", features: "+sha3" })?
-        assert ir_direct.contains("attributes #5 = { nounwind \"target-features\"=\"+sha3,+sha3\" }")
+        assert ir_direct.contains("attributes #5 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+sha3,+sha3\" }")
         assert !ir_direct.contains("@__blood_hwcap_sha512") && !ir_direct.contains("@__blood_try_sha512") && !ir_direct.contains("getauxval")
         let asm_direct = simd_compile_asm(cc, "sha512_linux_direct", "aarch64-unknown-linux-gnu", ["-O3"], ir_direct)?
         assert asm_direct.contains("sha512h2") && !asm_direct.contains("getauxval")
@@ -144,7 +144,7 @@ test "clang lowers CryptoSha512Blocks on AArch64 Linux through a cached HWCAP_SH
 
         // Masked target_attrs keep the CPU and negative overrides on #5.
         let ir_masked = sha512_ir_for("aarch64-unknown-linux-gnu", SimdIsa.Neon, TargetCpuAttrs { cpu: "neoverse-v1", features: "-sve" })?
-        assert ir_masked.contains("attributes #5 = { nounwind \"target-cpu\"=\"neoverse-v1\" \"target-features\"=\"-sve,+sha3\" }")
+        assert ir_masked.contains("attributes #5 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"neoverse-v1\" \"target-features\"=\"-sve,+sha3\" }")
         let asm_masked = simd_compile_asm(cc, "sha512_linux_masked", "aarch64-unknown-linux-gnu", ["-O3", "-mcpu=neoverse-v1"], ir_masked)?
         assert asm_masked.contains("sha512h")
     }

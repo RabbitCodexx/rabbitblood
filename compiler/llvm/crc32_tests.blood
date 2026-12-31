@@ -81,7 +81,7 @@ test "clang lowers Crc32Ieee across x86-64, aarch64, windows, and wasm32" {
         u_x64.simd_isa = SimdIsa.X86Avx2
         let ir_x64 = emit_fn_unit(u_x64)?
         assert ir_x64.contains("@__blood_has_pclmul")
-        assert ir_x64.contains("attributes #3 = { nounwind \"target-features\"=\"+pclmul\" }")
+        assert ir_x64.contains("attributes #3 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+pclmul\" }")
         assert !ir_x64.contains("attributes #4")
         assert ir_x64.contains("declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128")
         assert ir_x64.contains("@__blood_crc32_shuf")
@@ -117,7 +117,7 @@ test "clang lowers Crc32Ieee across x86-64, aarch64, windows, and wasm32" {
         assert !ir_mac.contains("getauxval")
         assert ir_mac.contains("declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8")
         assert ir_mac.contains("@__blood_crc32_shuf")
-        assert ir_mac.contains("attributes #3 = { nounwind \"target-features\"=\"+aes\" }")
+        assert ir_mac.contains("attributes #3 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+aes\" }")
         let asm_mac = simd_compile_asm(cc, "crc32_mac", "aarch64-apple-darwin", ["-O3"], ir_mac)?
         assert std.text.count(asm_mac, "pmull") >= 64
         let asm_mac_sw = {

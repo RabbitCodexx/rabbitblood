@@ -123,7 +123,7 @@ test "clang lowers CryptoSha1Blocks directly on Apple Silicon and returns false 
 
         // macOS arm64 (NeonCrypto): direct call, #2 = +sha2, no runtime probe.
         let ir_mac = sha1_ir_for("aarch64-apple-darwin", SimdIsa.NeonCrypto, TargetCpuAttrs {})?
-        assert ir_mac.contains("attributes #2 = { nounwind \"target-features\"=\"+sha2\" }")
+        assert ir_mac.contains("attributes #2 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+sha2\" }")
         assert ir_mac.contains("@__blood_sha1_arm") && ir_mac.contains("icmp ult i64") && ir_mac.contains(", 5\n")
         assert !ir_mac.contains("getauxval") && !ir_mac.contains("@__blood_hwcap_sha1")
         let asm_mac = simd_compile_asm(cc, "sha1_mac", "aarch64-apple-darwin", ["-O3"], ir_mac)?
@@ -185,7 +185,7 @@ test "clang lowers CryptoSha1Blocks on AArch64 Linux through a cached HWCAP_SHA1
         let isas: Vec<SimdIsa> = [SimdIsa.Neon, SimdIsa.NeonCrypto]
         for isa in isas {
             let ir = sha1_ir_for("aarch64-unknown-linux-gnu", isa, TargetCpuAttrs {})?
-            assert ir.contains("attributes #2 = { nounwind \"target-features\"=\"+sha2\" }")
+            assert ir.contains("attributes #2 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+sha2\" }")
             assert ir.contains("@__blood_hwcap_sha1") && ir.contains("@__blood_try_sha1")
             assert ir.contains("@getauxval(i64 16)") && ir.contains("and i64 %hwcap, 32") && ir.contains("icmp ne i64 %b, 0")
             assert std.text.count(ir, "declare i64 @getauxval") == 1
@@ -213,7 +213,7 @@ test "clang lowers CryptoSha1Blocks on AArch64 Linux through a cached HWCAP_SHA1
 
         // Masked target_attrs keep the CPU and negative overrides on #2.
         let ir_masked = sha1_ir_for("aarch64-unknown-linux-gnu", SimdIsa.Neon, TargetCpuAttrs { cpu: "neoverse-v1", features: "-sve" })?
-        assert ir_masked.contains("attributes #2 = { nounwind \"target-cpu\"=\"neoverse-v1\" \"target-features\"=\"-sve,+sha2\" }")
+        assert ir_masked.contains("attributes #2 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"neoverse-v1\" \"target-features\"=\"-sve,+sha2\" }")
         let asm_masked = simd_compile_asm(cc, "sha1_linux_masked", "aarch64-unknown-linux-gnu", ["-O3", "-mcpu=neoverse-v1"], ir_masked)?
         assert asm_masked.contains("sha1h")
     }
@@ -234,7 +234,7 @@ test "clang lowers CryptoSha1Blocks on x86-64 through a cached SHA-NI CPUID prob
         ]
         for (isa, march) in tiers {
             let ir = sha1_ir_for("x86_64-unknown-linux-gnu", isa, TargetCpuAttrs {})?
-            assert ir.contains("attributes #2 = { nounwind \"target-features\"=\"+sha,+ssse3,+sse4.1\" }")
+            assert ir.contains("attributes #2 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+sha,+ssse3,+sse4.1\" }")
             assert ir.contains("@__blood_cpuid_shani") && ir.contains("@__blood_sha1_x86_dispatch") && ir.contains("@__blood_sha1_shani")
             assert ir.contains("call fastcc i1 @__blood_sha1_x86_dispatch(")
             assert ir.contains("524800") && ir.contains("536870912") && ir.contains("icmp ult i64") && ir.contains(", 5\n")
@@ -247,7 +247,7 @@ test "clang lowers CryptoSha1Blocks on x86-64 through a cached SHA-NI CPUID prob
         // Baseline -O0 and explicit `cpu = "x86-64"` keep SHA-NI/post-SSE2/VEX isolated.
         let gen_attrs = TargetCpuAttrs { cpu: "x86-64", features: "" }
         let ir_gen = sha1_ir_for("x86_64-unknown-linux-gnu", .Generic, gen_attrs)?
-        let want_gen = "attributes #2 = { nounwind \"target-cpu\"=\"x86-64\""
+        let want_gen = "attributes #2 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"x86-64\""
         assert ir_gen.contains("${want_gen} \"target-features\"=\"+sha,+ssse3,+sse4.1\" }")
         let shani_part = ir_gen.split("define internal fastcc void @__blood_sha1_shani(")
         assert shani_part.len() == 2
@@ -298,7 +298,7 @@ test "clang lowers CryptoSha1Blocks on x86-64 through a cached SHA-NI CPUID prob
 
         // Masked target_attrs keep the CPU and negative overrides on #2.
         let ir_masked = sha1_ir_for("x86_64-unknown-linux-gnu", SimdIsa.X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512f" })?
-        assert ir_masked.contains("attributes #2 = { nounwind \"target-cpu\"=\"x86-64-v3\" \"target-features\"=\"-avx512f,+sha,+ssse3,+sse4.1\" }")
+        assert ir_masked.contains("attributes #2 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"x86-64-v3\" \"target-features\"=\"-avx512f,+sha,+ssse3,+sse4.1\" }")
         let asm_masked = simd_compile_asm(cc, "sha1_x64_masked", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir_masked)?
         assert asm_masked.contains("sha1rnds4")
 

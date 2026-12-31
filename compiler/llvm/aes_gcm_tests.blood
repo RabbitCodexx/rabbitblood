@@ -50,8 +50,8 @@ test "clang lowers CryptoAesCtrXor and CryptoGhashBlocks across x86-64, aarch64,
         let u_x64 = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
         u_x64.simd_isa = SimdIsa.X86Avx2
         let ir_x64 = emit_fn_unit(u_x64)?
-        assert ir_x64.contains("attributes #3 = { nounwind \"target-features\"=\"+pclmul\" }")
-        assert ir_x64.contains("attributes #4 = { nounwind \"target-features\"=\"+aes\" }")
+        assert ir_x64.contains("attributes #3 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+pclmul\" }")
+        assert ir_x64.contains("attributes #4 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"+aes\" }")
         assert ir_x64.contains("u10_loop:") && ir_x64.contains("u14_loop:") && ir_x64.contains("loop_8:") && ir_x64.contains("loop_4:") && !ir_x64.contains("loop_16:")
         let asm_x64 = simd_compile_asm(cc, "aesgcm_x64", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir_x64.clone())?
         assert asm_x64.contains("aesenc") && asm_x64.contains("aesenclast") && asm_x64.contains("pclmulqdq") && asm_x64.contains("cpuid")
@@ -126,8 +126,8 @@ test "clang preserves masked target_attrs on #3 and #4 across znver4, haswell, a
         uz.simd_isa = SimdIsa.X86Avx2
         uz.target_attrs = TargetCpuAttrs { cpu: "znver4", features: "+avx2,+avx512f,-avx512f,-amx-tile" }
         let ir_z = emit_fn_unit(uz)?
-        let want3 = "attributes #3 = { nounwind \"target-cpu\"=\"znver4\" \"target-features\"=\"+avx2,+avx512f,-avx512f,-amx-tile,+pclmul\" }"
-        let want4 = "attributes #4 = { nounwind \"target-cpu\"=\"znver4\" \"target-features\"=\"+avx2,+avx512f,-avx512f,-amx-tile,+aes\" }"
+        let want3 = "attributes #3 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"znver4\" \"target-features\"=\"+avx2,+avx512f,-avx512f,-amx-tile,+pclmul\" }"
+        let want4 = "attributes #4 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"znver4\" \"target-features\"=\"+avx2,+avx512f,-avx512f,-amx-tile,+aes\" }"
         assert ir_z.contains(want3) && ir_z.contains(want4)
         assert std.text.count(ir_z, "attributes #3 =") == 1
         let asm_z = simd_compile_asm(cc, "aesgcm_znver4_masked", "x86_64-unknown-linux-gnu", ["-O3", "-march=znver4"], ir_z)?
@@ -138,8 +138,8 @@ test "clang preserves masked target_attrs on #3 and #4 across znver4, haswell, a
         uh.simd_isa = SimdIsa.Generic
         uh.target_attrs = TargetCpuAttrs { cpu: "haswell", features: "-avx" }
         let ir_h = emit_fn_unit(uh)?
-        assert ir_h.contains("attributes #3 = { nounwind \"target-cpu\"=\"haswell\" \"target-features\"=\"-avx,+pclmul\" }")
-        assert ir_h.contains("attributes #4 = { nounwind \"target-cpu\"=\"haswell\" \"target-features\"=\"-avx,+aes\" }")
+        assert ir_h.contains("attributes #3 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"haswell\" \"target-features\"=\"-avx,+pclmul\" }")
+        assert ir_h.contains("attributes #4 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"haswell\" \"target-features\"=\"-avx,+aes\" }")
         let asm_h = simd_compile_asm(cc, "aesgcm_haswell_masked", "x86_64-unknown-linux-gnu", ["-O3", "-march=haswell"], ir_h)?
         assert !asm_h.contains("vaesenc") && !asm_h.contains("vaesenclast") && asm_h.contains("aesenc")
 
@@ -154,7 +154,7 @@ test "clang preserves masked target_attrs on #3 and #4 across znver4, haswell, a
         let un = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
         un.target_attrs = TargetCpuAttrs { cpu: "native", features: "-avx512f" }
         let ir_n = emit_fn_unit(un)?
-        assert ir_n.contains("attributes #3 = { nounwind \"target-features\"=\"-avx512f,+pclmul\" }")
+        assert ir_n.contains("attributes #3 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-features\"=\"-avx512f,+pclmul\" }")
         assert !ir_n.contains("\"target-cpu\"=\"native\"")
 
         // Standalone unit containing only Crc32Ieee emits the exact same #3 text.
@@ -201,7 +201,7 @@ test "clang preserves masked target_attrs on #3 and #4 across znver4, haswell, a
         uk_v3.simd_isa = SimdIsa.X86Avx2
         uk_v3.target_attrs = TargetCpuAttrs { cpu: "x86-64-v3", features: "-amx-tile" }
         let ir_k_v3 = emit_fn_unit(uk_v3)?
-        let want3_v3 = "attributes #3 = { nounwind \"target-cpu\"=\"x86-64-v3\" "
+        let want3_v3 = "attributes #3 = { nounwind \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"x86-64-v3\" "
         let v3_tail = "\"target-features\"=\"-amx-tile,+pclmul\" }"
         want3_v3.push(v3_tail)
         assert ir_k_v3.contains(want3_v3)

@@ -107,13 +107,13 @@ priv fn sha512_hwcap_probe_ir() -> str {
     "define internal fastcc i1 @__blood_has_hwcap_sha512() #0 {\n${probe}  %ok = icmp eq i8 %cur, 2\n  ret i1 %ok\n}\n"
 }
 
-priv fn push_sha512_arm_helpers(attrs: TargetCpuAttrs, mut traps: TrapSiteTable) {
+priv fn push_sha512_arm_helpers(attrs: TargetCpuAttrs, unwind: UnitUnwind, target: LlvmTarget, mut traps: TrapSiteTable) {
     traps.sites.push(c_decl("llvm.bswap.v2i64", "declare <2 x i64> @llvm.bswap.v2i64(<2 x i64>) nounwind readnone"))
     traps.sites.push(c_decl("llvm.aarch64.crypto.sha512h", "declare <2 x i64> @llvm.aarch64.crypto.sha512h(<2 x i64>, <2 x i64>, <2 x i64>) nounwind readnone"))
     traps.sites.push(c_decl("llvm.aarch64.crypto.sha512h2", "declare <2 x i64> @llvm.aarch64.crypto.sha512h2(<2 x i64>, <2 x i64>, <2 x i64>) nounwind readnone"))
     traps.sites.push(c_decl("llvm.aarch64.crypto.sha512su0", "declare <2 x i64> @llvm.aarch64.crypto.sha512su0(<2 x i64>, <2 x i64>) nounwind readnone"))
     traps.sites.push(c_decl("llvm.aarch64.crypto.sha512su1", "declare <2 x i64> @llvm.aarch64.crypto.sha512su1(<2 x i64>, <2 x i64>, <2 x i64>) nounwind readnone"))
-    traps.sites.push(target_feature_attr_row("#5", "+sha3", attrs))
+    traps.sites.push(target_feature_attr_row("#5", "+sha3", attrs, unwind, target))
     traps.sites.push(global_row("@__blood_sha512_k", sha512_k_global(), true))
     traps.allocs.push(text_def_row("@__blood_sha512_arm", sha512_arm_ir(), true))
 }
@@ -132,11 +132,11 @@ pub fn emit_crypto_sha512_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
     match if fe.monotonic_contracts { Sha512Mode.Off } else { sha512_mode(c.target, c.simd_isa, c.target_attrs) } {
         Sha512Mode.Off => emit_ir1(mut out, fe, "  ~0 = or i1 false, false\n", n, rr)
         Sha512Mode.Direct => {
-            push_sha512_arm_helpers(c.target_attrs, mut fe.traps)
+            push_sha512_arm_helpers(c.target_attrs, fe_unit_unwind(fe), c.target, mut fe.traps)
             emit_sha_blocks_direct(mut out, fe, "s5", n, "@__blood_sha512_arm", sp, dst_ok)
         }
         Sha512Mode.Probe => {
-            push_sha512_arm_helpers(c.target_attrs, mut fe.traps)
+            push_sha512_arm_helpers(c.target_attrs, fe_unit_unwind(fe), c.target, mut fe.traps)
             fe.traps.sites.push(global_row("@__blood_hwcap_sha512", "@__blood_hwcap_sha512 = internal global i8 0, align 1\n", true))
             fe.traps.allocs.push(text_def_row("@__blood_has_hwcap_sha512", sha512_hwcap_probe_ir(), true))
             fe.traps.allocs.push(text_def_row("@__blood_try_sha512", sha_arm_dispatch_ir("sha512"), true))
