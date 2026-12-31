@@ -4,7 +4,7 @@
 
 **Native Windows applications and GPU inference without the CUDA Toolkit**
 
-[Compiler integration](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [GPU inference](#nvidia-inference-without-cuda) · [Benchmarks](#what-we-measured) · [Press kit](docs/assets/rabbitblood/)
+[Compiler integration](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [GPU inference](#nvidia-inference-through-direct3d-11) · [Benchmarks](#what-we-measured) · [Press kit](docs/assets/rabbitblood/)
 
 </div>
 
@@ -16,7 +16,7 @@ Our goal is a **universal programming language** that lets developers use Blood 
 
 We also want to help Blood improve by sharing reproducible benchmarks, small test cases and focused fixes with the upstream community.
 
-## NVIDIA inference without CUDA
+## NVIDIA inference through Direct3D 11
 
 The [Windows integration branch](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler/pkg/gpu/d3d11) runs supported INT8 inference on NVIDIA GPUs through Direct3D 11. **No CUDA Toolkit, CUDA runtime or cuBLAS is required.** The application uses Windows and the installed graphics driver.
 
@@ -34,7 +34,7 @@ This is a different test from the digit classifier above, with other images, ano
 
 | Path | Time per 1,000 images |
 | --- | ---: |
-| Direct NVIDIA | **0.146 ms** |
+| Direct NVIDIA | **0.145 ms** |
 | Direct3D 11 | 0.210 ms |
 | Our own CPU code, 16 threads | 0.962 ms |
 
