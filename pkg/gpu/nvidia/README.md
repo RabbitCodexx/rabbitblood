@@ -65,8 +65,8 @@ or waits for the last live plan to close.
 
 ## What it needs
 
-* Windows x64 and an NVIDIA card with compute capability 6.1 or later, which is
-  Pascal and newer. Older cards, other vendors and other systems report
+* Windows x64 and an NVIDIA card with compute capability 6.1 or later.
+  Older cards, other vendors and other systems report
   `Unavailable` and use the next path.
 * The card's normal graphics driver. The library is loaded from System32 only.
 * One device, the first the driver lists. `CUDA_VISIBLE_DEVICES` is honored.
@@ -82,7 +82,7 @@ driver 617.42, Windows 11. Both classifiers are 784 → 256 → 128 → 10.
 
 | Path | MNIST | Fashion-MNIST | Prepare to first answer |
 |---|---:|---:|---:|
-| NVIDIA driver | 0.146 | 0.144 | 59 / 57 ms |
+| NVIDIA driver | 0.145 | 0.144 | 59 / 57 ms |
 | Direct3D 11 | 0.210 | 0.206 | 170 / 169 ms |
 | CPU, 16 threads | 0.962 | 0.939 | 1.5 / 1.6 ms |
 | Automatic, after switching | 0.145 | 0.144 | 1.6 / 1.6 ms |
