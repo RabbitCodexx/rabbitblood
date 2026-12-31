@@ -103,11 +103,19 @@ priv enum InProcessMode { Off, Auto, Explicit }
 /// (such as `"DEV_CC"` or `"TEST_CC"`).
 priv fn build_in_process_for(target: str, knob_suffix: str) -> InProcessMode needs { std.os.Libc } {
     let .Some(pt) = cc_target_resolved(target) else { return .Off }
-    if std.os.windows() || pt.is_coff() || pt.is_android() { return .Off }
+    if pt.is_android() { return .Off }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
+    if std.os.windows() || pt.is_coff() { return if coff_in_process(pt, knob) { .Explicit } else { .Off } }
     if knob == "libllvm" { return .Explicit }
     if !std.os.linux() || blood.drive_core.env_text("BLOOD_CC") != "" { return .Off }
     if knob == "" { .Auto } else { .Off }
+}
+
+/// COFF objects come from this process only on a Windows host, when a knob asks for `libllvm` by
+/// name, or when nothing is chosen and the kit beside the compiler has LLVM and no Clang.
+priv fn coff_in_process(target: blood.drive_core.Target, knob: str) -> bool needs { std.os.Libc } {
+    if !std.os.windows() || !target.is_coff() { return false }
+    knob == "libllvm" || (knob == "" && blood.drive_core.env_text("BLOOD_CC") == "" && blood.drive_core.bundled_llvm_only())
 }
 
 /// Whether a Dev build compiles in this process with libLLVM: defaults on for Linux hosts
@@ -135,8 +143,6 @@ pub fn test_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
 priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode) -> bool needs { std.os.Libc } {
     // A target naming no supported machine has no measured in-process path: keep clang.
     let .Some(pt) = cc_target_resolved(target) else { return false }
-    // COFF targets link through lld-link and this path is unmeasured there: keep clang.
-    if std.os.windows() || pt.is_coff() { return false }
     // Wasm Release is a ThinLTO link of clang bitcode and Android targets compile through the NDK
     // clang matching its sibling ld.lld; keep clang instead of host libLLVM.
     if pt.is_wasm() || pt.is_android() { return false }
@@ -145,6 +151,7 @@ priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode
     // PGO instruments or reads a profile in clang's own pipeline; libLLVM runs neither, so keep clang.
     if !(pgo is blood.drive_core.PgoMode.Off) { return false }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob("RELEASE_CC") } ?? ""
+    if std.os.windows() || pt.is_coff() { return coff_in_process(pt, knob) }
     // An explicit `BLOOD_RELEASE_CC=libllvm` names the in-process backend even when a linker or a
     // harness pinned `BLOOD_CC` to a clang, so asking for libLLVM never needs the driver unset.
     if knob == "libllvm" { return true }

@@ -550,7 +550,23 @@ priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAtte
     WinLldProbeAttempt.Found { tc, config_guard: cfg.guard }
 }
 
+/// The linker and x64 libraries shipped beside this compiler. Asking Clang where
+/// they are would start a program the kit may not have. A pinned `BLOOD_CC`
+/// keeps its own toolchain.
+priv fn bundled_win_lld_in(dir: str, target: Target) -> Option<WinLldToolchain> needs { std.os.Libc } {
+    if !(win_target_cpu_arch(target) is .Some(.X86_64)) { return .None }
+    let tc = WinLldToolchain { lld_link: path_join_sep(dir, "lld-link.exe"), lib_paths: [path_join_sep(dir, "lib")] }
+    if win_lld_toolchain_valid_on_disk(tc) { .Some(tc) } else { .None }
+}
+
+priv fn bundled_win_lld(target: Target) -> Option<WinLldToolchain> needs { std.os.Libc } {
+    if env_text("BLOOD_CC") != "" { return .None }
+    let dir = bundled_toolchain_dir() ?? return .None
+    bundled_win_lld_in(dir, target)
+}
+
 pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: Target) -> Option<WinLldToolchain> needs { std.os.Libc } {
+    if std.os.windows() && bundled_win_lld(target) is .Some(tc) { return .Some(tc) }
     discover_win_lld_toolchain_cached_for(cache_dir, cc_prog, target, host_path_style())
 }
 

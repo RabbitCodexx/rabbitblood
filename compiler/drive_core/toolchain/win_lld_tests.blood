@@ -1050,3 +1050,32 @@ test "drive test_runner: win-lld recipe cache bypasses empty cache_dir and BLOOD
         let _ = assert_recipe_cache_bypass(dir, .Win { drv }, pos_path, neg_path, mode_file, count, lld_a, lld_b, 1u64)?
     }
 }
+
+@target(os: "windows")
+test "a complete toolchain beside the compiler links x64 without asking Clang" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("win-bundled-lld")?
+        defer { std.os.remove_all(dir) ?? () }
+        let lib_dir = path_join_sep(dir, "lib")
+        std.os.mkdir_all(lib_dir)?
+        write_rsp(path_join_sep(dir, "lld-link.exe"), "stub")?
+        for req in WIN_LLD_REQUIRED_LIBS {
+            // A folder missing any base library is not a toolchain.
+            assert bundled_win_lld_in(dir, WINDOWS_X64) is .None
+            write_rsp(path_join_sep(lib_dir, req), "lib")?
+        }
+        let .Some(tc) = bundled_win_lld_in(dir, WINDOWS_X64) else { assert false; return }
+        assert tc.lld_link == path_join_sep(dir, "lld-link.exe")
+        assert tc.lib_paths.len() == 1 && tc.lib_paths[0] == lib_dir
+        // LLVM as a library stands in for Clang only while no Clang is shipped too.
+        assert !bundled_llvm_only_in(dir)
+        write_rsp(path_join_sep(dir, "LLVM-C.dll"), "stub")?
+        assert bundled_llvm_only_in(dir)
+        write_rsp(path_join_sep(dir, "clang.exe"), "stub")?
+        assert !bundled_llvm_only_in(dir)
+        // The bundled libraries are x64 only.
+        assert bundled_win_lld_in(dir, WINDOWS_ARM64) is .None
+        std.os.unlink_quiet(path_join_sep(dir, "lld-link.exe"))
+        assert bundled_win_lld_in(dir, WINDOWS_X64) is .None
+    }
+}

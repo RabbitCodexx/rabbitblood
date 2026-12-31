@@ -282,13 +282,30 @@ priv fn cc_override_program() -> Option<str> needs { std.os.Libc } {
     .Some(cc_resolve_override(ov))
 }
 
-/// Look only in the dedicated SDK subdirectory beside the running image.
-/// Do not search the project or interpret an unresolved relative image path.
-priv fn bundled_windows_clang() -> Option<str> needs { std.os.Libc } {
+/// The dedicated SDK subdirectory beside the running image. Do not search the
+/// project or interpret an unresolved relative image path.
+priv fn bundled_toolchain_dir() -> Option<str> needs { std.os.Libc } {
     let exe = self_image_path() ?? return .None
     if !std.path.is_fully_qualified_win(exe) { return .None }
     let .Ok(bin) = (try std.path.parent_in(.Windows, exe)) else { return .None }
-    link_first_in_dirs_style([path_join_sep(bin, "rabbit-toolchain")], "clang", .Windows)
+    .Some(path_join_sep(bin, "rabbit-toolchain"))
+}
+
+/// Whether this compiler ships with LLVM as a library and no Clang. Native
+/// builds then compile in this process unless a knob names another compiler.
+pub fn bundled_llvm_only() -> bool needs { std.os.Libc } {
+    if !std.os.windows() { return false }
+    let dir = bundled_toolchain_dir() ?? return false
+    bundled_llvm_only_in(dir)
+}
+
+priv fn bundled_llvm_only_in(dir: str) -> bool needs { std.os.Libc } {
+    (std.os.exists(path_join_sep(dir, "LLVM-C.dll")) ?? false) && !(std.os.exists(path_join_sep(dir, "clang.exe")) ?? true)
+}
+
+priv fn bundled_windows_clang() -> Option<str> needs { std.os.Libc } {
+    let dir = bundled_toolchain_dir() ?? return .None
+    link_first_in_dirs_style([dir], "clang", .Windows)
 }
 
 /// The C compiler's name: `BLOOD_CC` when set (bare names resolved on Windows via `PATH` then

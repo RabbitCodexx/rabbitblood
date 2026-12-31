@@ -17,8 +17,9 @@ Blood yourself.
 
 - **64-bit Windows 10 or 11** on x86-64 (set `BLOOD_CPU=x86-64` for builds without AVX2).
 - **LLVM** needs Clang 16+ and `lld-link.exe`. Blood looks in `rabbit-toolchain` beside `blood.exe`,
-  then `PATH` and standard LLVM, Visual Studio or Scoop locations. Override with `$env:BLOOD_CC`
-  for `blood` or `$env:CC` for `bootstrap.ps1`. Windows uses `clang.exe`.
+  then `PATH` and the usual install folders. Override with `$env:BLOOD_CC`
+  for `blood` or `$env:CC` for `bootstrap.ps1`. A [kit](../tools/windows-kit/)
+  there replaces LLVM and Visual Studio.
 - **Visual Studio Build Tools** with the C++ desktop workload and a Windows 10 or 11 SDK. To link for
   ARM64, add `Microsoft.VisualStudio.Component.VC.Tools.ARM64`.
 - **PowerShell 7** (`pwsh`) for the packaging, installing and ABI commands below. The two install scripts

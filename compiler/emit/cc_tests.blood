@@ -1555,8 +1555,8 @@ test "a Test build defaults to in-process libLLVM on Linux when installed and ho
         assert pinned.backend is CcBackend.Clang
         blood.drive_core.host_setenv("BLOOD_TEST_CC", "libllvm")
         assert test_build_in_process_for("wasm32-unknown-unknown") == !std.os.windows()
-        assert !test_build_in_process_for("x86_64-pc-windows-msvc")
-        // Windows hosts keep clang children even under BLOOD_TEST_CC=libllvm (see test_build_in_process_for).
+        // COFF objects come from this process only on a Windows host that asks by name.
+        assert test_build_in_process_for("x86_64-pc-windows-msvc") == std.os.windows()
         if std.os.windows() { return }
         let override_info = emit_cc_digest(cc_path, target, blood.drive_core.EmitPurpose.Test)?
         assert override_info.backend is CcBackend.LibLlvm
@@ -1643,7 +1643,7 @@ test "a Dev build defaults to in-process libLLVM on Linux when installed and hon
         assert pinned.backend is CcBackend.Clang
         blood.drive_core.host_setenv("BLOOD_DEV_CC", "libllvm")
         assert dev_build_in_process_for("wasm32-unknown-unknown")
-        assert !dev_build_in_process_for("x86_64-pc-windows-msvc")
+        assert dev_build_in_process_for("x86_64-pc-windows-msvc") == std.os.windows()
         let override_info = emit_cc_digest(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Dev)?
         assert override_info.backend is CcBackend.LibLlvm
         // A Linux musl x86_64 cdylib needing gnu2 TLS dialect stays on clang.
@@ -3893,7 +3893,7 @@ test "release backend follows BLOOD_RELEASE_CC, bails to clang under LTO and PGO
         blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "clang")
         assert !release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "libllvm")
-        if !std.os.windows() { assert release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode()) }
+        assert release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         blood.drive_core.host_setenv("BLOOD_LTO", "1")
         assert !release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         blood.drive_core.host_setenv("BLOOD_LTO", "")
@@ -3903,7 +3903,7 @@ test "release backend follows BLOOD_RELEASE_CC, bails to clang under LTO and PGO
         // An explicit `BLOOD_RELEASE_CC=libllvm` names the in-process backend even over a pinned
         // `BLOOD_CC`, so a benchmark can ask for it without unsetting the driver first.
         blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "libllvm")
-        if !std.os.windows() { assert release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode()) }
+        assert release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         blood.drive_core.host_setenv("BLOOD_LTO", "1")
         assert !release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         // Full LTO and every PGO knob outrank even an explicit `BLOOD_RELEASE_CC=libllvm`.
@@ -3916,11 +3916,13 @@ test "release backend follows BLOOD_RELEASE_CC, bails to clang under LTO and PGO
         blood.drive_core.host_setenv("BLOOD_PGO_USE", "/p/merged.profdata")
         assert !release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         blood.drive_core.host_setenv("BLOOD_PGO_USE", "")
-        if !std.os.windows() { assert release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode()) }
-        // A Windows target always takes the clang path, even when libLLVM is forced.
+        assert release_build_in_process_with(host.clone(), blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
+        // A Windows target takes libLLVM only on a Windows host that asks for it by name.
+        blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "")
+        assert !release_build_in_process_with("x86_64-pc-windows-msvc", blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         blood.drive_core.host_setenv("BLOOD_CC", "")
         blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "libllvm")
-        assert !release_build_in_process_with("x86_64-pc-windows-msvc", blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
+        assert release_build_in_process_with("x86_64-pc-windows-msvc", blood.drive_core.lto_mode(), blood.drive_core.pgo_mode()) == std.os.windows()
         assert !release_build_in_process_with("wasm32-unknown-unknown", blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
         assert !release_build_in_process_with("wasm32-wasip1", blood.drive_core.lto_mode(), blood.drive_core.pgo_mode())
     }

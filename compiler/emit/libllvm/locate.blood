@@ -357,7 +357,8 @@ priv fn libllvm_probe_win_sibling(exe_path: str, expected_machine: u16, mut sear
 }
 
 /// Unified single-source-of-truth Windows `LLVM-C.dll` discovery and failure-diagnostic search:
-/// checks explicit `BLOOD_LIBLLVM`, `BLOOD_LLVM_DLL`, and `BLOOD_CC` sibling BEFORE scanning `PATH`
+/// checks explicit `BLOOD_LIBLLVM`, `BLOOD_LLVM_DLL`, `BLOOD_CC` sibling, and the kit shipped beside
+/// the compiler (`rabbit-toolchain`) BEFORE scanning `PATH`
 /// (using single-syscall `std.os.exists`), then `self_exe` sibling, Scoop, and `llvm_dirs`
 /// (Program Files + VS 18/2026/2022). Explicit env overrides bypass PE COFF `Machine` filtering;
 /// auto-discovered candidates validate `Machine` against `expected_machine` when non-zero.
@@ -387,6 +388,13 @@ priv fn libllvm_win_search_in(
     }
     if libllvm_probe_win_sibling(cc_override, expected_machine, mut searched) is Option.Some(loc) {
         return Option.Some(loc)
+    }
+    if libllvm_parent_dir(self_exe.trim()) is Option.Some(dir) {
+        // The kit's libLLVM was tested with this compiler, so it comes before one found on PATH.
+        let kit = libllvm_win_join(libllvm_win_join(dir, "rabbit-toolchain"), "LLVM-C.dll")
+        if libllvm_exists(kit) && libllvm_probe_win_sibling(kit, expected_machine, mut searched) is Option.Some(loc) {
+            return Option.Some(loc)
+        }
     }
     for d in libllvm_win_path_dirs(path_env) {
         let dir = if libllvm_has_dot_segment(d) {
