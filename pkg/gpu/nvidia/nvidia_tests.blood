@@ -1,0 +1,129 @@
+namespace gpu.nvidia
+
+test "a small network stays on the host and never waits for a card" {
+    provide { Driver, gpu.d3d11.Device, std.tasks.PoolTasks } {
+        let w = [2i8, -1i8, 3i8, -4i8]
+        let bias = [3i32, -2i32, 1i32]
+        let net = prepare_dense(2, [2u32, 1u32, 1u32, 1u32], [1u32, 1u32], w, bias)?
+        defer { close_dense(move net) }
+        w[0] = 0
+        bias[0] = 0
+        let y = [77i32; 2]
+        assert dense_route(net) is .Cpu
+        for _ in 0..12 { predict(mut net, [3i8, 1i8, -3i8, 1i8], mut y)? }
+        assert y[0] == -19 && y[1] == 1
+        assert dense_route(net) is .Cpu
+    }
+}
+
+test "wrong slice lengths are refused before any write" {
+    provide { Driver, gpu.d3d11.Device, std.tasks.PoolTasks } {
+        let net = prepare_dense(1, [2u32, 1u32], [], [1i8, 1i8], [0i32])?
+        defer { close_dense(move net) }
+        let y = [55i32; 2]
+        assert (try predict(mut net, [1i8], mut y[0..1])) is .Err(.Shape)
+        assert (try predict(mut net, [1i8, 2i8], mut y)) is .Err(.Shape)
+        assert y[0] == 55 && y[1] == 55
+    }
+}
+
+priv fn refusal(
+    m: u64, dims: [u32], shifts: [u32], w: [i8], bias: [i32], policy: Policy,
+) -> Option<gpu.d3d11.Error> needs { Driver, gpu.d3d11.Device } {
+    match move (try prepare_dense(m, dims, shifts, w, bias, policy)) {
+        .Ok(net) => {
+            close_dense(move net)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "every policy reports the same refusals for a bad network" {
+    provide { Driver, gpu.d3d11.Device } {
+        for policy in [Policy.Auto, Policy.Cpu, Policy.Direct3d, Policy.Nvidia] {
+            assert refusal(1, [2u32], [], [], [], policy) is .Some(.Shape)
+            assert refusal(1, [2u32, 1u32], [], [1i8], [0i32], policy) is .Some(.Shape)
+            assert refusal(1, [1u32, 1u32, 1u32], [31u32], [1i8, 1i8], [0i32, 0i32], policy) is .Some(.Limit)
+            assert refusal(1, [1u32, 1u32], [], [1i8], [2147467264i32], policy) is .Some(.Limit)
+            assert refusal(18446744073709551615u64, [1u32, 1u32], [], [1i8], [0i32], policy) is .Some(.Limit)
+        }
+    }
+}
+
+priv fn large(rows: u64) -> Dense needs { Driver, gpu.d3d11.Device } fails { gpu.d3d11.Error } {
+    let w = std.buf.filled<i8>(256 * 512, 1)
+    let bias = std.buf.filled<i32>(512, 0)
+    prepare_dense(rows, [256u32, 512u32], [], w.view_of(), bias.view_of())?
+}
+
+test "a large network waits for the card and keeps one candidate at a time" {
+    provide { Driver, gpu.d3d11.Device } {
+        let net = large(256)?
+        defer { close_dense(move net) }
+        assert net.stage is .Waiting
+        assert dense_route(net) is .Measuring
+        assert gpu.d3d11.dense_route(net.other) is .Cpu
+        assert net.weights.len() == 256 * 512
+    }
+}
+
+test "passing on the card hands the choice to Direct3D 11 and drops the copy" {
+    provide { Driver, gpu.d3d11.Device } {
+        let net = large(256)?
+        defer { close_dense(move net) }
+        pass(mut net)
+        assert net.stage is .Passed && net.id == 0
+        assert net.weights.is_empty() && net.scratch.is_empty()
+        assert gpu.d3d11.dense_route(net.other) is .Measuring
+        assert dense_route(net) is .Measuring
+    }
+}
+
+test "one wrong score rules the card out" {
+    provide { Driver, gpu.d3d11.Device } {
+        let net = large(256)?
+        defer { close_dense(move net) }
+        net.stage = .Comparing
+        judge(mut net, true, 1000, 10)
+        assert net.stage is .Comparing
+        judge(mut net, false, 1000, 10)
+        assert net.stage is .Passed
+    }
+}
+
+test "the first dispatch never counts as a win and two later wins commit" {
+    provide { Driver, gpu.d3d11.Device } {
+        let net = large(256)?
+        defer { close_dense(move net) }
+        net.stage = .Comparing
+        judge(mut net, true, 800, 1)
+        assert net.wins == 0
+        judge(mut net, true, 800, 700)
+        assert net.wins == 0
+        judge(mut net, true, 800, 699)
+        judge(mut net, true, 800, 699)
+        assert net.stage is .Committed
+        net.stage = .Passed
+    }
+}
+
+test "a card that saves less than an eighth is passed over" {
+    provide { Driver, gpu.d3d11.Device } {
+        let net = large(256)?
+        defer { close_dense(move net) }
+        net.stage = .Comparing
+        for _ in 0..4 { judge(mut net, true, 800, 700) }
+        assert net.stage is .Passed
+    }
+}
+
+test "a stale or unknown plan is refused without touching the output" {
+    provide { Driver } {
+        let y = [55i32; 1]
+        assert Driver.run(0, [1i8], mut y) == 1
+        assert Driver.run(18446744073709551615u64, [1i8], mut y) == 5
+        assert y[0] == 55
+        Driver.release(18446744073709551615u64)
+    }
+}

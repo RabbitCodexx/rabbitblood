@@ -1,0 +1,38 @@
+/// The NVIDIA driver, reached through the library the graphics driver installs.
+/// Native plan IDs never leave this package.
+namespace gpu.nvidia
+
+/// Opt in explicitly at the entry point with `provide { Driver }`.
+pub extern service Driver {
+    priv fn prime() -> i32 = "rb_nvidia_prime"
+    priv fn open(
+        m: u32, dims: [u32], shifts: [u32], w: [i8], bias: [i32], mut id: u64,
+    ) -> i32 = "rb_nvidia_open"
+    priv fn run(id: u64, x: [i8], mut out: [i32]) -> i32 = "rb_nvidia_run"
+    priv fn release(id: u64) = "rb_nvidia_close"
+    priv fn release_device() = "rb_nvidia_trim"
+}
+
+priv fn result(code: i32) fails { gpu.d3d11.Error } {
+    match code {
+        0 => ()
+        1 => fail gpu.d3d11.Error.Shape
+        2 => fail gpu.d3d11.Error.Limit
+        3 => fail gpu.d3d11.Error.Unavailable
+        4 => fail gpu.d3d11.Error.Shader
+        5 => fail gpu.d3d11.Error.Resource
+        _ => fail gpu.d3d11.Error.Readback
+    }
+}
+
+/// Start opening the card on a background thread, or poll it. False means it is
+/// still opening. `Unavailable` means no usable NVIDIA card or driver.
+pub fn prewarm() -> bool needs { Driver } fails { gpu.d3d11.Error } {
+    let status = Driver.prime()
+    if status == 7 { return false }
+    result(status)?
+    true
+}
+
+/// Release the card when idle. Live plans keep it open until the last one closes.
+pub fn trim() needs { Driver } { Driver.release_device() }

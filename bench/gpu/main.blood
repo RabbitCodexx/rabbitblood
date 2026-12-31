@@ -1,0 +1,113 @@
+/// Usage: gpu-bench cpu|direct3d|nvidia|auto MODEL_DIR BATCHES
+///
+/// MODEL_DIR holds a 784 -> 256 -> 128 -> 10 network and 10,000 test images:
+///   weights.bin  234,752 signed bytes, layer by layer, then 394 little-endian i32 biases
+///   pixels.bin   7,840,000 signed bytes, 0 to 127
+///   expect.bin   100,000 little-endian i32 scores from a separate 64-bit implementation
+///   labels.bin   10,000 bytes
+/// Prints one JSON line. A wrong score or a missing device is a failure.
+namespace bench.gpu
+
+const ROWS: u64 = 1000
+const WEIGHTS: u64 = 234752
+const BIASES: u64 = 394
+
+priv fn read_i32(bytes: [u8], at: u64) -> i32 {
+    let value = 0u32
+    for i in 0..4 { value |= bytes[at + i].to_u32() << (i.to_u32() * 8) }
+    let wide = value.to_i64()
+    (if wide >= 2147483648i64 { wide - 4294967296i64 } else { wide }).to_i32()
+}
+
+priv fn read_i8(byte: u8) -> i8 {
+    let value = byte.to_i32()
+    (if value >= 128 { value - 256 } else { value }).to_i8()
+}
+
+priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1000000.0 }
+
+pub fn main() -> u8 {
+    provide { gpu.nvidia.Driver, gpu.d3d11.Device, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 3 { return 2 }
+        let policy: gpu.nvidia.Policy = match args[0] {
+            "cpu" => .Cpu
+            "direct3d" => .Direct3d
+            "nvidia" => .Nvidia
+            "auto" => .Auto
+            _ => return 2
+        }
+        let dir = args[1]
+        let batches = std.num.parse_u64(args[2]) ?? return 2
+        if batches < 10 || batches > 100000 { return 2 }
+        let raw = std.sys.Fs.read("$dir/weights.bin") ?? return 3
+        let pixels = std.sys.Fs.read("$dir/pixels.bin") ?? return 3
+        let expect = std.sys.Fs.read("$dir/expect.bin") ?? return 3
+        let labels = std.sys.Fs.read("$dir/labels.bin") ?? return 3
+        if raw.len() != WEIGHTS + BIASES * 4 || pixels.len() != 7840000 { return 4 }
+        if expect.len() != 400000 || labels.len() != 10000 { return 4 }
+        let weights = std.buf.filled<i8>(WEIGHTS, 0)
+        for i in 0..WEIGHTS { weights.set(i, read_i8(raw[i])) }
+        let bias = std.buf.filled<i32>(BIASES, 0)
+        for i in 0..BIASES { bias.set(i, read_i32(raw.view_of(), WEIGHTS + i * 4)) }
+        let images = std.buf.filled<i8>(pixels.len(), 0)
+        for i in 0..pixels.len() { images.set(i, read_i8(pixels[i])) }
+        let want = std.buf.filled<i32>(100000, 0)
+        for i in 0..want.len() { want.set(i, read_i32(expect.view_of(), i * 4)) }
+        let scores = std.buf.filled<i32>(ROWS * 10, 0)
+
+        let begin = std.perf.now_ns()
+        let net = gpu.nvidia.prepare_dense(
+            ROWS, [784u32, 256u32, 128u32, 10u32], [11u32, 8u32], weights.view_of(), bias.view_of(), policy,
+        ) ?? return 5
+        defer { gpu.nvidia.close_dense(move net) }
+        let first = 0u64
+        let worst = 0u64
+        let warm = 0u64
+        let warm_batches = batches * 3 / 8
+        let on_device_after = 0u64
+        let on_device_call = 0u64
+        let wrong = 0u64
+        let correct = 0u64
+        for call in 0..batches {
+            let batch = call % 10
+            let x = images.view_of()[(batch * ROWS * 784)..((batch + 1) * ROWS * 784)]
+            let before = std.perf.now_ns()
+            gpu.nvidia.predict(mut net, x, mut scores.view_of_mut()) ?? return 6
+            let after = std.perf.now_ns()
+            if call == 0 { first = after - begin }
+            worst = std.num.max(worst, after - before)
+            if call >= batches - warm_batches { warm += after - before }
+            if on_device_call == 0 {
+                let route = gpu.nvidia.dense_route(net)
+                if route is .Nvidia || route is .Direct3d {
+                    on_device_call = call + 1
+                    on_device_after = after - begin
+                }
+            }
+            let got = scores.view_of()
+            for row in 0..ROWS {
+                let at = (batch * ROWS + row) * 10
+                let best = 0u64
+                for col in 0..10 {
+                    if got[row * 10 + col] != want[at + col] { wrong += 1 }
+                    if got[row * 10 + col] > got[row * 10 + best] { best = col }
+                }
+                if best == labels[batch * ROWS + row].to_u64() { correct += 1 }
+            }
+        }
+        let route = match gpu.nvidia.dense_route(net) {
+            .Cpu => "cpu"
+            .Measuring => "measuring"
+            .Direct3d => "direct3d"
+            .Nvidia => "nvidia"
+        }
+        let threads = std.tasks.Tasks.width()
+        let checked = batches * ROWS * 10
+        let warm_ms = ms(warm) / warm_batches.to_f64()
+        std.sys.Stdio.write_out(
+            "{\"mode\":\"${args[0]}\",\"route\":\"$route\",\"batches\":$batches,\"threads\":$threads,\"warm_batches\":$warm_batches,\"warm_ms\":$warm_ms,\"first_ms\":${ms(first)},\"worst_ms\":${ms(worst)},\"device_call\":$on_device_call,\"device_ms\":${ms(on_device_after)},\"scores\":$checked,\"wrong\":$wrong,\"correct\":$correct}\n",
+        ) ?? return 7
+        if wrong == 0 { 0 } else { 8 }
+    }
+}

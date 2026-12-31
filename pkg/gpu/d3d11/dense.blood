@@ -46,6 +46,18 @@ priv fn checked_width(
     width
 }
 
+priv fn repays_device(m: u64, width: u64, weights: u64) -> bool {
+    m * width >= 4096 && m * weights >= 33554432
+}
+
+/// Validate a network and report whether one batch is large enough that a
+/// device could repay its transfers.
+pub fn worth_measuring(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32],
+) -> bool fails { Error } {
+    repays_device(m, checked_width(m, dims, shifts, weights, bias)?, weights.len())
+}
+
 pub fn prepare_dense(
     m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32], policy: Policy = .Auto,
 ) -> Dense needs { Device } fails { Error } {
@@ -62,7 +74,7 @@ pub fn prepare_dense(
     w.copy_from_slice(0, weights, 0, w.len())
     offsets.copy_from_slice(0, bias, 0, offsets.len())
     let count = if id == 0 { m * width } else { 0u64 }
-    let pending = if automatic && m * width >= 4096 && m * weights.len() >= 33554432 { 8u64 } else { 0u64 }
+    let pending = if automatic && repays_device(m, width, weights.len()) { 8u64 } else { 0u64 }
     let selection = Selection { id, automatic, pending, trials: 0, wins: 0 }
     Dense {
         batch: m, dims: shape, shifts: scales, weights: w, bias: offsets, selection,
@@ -74,6 +86,13 @@ pub fn prepare_dense(
 }
 
 pub fn dense_route(p: Dense) -> Route { selected(p.selection) }
+
+/// Let a plan prepared for the CPU start choosing between CPU and GPU.
+pub fn measure_dense(mut p: Dense) {
+    if p.selection.id != 0 || p.selection.automatic { return }
+    p.selection.automatic = true
+    if repays_device(1, p.sums.len(), p.batch * p.weights.len()) { p.selection.pending = 1 }
+}
 
 pub fn predict(mut p: Dense, x: [i8], mut out: [i32]) needs { Device, std.tasks.Tasks } fails { Error } {
     let dims = p.dims.view_of()

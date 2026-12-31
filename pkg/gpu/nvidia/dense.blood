@@ -1,0 +1,159 @@
+/// Biased signed INT8 layers, tried on NVIDIA first, then Direct3D 11, then the
+/// CPU. The arithmetic contract is `gpu.d3d11.prepare_dense`.
+namespace gpu.nvidia
+
+@derive(Copy)
+pub enum Policy { Auto, Cpu, Direct3d, Nvidia }
+
+@derive(Copy)
+pub enum Route { Cpu, Measuring, Direct3d, Nvidia }
+
+/// Waiting: the card is not open yet. Comparing: every card result is checked
+/// against the host. Passed: `other` answers from now on.
+@derive(Copy)
+priv enum Stage { Waiting, Comparing, Committed, Passed }
+
+/// `other` answers whatever the card does not. It stays on the CPU until the
+/// card is ruled out, so two devices never start at the same time.
+pub linear struct Dense {
+    priv id: u64
+    priv policy: Policy
+    priv stage: Stage
+    priv calls: u64
+    priv trials: u64
+    priv wins: u64
+    priv batch: u64
+    priv inputs: u64
+    priv outputs: u64
+    priv dims: Vec<u32>
+    priv shifts: Vec<u32>
+    priv weights: Vec<i8>
+    priv bias: Vec<i32>
+    priv scratch: Vec<i32>
+    priv other: gpu.d3d11.Dense
+}
+
+/// Snapshot a network. `.Nvidia` and `.Direct3d` require that device and report
+/// its errors. `.Auto` answers on the CPU until a device has proved itself.
+pub fn prepare_dense(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32], policy: Policy = .Auto,
+) -> Dense needs { Driver, gpu.d3d11.Device } fails { gpu.d3d11.Error } {
+    let large = gpu.d3d11.worth_measuring(m, dims, shifts, weights, bias)?
+    let waiting = policy is .Auto && large
+    // A required card never falls back, so its spare plan is a single cell.
+    let other = match policy {
+        .Nvidia => gpu.d3d11.prepare_dense(1, [1u32, 1u32], [], [0i8], [0i32], .Cpu)?
+        .Direct3d => gpu.d3d11.prepare_dense(m, dims, shifts, weights, bias, .Gpu)?
+        .Auto | .Cpu => gpu.d3d11.prepare_dense(m, dims, shifts, weights, bias, .Cpu)?
+    }
+    errdefer { gpu.d3d11.close_dense(move other) }
+    let id = 0u64
+    if policy is .Nvidia { result(Driver.open(m.to_u32(), dims, shifts, weights, bias, mut id))? }
+    Dense {
+        id, policy, calls: 0, trials: 0, wins: 0,
+        stage: if waiting { Stage.Waiting } else if id != 0 { Stage.Committed } else { Stage.Passed },
+        batch: m, inputs: dims[0].to_u64(), outputs: dims[dims.len() - 1].to_u64(),
+        dims: if waiting { dims.to_vec() } else { Vec.new<u32>() },
+        shifts: if waiting { shifts.to_vec() } else { Vec.new<u32>() },
+        weights: if waiting { weights.to_vec() } else { Vec.new<i8>() },
+        bias: if waiting { bias.to_vec() } else { Vec.new<i32>() },
+        scratch: Vec.new<i32>(),
+        other: move other,
+    }
+}
+
+pub fn dense_route(p: Dense) -> Route {
+    match p.stage {
+        .Waiting | .Comparing => .Measuring
+        .Committed => .Nvidia
+        .Passed => match gpu.d3d11.dense_route(p.other) {
+            .Cpu => .Cpu
+            .Measuring => .Measuring
+            .Gpu => .Direct3d
+        }
+    }
+}
+
+/// The host copy of the network is only needed to open the card.
+priv fn forget_network(mut p: Dense) {
+    p.dims = Vec.new<u32>()
+    p.shifts = Vec.new<u32>()
+    p.weights = Vec.new<i8>()
+    p.bias = Vec.new<i32>()
+}
+
+/// Give the card up for this plan and let Direct3D 11 be measured next.
+priv fn pass(mut p: Dense) needs { Driver } {
+    if p.id != 0 { Driver.release(p.id) }
+    p.id = 0
+    p.stage = .Passed
+    p.scratch = Vec.new<i32>()
+    forget_network(mut p)
+    gpu.d3d11.measure_dense(mut p.other)
+}
+
+/// The first seven calls never touch the driver, so short runs do not pay for it.
+priv fn poll_card(mut p: Dense) needs { Driver } {
+    p.calls += 1
+    if p.calls < 8 { return }
+    let status = Driver.prime()
+    if status == 7 { return }
+    if status == 0 {
+        status = Driver.open(
+            p.batch.to_u32(), p.dims.view_of(), p.shifts.view_of(), p.weights.view_of(), p.bias.view_of(), mut p.id,
+        )
+    }
+    if status != 0 {
+        pass(mut p)
+        return
+    }
+    forget_network(mut p)
+    p.scratch = Vec.filled<i32>(p.batch * p.outputs, 0)
+    p.stage = .Comparing
+}
+
+/// One wrong score rules the card out. The first dispatch checks scores only.
+/// Two of the next three must save over one eighth of the host time.
+priv fn judge(mut p: Dense, correct: bool, host_ns: u64, card_ns: u64) needs { Driver } {
+    if p.trials != 0 && card_ns < host_ns - host_ns / 8 { p.wins += 1 }
+    p.trials += 1
+    if !correct || (p.trials == 4 && p.wins < 2) {
+        pass(mut p)
+    } else if p.trials == 4 {
+        p.scratch = Vec.new<i32>()
+        p.stage = .Committed
+    }
+}
+
+pub fn predict(
+    mut p: Dense, x: [i8], mut out: [i32],
+) needs { Driver, gpu.d3d11.Device, std.tasks.Tasks } fails { gpu.d3d11.Error } {
+    if x.len() != p.batch * p.inputs || out.len() != p.batch * p.outputs { fail gpu.d3d11.Error.Shape }
+    if p.stage is .Waiting { poll_card(mut p) }
+    if p.stage is .Committed {
+        let status = Driver.run(p.id, x, mut out)
+        if status == 0 { return }
+        if p.policy is .Nvidia { result(status)? }
+        pass(mut p)
+    }
+    let start = std.perf.now_ns()
+    gpu.d3d11.predict(mut p.other, x, mut out)?
+    if !(p.stage is .Comparing) { return }
+    let middle = std.perf.now_ns()
+    let status = Driver.run(p.id, x, mut p.scratch.view_of_mut())
+    let stop = std.perf.now_ns()
+    let correct = status == 0
+    if correct {
+        let card = p.scratch.view_of()
+        for i in 0..out.len() {
+            if out[i] != card[i] { correct = false; break }
+        }
+    }
+    judge(mut p, correct, middle - start, stop - middle)
+}
+
+pub fn close_dense(move p: Dense) needs { Driver, gpu.d3d11.Device } {
+    let Dense { id, other, .. } = move p
+    if id != 0 { Driver.release(id) }
+    gpu.d3d11.close_dense(move other)
+}

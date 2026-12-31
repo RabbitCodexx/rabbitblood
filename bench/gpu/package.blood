@@ -1,0 +1,9 @@
+/// `bench/gpu`: one INT8 classifier on the CPU, Direct3D 11 and the NVIDIA
+/// driver, with every score checked against an independent reference.
+Package {
+    name: "gpu-bench"
+    src: "."
+    entry: "bench.gpu.main"
+    caps: [.Scheduler, .Fs, .Stdio, .Env, .Clock]
+    deps: [Dep { name: "gpu.nvidia", allow_ffi: true }, Dep { name: "gpu.d3d11", allow_ffi: true }]
+}

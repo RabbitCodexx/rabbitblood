@@ -1,0 +1,73 @@
+/// Hardware check for the direct NVIDIA path. Run it on a PC with an NVIDIA
+/// card. A missing card or driver is an error here, not a pass.
+namespace gpu.nvidia.smoke
+
+/// The same sums in 64 bits, one row at a time, sharing no code with the plan.
+priv fn expected(row: [i8], dims: [u32], shifts: [u32], w: [i8], bias: [i32]) -> Vec<i64> {
+    let input = Vec.new<i64>()
+    for v in row { input.push(v.to_i64()) }
+    let at = 0u64
+    let channel = 0u64
+    for j in 0..(dims.len() - 1) {
+        let sums = Vec.new<i64>()
+        for _ in 0..dims[j + 1].to_u64() {
+            let sum = bias[channel].to_i64()
+            for i in 0..input.len() { sum += input[i] * w[at + i].to_i64() }
+            at += input.len()
+            channel += 1
+            if j < shifts.len() { sum = std.num.min(std.num.max(sum, 0i64) >> shifts[j].to_i64(), 127i64) }
+            sums.push(sum)
+        }
+        input = move sums
+    }
+    input
+}
+
+/// 40 networks from one to eight layers, with widths and rows on both sides of
+/// every packing and block edge. Exit 0 means every score matched.
+pub fn main() -> u8 {
+    provide { gpu.nvidia.Driver, gpu.d3d11.Device, std.tasks.PoolTasks } {
+        let w = std.buf.filled<i8>(4096, 0)
+        for i in 0..w.len() { w.set(i, (((i * 73 + i / 5) % 256).to_i32() - 128).to_i8()) }
+        let bias = std.buf.filled<i32>(256, 0)
+        for i in 0..bias.len() { bias.set(i, i.to_i32() * 257 - 6553) }
+        let widths = [17u32, 15u32, 31u32, 1u32, 7u32, 4u32, 16u32, 19u32, 33u32]
+        let shifts = [8u32, 0u32, 8u32, 7u32, 6u32, 5u32, 9u32]
+        for rows in [1u64, 15u64, 16u64, 17u64, 19u64] {
+            let x = std.buf.filled<i8>(rows * 17, 0)
+            let weights = 0u64
+            let channels = 0u64
+            for depth in 1..9 {
+                weights += widths[depth - 1].to_u64() * widths[depth].to_u64()
+                channels += widths[depth].to_u64()
+                let dims = widths[0..(depth + 1)]
+                let scales = shifts[0..(depth - 1)]
+                let layers = w.view_of()[0..weights]
+                let offsets = bias.view_of()[0..channels]
+                let net = gpu.nvidia.prepare_dense(rows, dims, scales, layers, offsets, .Nvidia) ?? return 1
+                defer { gpu.nvidia.close_dense(move net) }
+                if !(gpu.nvidia.dense_route(net) is .Nvidia) { return 2 }
+                let n = widths[depth].to_u64()
+                let y = std.buf.filled<i32>(rows * n + 1, 8765)
+                for run in 0..3 {
+                    for i in 0..x.len() { x.set(i, (((i * 57 + run * 3) % 256).to_i32() - 128).to_i8()) }
+                    {
+                        let out = y.view_of_mut()
+                        gpu.nvidia.predict(mut net, x.view_of(), mut out[0..(rows * n)]) ?? return 3
+                    }
+                    let scores = y.view_of()
+                    for row in 0..rows {
+                        let want = expected(x.view_of()[(row * 17)..((row + 1) * 17)], dims, scales, layers, offsets)
+                        for col in 0..n {
+                            if scores[row * n + col].to_i64() != want[col] { return 4 }
+                        }
+                    }
+                    if scores[rows * n] != 8765 { return 5 }
+                    // Releasing the idle device must not disturb a live plan.
+                    if run == 1 && depth == 8 { gpu.nvidia.trim() }
+                }
+            }
+        }
+        0
+    }
+}
