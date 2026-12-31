@@ -182,7 +182,7 @@ priv fn win_token_subsystem_gui(tok: str) -> Option<bool> {
         return .None
     }
     let val = tok[11..tok.len()]
-    .Some(ascii_eq_ignore_case(val, "windows") || ascii_starts_with_ignore_case(val, "windows,"))
+    .Some(std.text.eq_ignore_ascii_case(val, "windows") || ascii_starts_with_ignore_case(val, "windows,"))
 }
 
 /// Whether the effective (last) `/SUBSYSTEM:` or `-SUBSYSTEM:` flag in `ld_flags` (directly,
@@ -200,8 +200,8 @@ priv fn win_ld_flags_is_gui_subsystem(ld_flags: Vec<str>) -> bool {
 priv fn win_token_is_entry_flag(tok: str) -> bool {
     ascii_starts_with_ignore_case(tok, "/entry:")
         || ascii_starts_with_ignore_case(tok, "-entry:")
-        || ascii_eq_ignore_case(tok, "/noentry")
-        || ascii_eq_ignore_case(tok, "-noentry")
+        || std.text.eq_ignore_ascii_case(tok, "/noentry")
+        || std.text.eq_ignore_ascii_case(tok, "-noentry")
 }
 
 /// Whether `ld_flags` explicitly supplies `/ENTRY:` / `-ENTRY:` or `/NOENTRY` / `-NOENTRY`
@@ -233,7 +233,7 @@ priv const WIN_RESOURCE_LEAF: str = "blood-embed.res"
 priv fn windows_pe_leaf_valid(base: str) -> bool {
     if !tc_bare_leaf_name_ok(base) || win_reserved_device(base) is .Some { return false }
     if link_trim_win_trailing_dots_spaces(base) != base { return false }
-    if ascii_eq_ignore_case(base, LINK_STAGE_OWNER_FILE) || ascii_eq_ignore_case(base, WIN_RESOURCE_LEAF) { return false }
+    if std.text.eq_ignore_ascii_case(base, LINK_STAGE_OWNER_FILE) || std.text.eq_ignore_ascii_case(base, WIN_RESOURCE_LEAF) { return false }
     for i in 0..base.len() {
         let b = base.byte(i)
         if b < 32 || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' { return false }
@@ -340,7 +340,7 @@ priv fn win_lld_cache_key(target: Target, clang_stamp: str, env_digest: str) -> 
 }
 
 priv fn win_token_is_lld_link(prog: str) -> bool {
-    ascii_eq_ignore_case(strip_exe_suffix(path_basename(prog)), "lld-link")
+    std.text.eq_ignore_ascii_case(strip_exe_suffix(path_basename(prog)), "lld-link")
 }
 
 /// Parse `clang.exe -### --target=... -fuse-ld=lld -fms-runtime-lib=dll NUL` output to extract
@@ -433,7 +433,7 @@ priv fn win_lld_lib_paths_have_required(lib_paths: Vec<str>) -> bool needs { std
 priv fn win_lld_toolchain_valid_on_disk(tc: WinLldToolchain) -> bool needs { std.os.Libc } {
     let flavor = std.path.host_flavor()
     if !host_path_is_qualified(tc.lld_link, flavor) || tc.lib_paths.len() == 0 { return false }
-    if !ascii_eq_ignore_case(path_basename(tc.lld_link), "lld-link.exe") || !host_path_is_file(tc.lld_link) { return false }
+    if !std.text.eq_ignore_ascii_case(path_basename(tc.lld_link), "lld-link.exe") || !host_path_is_file(tc.lld_link) { return false }
     for d in tc.lib_paths {
         if !host_path_is_qualified(d, flavor) || !host_path_is_dir(d) { return false }
     }
@@ -577,7 +577,8 @@ priv fn discover_win_lld_toolchain_cached_for(
     if style is .Windows && resolved is .Some(driver) && win_lld_defer_to_config(driver, disabled) {
         return .None
     }
-    let before: Option<str> = if resolved is .Some(p) { link_file_stamp(p) } else { .None }
+    let use_cache = toolchain_probe_cache_enabled(cache_dir)
+    let before: Option<str> = if use_cache && resolved is .Some(p) { link_file_stamp(p) } else { .None }
     let cross_arch = std.os.target() is .Windows && win_is_cross_arch(target, windows_host_cpu())
     let env = WinLldEnv {
         path_env,
@@ -593,8 +594,8 @@ priv fn discover_win_lld_toolchain_cached_for(
         compiler_path: driver_env_presence("COMPILER_PATH"),
         gcc_exec_prefix: driver_env_presence("GCC_EXEC_PREFIX"),
     }
-    let env_dig = win_lld_env_digest(env)
-    let cache_path = win_lld_cache_path(cache_dir, target)
+    let env_dig: Option<str> = if use_cache { win_lld_env_digest(env) } else { .None }
+    let cache_path = if use_cache { win_lld_cache_path(cache_dir, target) } else { "" }
     if before is .Some(stamp) && env_dig is .Some(dig) {
         let key = win_lld_cache_key(target, stamp, dig)
         match win_lld_cache_read(cache_path, key) {

@@ -61,7 +61,8 @@ pub enum EnumAbiKind {
     /// payload niche (`Option<str>`, `Option<Vec<T>>`) or an equal-width 8-byte owning payload
     /// niche on 64-bit (`Option<Box<T>>`). The dataful variant is the payload's bytes unchanged,
     /// and a unit variant is zero with its sentinel in the niche word
-    /// ([[compiler.niche_uses_payload_cell]]).
+    /// ([[compiler.niche_uses_payload_cell]]). Crosses in `AbiValue.Words` only when
+    /// [[triple_enum_variants_defined]] holds (else `RetAbi.Sret` / `AggregateByMovePtr`).
     NicheWords { size: u64, align: u64 }
     /// A 2-variant recursive enum encoded as a nullable cell pointer: `null` for the lone unit
     /// variant, non-null heap cell pointer for the `is_cell` variant (lives in `%areg_<r>` because
@@ -225,7 +226,7 @@ pub enum ParamAbi {
     /// would let LLVM drop the very stores a wipe exists for. `alias` is `PtrAlias.NoAlias` unless
     /// the pointee holds inline interior mutability ([[compiler.param_abi]]). Register-passed
     /// aggregates up to [[REG_AGGREGATE_BYTES]] ([[compiler.register_words]] records,
-    /// `NicheWords`, and eligible [[tagged_word_single]]/[[tagged_word_triple]] enums) move by
+    /// and eligible `NicheWords`/[[tagged_word_single]]/[[tagged_word_triple]] enums) move by
     /// value instead, so a callee wipe clears only its copy.
     AggregateByMovePtr { size: u64, align: u64, alias: PtrAlias = PtrAlias.Shared }
     /// Read `Slice<T>` or `view str`/`view [T]` passed unpacked as
@@ -558,9 +559,14 @@ pub fn return_abi(m: BirModule, mut memo: AbiMemo, return_type: u32) -> RetAbi {
     match enum_abi_kind(m, mut memo, def) {
         Option.Some(EnumAbiKind.Fieldless { tag_scalar }) => RetAbi.Scalar { value: AbiValue.Scalar { scalar: tag_scalar } }
         Option.Some { value: EnumAbiKind.Scalar { scalar, .. } } => RetAbi.Scalar { value: AbiValue.Scalar { scalar } }
-        Option.Some(EnumAbiKind.NicheWords { size, align }) => if align == 8 && fits_registers(size, align) {
-            RetAbi.Scalar { value: AbiValue.Words { lanes: Vec.filled(size / 8, WordClass.Int) } }
-        } else { RetAbi.Sret { ty: return_type, size, align } }
+        Option.Some(EnumAbiKind.NicheWords { size, align }) =>
+            if align == 8 && fits_registers(size, align)
+                && memo_enum_row(memo, def) is Option.Some(at)
+                && triple_enum_variants_defined(m, mut memo, at.to_u64())
+            {
+                let lanes = Vec.filled(size / 8, WordClass.Int)
+                RetAbi.Scalar { value: AbiValue.Words { lanes } }
+            } else { RetAbi.Sret { ty: return_type, size, align } }
         Option.Some(EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr) =>
             RetAbi.Scalar { value: AbiValue.Pointer }
         Option.Some(EnumAbiKind.WordPair { size, align }) =>
@@ -899,9 +905,9 @@ pub fn aggregate_return(m: BirModule, mut memo: AbiMemo, ty: u32) -> RetAbi {
 priv enum InteriorMutWalk { Clean, Defer, Yes }
 
 /// Fail-closed existential predicate over `BirTypeNode` shared by `interior_mut`,
-/// `inline_interior_mut_*`, and `ty_carries_ptr`.
+/// `owned_interior_mut`, `inline_interior_mut_*`, and `ty_carries_ptr`.
 @derive(Copy, Eq)
-priv enum TypePred { InteriorMut, InlineMut(InlineRuntimeCell), CarriesPtr }
+priv enum TypePred { InteriorMut, OwnedMut, InlineMut(InlineRuntimeCell), CarriesPtr }
 
 /// How [[compiler.type_pred_walk]] interacts with per-type `MemoCell` caches.
 @derive(Copy, Eq)
@@ -934,13 +940,18 @@ priv struct PredState {
             .Some(pred is .CarriesPtr)
         BirTypeNode.RuntimeCell { .. } => match pred {
             .InlineMut(cells) => .Some(cells is InlineRuntimeCell.Include)
-            .InteriorMut | .CarriesPtr => .Some(true)
+            .InteriorMut | .OwnedMut | .CarriesPtr => .Some(true)
+        }
+        BirTypeNode.Buf { .. } => match pred {
+            .InteriorMut | .OwnedMut => .None
+            .InlineMut(_) => .Some(false)
+            .CarriesPtr => .Some(true)
         }
         // A `Mut` borrow is the address of the `T` it lends, so it is a pointer for any `T`.
-        BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Buf { .. }
+        BirTypeNode.View { .. } | BirTypeNode.Slice { .. }
         | BirTypeNode.Mut { .. } => match pred {
             .InteriorMut => .None
-            .InlineMut(_) => .Some(false)
+            .OwnedMut | .InlineMut(_) => .Some(false)
             .CarriesPtr => .Some(true)
         }
         BirTypeNode.Array { len: 0u32, .. } =>
@@ -954,6 +965,10 @@ priv struct PredState {
     match pred {
         .InteriorMut => memo_get(memo.has_mut, slot)
         .CarriesPtr => memo_get(memo.carries_ptr, slot)
+        .OwnedMut => {
+            if memo_get(memo.owned_mut, slot) is .Some(v) { return .Some(v) }
+            if memo_get(memo.has_mut, slot) is .Some(false) { .Some(false) } else { .None }
+        }
         .InlineMut(cells) => {
             if inline_mut_get(memo, slot, cells) is .Some(v) { return .Some(v) }
             if memo_get(memo.has_mut, slot) is .Some(false) { .Some(false) } else { .None }
@@ -1263,12 +1278,34 @@ pub fn inline_interior_mut_in_with(m: BirModule, mut memo: AbiMemo, ty: u32, cel
     let pred = TypePred.InlineMut(cells)
     if type_pred_known(m, memo, ty, pred) is .Some(v) { return v }
     if !interior_mut(m, mut memo, ty) { return false }
+    let yes = type_pred_walk_scratch(m, mut memo, ty, pred)
+    inline_mut_set(mut memo, m.types.len(), ty.to_u64(), cells, yes)
+    yes
+}
+
+/// Runs [[compiler.type_pred_walk]] in read-only cache mode, reusing `memo.val_parent` as
+/// visited-set scratch (always restored to `u32.MAX` on exit).
+priv fn type_pred_walk_scratch(
+    m: BirModule, mut memo: AbiMemo, ty: u32, pred: TypePred,
+) -> bool {
     let st = PredState { use_scratch: true }
     std.mem.swap(mut memo.val_parent, mut st.scratch)
     let yes = type_pred_walk(m, memo, ty, pred, mut st) is .Yes
     pred_seen_clear_scratch(mut st)
     std.mem.swap(mut memo.val_parent, mut st.scratch)
-    inline_mut_set(mut memo, m.types.len(), ty.to_u64(), cells, yes)
+    yes
+}
+
+/// Whether `ty` owns `@interior_mut` storage or a `RuntimeCell`, descending into `Struct`, `Enum`
+/// (including boxed recursive `is_cell` variants), `Tuple`, `Array` (including `len == 0`), and
+/// `Buf`, while stopping at `View`, `Slice`, and `Mut`. Fails closed on missing nominal rows and
+/// out-of-range type ids. Leaves `memo.owned_mut` unallocated when `memo.has_mut` proves `ty`
+/// clean, and caches finalized root answers in `memo.owned_mut`.
+pub fn owned_interior_mut(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    if type_pred_known(m, memo, ty, .OwnedMut) is .Some(v) { return v }
+    if !interior_mut(m, mut memo, ty) { return false }
+    let yes = type_pred_walk_scratch(m, mut memo, ty, .OwnedMut)
+    LazyBuf.set_lazy(mut memo.owned_mut, m.types.len(), ty.to_u64(), .Unseen, memo_cell(yes))
     yes
 }
 
