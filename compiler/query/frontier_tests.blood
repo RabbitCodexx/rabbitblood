@@ -3487,7 +3487,6 @@ test "wave start_task and attempt_task batch cold InputKey admission into one ob
                 let key = blood.store_v2.member(b2_id(10 + j), .Form)
                 slots.push(.Some(Ticket { index: j, gap: .None, answer: .NeedInput([.Input(key)]) }))
             }
-            slots.reverse()
             b2_cnt_reset()?
             b2_cnt_write("/b2-fail-open", 1)?
             let (_, read_fault) = provide { B2CountFs } {
@@ -3501,7 +3500,7 @@ test "wave start_task and attempt_task batch cold InputKey admission into one ob
             assert end == 16 && err is .None && held.admitted.len() == 0
             assert b2_cnt_read("/b2-obj-opens")? == 1
             assert b2_cnt_read("/b2-all-opens")? == b2_cnt_read("/b2-all-closes")?
-            slots[13] = .Some(Ticket { index: 2, gap: .None, answer: .Ring })
+            slots[2] = .Some(Ticket { index: 2, gap: .None, answer: .Ring })
             let (stop, _) = frontier_admit_run(mut reader, held, ready, claims.view_of(), slots.view_of(), 0, 16)
             assert stop == 2
             ready.todo[0].kind = .Speculative

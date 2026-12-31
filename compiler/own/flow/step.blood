@@ -853,7 +853,7 @@ priv fn flow_lend_held(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut s
 /// `m.values.get(i).clone()` returns as freely as `m.values[i].clone()`). Any other loan stays
 /// (`flow_in_place_loan`). A type that names a reference itself keeps every loan: its own
 /// slot's loans are what that reference looks at.
-priv fn flow_copy_held(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut sc: OriginScratch, into: OwnPathId, storable: bool) {
+priv fn flow_copy_held(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut sc: OriginScratch, into: OwnPathId) {
     let n = loans.metas.len()
     let w = sc.word_stride.to_u64()
     let rows: Vec<(ViewSlotId, Vec<u64>)> = []
@@ -867,14 +867,6 @@ priv fn flow_copy_held(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut s
             let li = work.pop() ?? break
             if own_bit(seen, 0, li) { continue }
             own_set(mut seen, 0, li)
-            // A Storable copy is independent of the read parameter's storage.
-            // Keep mutable inputs, captured loans and held origins intact.
-            if storable && loans.metas[li].source is .External { origin: .Storage { input, .. } }
-                && input >= loans.spliced_captures && input < g.header.param_count
-                && g.locals.rows[input.to_u64()].binder == .View {
-                own_clear(mut bits, 0, li)
-                continue
-            }
             if !flow_in_place_loan(g, loans, li) { continue }
             own_clear(mut bits, 0, li)
             let meta = loans.metas[li]
@@ -1098,16 +1090,9 @@ priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blo
     }
     if copies {
         if !(made.holds_ref || made.has_param) { flow_path_clear(ctx.d, mut cur.origins, into) }
-        else if !made.holds_ref {
-            flow_copy_held(ctx.g, ctx.d, ctx.loans, mut cur.origins, into, !flow_ty_may_borrow(ctx.d, ctx.loans, made_ty))
-        }
+        else if !made.holds_ref { flow_copy_held(ctx.g, ctx.d, ctx.loans, mut cur.origins, into) }
         flow_copy_taint(ctx.g, ctx.d, ctx.loans, mut cur, path, into)
     } else if rel == blood.Release.Copy {
-        // Only discharge a generic copy with positive evidence. Keep text
-        // retention tracking, even when the destination owns its storage.
-        if made.has_param && !flow_ty_may_borrow(ctx.d, ctx.loans, made_ty) {
-            flow_copy_held(ctx.g, ctx.d, ctx.loans, mut cur.origins, into, true)
-        }
         flow_copy_taint(ctx.g, ctx.d, ctx.loans, mut cur, path, into)
     }
 }
