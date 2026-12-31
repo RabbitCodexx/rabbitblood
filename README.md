@@ -26,10 +26,27 @@ On a GeForce RTX 4070 SUPER, a trained digit classifier processed a batch of 1,7
 
 [Read the measurements and limitations](https://github.com/RabbitCodexx/rabbitblood/tree/274c588e33938123273c69b5262f8cb6f7653405/pkg/gpu/d3d11) · [UCI handwritten digit dataset](https://doi.org/10.24432/C50P49) · [Download the press kit](https://raw.githubusercontent.com/RabbitCodexx/rabbitblood/main/docs/assets/rabbitblood/RabbitBlood-Press-Kit.zip)
 
+## Direct NVIDIA inference (experimental)
+
+The [`gpu/nvidia-direct`](https://github.com/RabbitCodexx/rabbitblood/tree/gpu/nvidia-direct) branch adds a faster GPU path, [`gpu.nvidia`](https://github.com/RabbitCodexx/rabbitblood/tree/gpu/nvidia-direct/pkg/gpu/nvidia). It sends our own GPU code straight to the NVIDIA driver instead of going through Direct3D. It uses NVIDIA’s CUDA driver library, `nvcuda.dll`, which is installed with the graphics driver. We haven’t yet tested it on a PC that has never had the CUDA Toolkit. When the NVIDIA path isn’t available, automatic mode tries Direct3D 11 and then stays on the CPU.
+
+This is a different test from the digit classifier above, with other images, another network and another batch size. On the same RTX 4070 SUPER, once warmed up, 1,000 MNIST images took:
+
+| Path | Time per 1,000 images |
+| --- | ---: |
+| Direct NVIDIA | **0.146 ms** |
+| Direct3D 11 | 0.210 ms |
+| Our own CPU code, 16 threads | 0.962 ms |
+
+Every score for all 10,000 test images matched an independent reference. Starting the GPU and answering the first batch took about 59 ms, so the CPU is faster for short jobs. Only INT8 dense networks are supported, and only this one graphics card has been tested.
+
+[Read the measurements and limitations](https://github.com/RabbitCodexx/rabbitblood/blob/gpu/nvidia-direct/pkg/gpu/nvidia/README.md)
+
 ## Choose a branch
 
 - **`main`** is the public starting point. It keeps the original Blood source tree. [`dev`](https://github.com/RabbitCodexx/rabbitblood/tree/dev) preserves the snapshot used to start this branch.
 - **[`integration/compiler`](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler)** combines the Windows compiler work and tested fixes for review. [`windows/native-sdk`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk) retains the SDK 17 compiler history.
+- **[`gpu/nvidia-direct`](https://github.com/RabbitCodexx/rabbitblood/tree/gpu/nvidia-direct)** builds on `integration/compiler` and adds the experimental [direct NVIDIA path](#direct-nvidia-inference-experimental).
 - **[`windows/native-kit`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-kit)** contains the packaging tools and examples. The [SDK guide](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) covers installation and usage. Building the installer from source requires a Windows toolchain.
 
 ## What we’ve built
