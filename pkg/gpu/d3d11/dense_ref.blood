@@ -4,34 +4,36 @@ namespace gpu.d3d11
 
 priv fn dense_cpu(
     m: u64, dims: [u32], shifts: [u32], w: [i8], bias: [i32], x: [i8],
-    mut sums: [i32], mut a: [i8], mut b: [i8], mut out: [i32],
+    mut a: [i8], mut b: [i8], mut out: [i32],
 ) needs { std.tasks.Tasks } {
     let start = 0u64
     let channel = 0u64
-    for j in 0..(dims.len() - 1) {
+    for j in 0..shifts.len() {
         let k = dims[j].to_u64()
         let n = dims[j + 1].to_u64()
         let end = start + k * n
-        if j == 0 {
-            cpu_projection(m, n, k, x, w[start..end], mut sums[0..(m * n)])
-        } else if j % 2 == 1 {
-            cpu_projection(m, n, k, a[0..(m * k)], w[start..end], mut sums[0..(m * n)])
-        } else {
-            cpu_projection(m, n, k, b[0..(m * k)], w[start..end], mut sums[0..(m * n)])
-        }
         let offsets = bias[channel..(channel + n)]
-        for row in 0..m {
-            let base = row * n
-            for col in 0..n { sums[base + col] += offsets[col] }
-        }
-        if j == shifts.len() {
-            for i in 0..out.len() { out[i] = sums[i] }
-        } else if j % 2 == 0 {
-            activate(sums[0..(m * n)], shifts[j], mut a[0..(m * n)])
+        if j == 0 {
+            hidden_layer(m, k, x, w[start..end], offsets, shifts[j], mut a[0..(m * n)])
+        } else if j % 2 == 1 {
+            hidden_layer(m, k, a[0..(m * k)], w[start..end], offsets, shifts[j], mut b[0..(m * n)])
         } else {
-            activate(sums[0..(m * n)], shifts[j], mut b[0..(m * n)])
+            hidden_layer(m, k, b[0..(m * k)], w[start..end], offsets, shifts[j], mut a[0..(m * n)])
         }
         start = end
         channel += n
+    }
+    let last = shifts.len()
+    let k = dims[last].to_u64()
+    let n = dims[last + 1].to_u64()
+    if last == 0 {
+        cpu_projection(m, n, k, x, w, mut out)
+    } else if last % 2 == 1 {
+        cpu_projection(m, n, k, a[0..(m * k)], w[start..w.len()], mut out)
+    } else {
+        cpu_projection(m, n, k, b[0..(m * k)], w[start..w.len()], mut out)
+    }
+    for row in 0..m {
+        for col in 0..n { out[row * n + col] += bias[channel + col] }
     }
 }

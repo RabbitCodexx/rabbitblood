@@ -8,7 +8,6 @@ pub linear struct Dense {
     priv shifts: buf<u32>
     priv weights: buf<i8>
     priv bias: buf<i32>
-    priv sums: buf<i32>
     priv a: buf<i8>
     priv b: buf<i8>
     priv scratch: buf<i32>
@@ -61,14 +60,21 @@ pub fn prepare_dense(
     let offsets = std.buf.filled<i32>(if id == 0 { bias.len() } else { 0u64 }, 0)
     w.copy_from_slice(0, weights, 0, w.len())
     offsets.copy_from_slice(0, bias, 0, offsets.len())
-    let count = if id == 0 { m * width } else { 0u64 }
+    // Size each alternating buffer for the hidden layers that write it.
+    let even = 0u64
+    let odd = 0u64
+    if id == 0 {
+        for j in 0..shifts.len() {
+            let count = m * dims[j + 1].to_u64()
+            if j % 2 == 0 { even = std.num.max(even, count) } else { odd = std.num.max(odd, count) }
+        }
+    }
     let pending = if automatic && m * width >= 4096 && m * weights.len() >= 33554432 { 8u64 } else { 0u64 }
     let selection = Selection { id, automatic, pending, trials: 0, wins: 0 }
     Dense {
         batch: m, dims: shape, shifts: scales, weights: w, bias: offsets, selection,
-        sums: std.buf.filled<i32>(count, 0),
-        a: std.buf.filled<i8>(if shifts.len() > 0 { count } else { 0u64 }, 0),
-        b: std.buf.filled<i8>(if shifts.len() > 1 { count } else { 0u64 }, 0),
+        a: std.buf.filled<i8>(even, 0),
+        b: std.buf.filled<i8>(odd, 0),
         scratch: std.buf.new<i32>(),
     }
 }
@@ -95,7 +101,7 @@ pub fn predict(mut p: Dense, x: [i8], mut out: [i32]) needs { Device, std.tasks.
     let start = std.perf.now_ns()
     dense_cpu(
         p.batch, dims, p.shifts.view_of(), p.weights.view_of(), p.bias.view_of(), x,
-        mut p.sums.view_of_mut(), mut p.a.view_of_mut(), mut p.b.view_of_mut(), mut out,
+        mut p.a.view_of_mut(), mut p.b.view_of_mut(), mut out,
     )
     if p.selection.id == 0 { return }
     let middle = std.perf.now_ns()

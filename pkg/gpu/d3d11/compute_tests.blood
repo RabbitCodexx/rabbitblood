@@ -55,11 +55,72 @@ test "single affine and deepest graph support channel bias without wrapping" {
     }
 }
 
+test "dense reaches the signed accumulation limit before the maximum hidden shift" {
+    provide { Device, std.tasks.PoolTasks } {
+        let x = std.buf.filled<i8>(131071, -128)
+        let w = std.buf.filled<i8>(131072, -128)
+        let plan = prepare_dense(1, [131071u32, 1u32, 1u32], [30u32], w.view_of(), [16383i32, 1i32], .Cpu)?
+        defer { close_dense(move plan) }
+        let y = [0i32; 1]
+        predict(mut plan, x.view_of(), mut y)?
+        assert y[0] == -127
+    }
+}
+
+test "dense reuses alternating hidden buffers across widening and narrowing layers" {
+    provide { Device, std.tasks.PoolTasks } {
+        let dims = [1u32, 1u32, 3u32, 2u32, 1u32, 4u32]
+        let bias = [1i32, 0i32, 1i32, 2i32, 0i32, -2i32, 0i32, 0i32, 1i32, 2i32, 3i32]
+        let plan = prepare_dense(3, dims, [0u32, 1u32, 0u32, 0u32], [1i8; 16], bias, .Cpu)?
+        defer { close_dense(move plan) }
+        assert plan.a.len() == 6 && plan.b.len() == 9
+        let scores = [0i32; 12]
+        predict(mut plan, [-128i8, 1i8, 127i8], mut scores)?
+        let expected = [1i32, 6i32, 127i32]
+        for i in 0..scores.len() {
+            assert scores[i] == expected[i / 4] + (i % 4).to_i32()
+        }
+    }
+}
+
+test "hidden projection handles a partial worker chunk and an absent bias" {
+    provide { std.tasks.PoolTasks } {
+        let x = std.buf.filled<i8>(237 * 33, 0)
+        for i in 0..237 { x.set(i * 33 + 32, (i % 128).to_i8()) }
+        let weights = [1i8; 561]
+        let bias = [0i32; 17]
+        for j in 0..17 { bias[j] = j.to_i32() - 8 }
+        let y = std.buf.filled<i8>(237 * 17, -1)
+        hidden_layer(237, 33, x.view_of(), weights, bias, 1, mut y.view_of_mut())
+        for i in 0..y.len() {
+            let sum = ((i / 17) % 128).to_i32() + bias[i % 17]
+            assert y.view_of()[i] == (std.num.max(0i32, sum) / 2).to_i8()
+        }
+        hidden_layer(237, 33, x.view_of(), weights, [], 0, mut y.view_of_mut())
+        for i in 0..y.len() { assert y.view_of()[i] == ((i / 17) % 128).to_i8() }
+    }
+}
+
 test "fixed point activation uses ReLU then shift then saturation" {
-    let y = [0i8; 7]
-    activate([-2147467264i32, -1i32, 0i32, 3i32, 253i32, 254i32, 2147467264i32], 1, mut y)
-    assert y[0] == 0 && y[1] == 0 && y[2] == 0
-    assert y[3] == 1 && y[4] == 126 && y[5] == 127 && y[6] == 127
+    let values = [-2147467264i32, -1i32, 0i32, 3i32, 253i32, 254i32, 2147467264i32]
+    let expected = [0i8, 0i8, 0i8, 1i8, 126i8, 127i8, 127i8]
+    for i in 0..values.len() { assert activate(values[i], 1) == expected[i] }
+}
+
+test "single input MLP agrees across the stack workspace boundary" {
+    provide { Device, std.tasks.PoolTasks } {
+        let first = [-128i8; 257]
+        let second = [-1i8; 257]
+        for h in 256..258 {
+            let plan = prepare_mlp(1, h, 1, 1, 1, first[0..h], second[0..h], .Cpu)?
+            defer { close_mlp(move plan) }
+            let y = [0i32; 1]
+            infer(mut plan, [-128i8], mut y)?
+            assert y[0] == -127 * h.to_i32()
+            infer(mut plan, [1i8], mut y)?
+            assert y[0] == 0
+        }
+    }
 }
 
 test "small MLP keeps snapshots and rejects short buffers without writes" {

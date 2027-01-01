@@ -151,6 +151,43 @@ of at least 4,096 batch outputs starts probing on call 8. Inspect
 `dense_route(net)` for the current execution path. Pass `.Gpu` as the
 last argument to require hardware or `.Cpu` to keep execution on CPU.
 
+### CPU inference memory
+
+The CPU path and the CPU side of automatic selection compute each
+hidden dot product in signed 32-bit arithmetic. The same worker adds
+the optional bias, applies ReLU and the shift, then clamps to 127 before
+storing one byte. Final scores stay signed 32-bit and go directly into
+the caller's output.
+
+Dense plans alternate between two buffers, each sized for the widest
+hidden layer that writes to it. For 1,000 images and widths
+784 → 256 → 128 → 10, the hidden workspace falls from 1,536,000 to
+384,000 bytes. A single affine layer needs no hidden workspace. The
+two-layer MLP retains one byte per hidden value, down from five.
+For one input with at most 256 hidden values, it also uses a temporary
+1 KiB stack array for a separate activation pass. These counts exclude
+model parameters, inputs, outputs and GPU comparison storage.
+
+### Host measurements after fusion
+
+Warm CPU time in milliseconds per 1,000 images on one shared Windows
+x64 PC. Each cell is the median of eight fresh processes ± sample
+standard deviation. The order rotated each round. Each process ran
+400 batches, timing the last 150, with 16 workers and release level 3.
+
+| Model | Previous host path | Fused host path | Fused path on upstream Blood |
+|---|---:|---:|---:|
+| MNIST | 1.006 ± 0.033 | 0.862 ± 0.030 | 1.284 ± 0.032 |
+| Fashion-MNIST | 1.008 ± 0.038 | 0.858 ± 0.011 | 1.273 ± 0.040 |
+
+The first two columns use the same RabbitBlood Preview 31 compiler.
+Whole-process medians fell from 422 to 367 ms and from 422 to 363 ms,
+respectively. The third column runs the same portable arithmetic on
+[Blood v0.0.29](https://github.com/anomalyco/blood/tree/e81cbcb1b714fe58b5f7105029795fb684385674)
+without the Windows plan API. All 200,000 scores matched an independent
+64-bit reference. The two-layer MLP showed little change on a single
+input. These results cover the CPU only.
+
 ### Startup and validation
 
 The automatic path starts one background worker with a private one-element

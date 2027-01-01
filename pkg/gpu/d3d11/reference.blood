@@ -22,13 +22,18 @@ priv fn cpu_rows(n: u64, k: u64, x: [i8], w: [i8], mut out: [i32]) {
     }
 }
 
-priv fn cpu_projection(m: u64, n: u64, k: u64, x: [i8], w: [i8], mut out: [i32]) needs { std.tasks.Tasks } {
+priv fn projection_rows(m: u64, n: u64, k: u64) -> u64 needs { std.tasks.Tasks } {
     let workers = std.tasks.Tasks.width()
-    if workers <= 1 || m < 2 || m * n <= 131072 / k {
+    if workers <= 1 || m < 2 || m * n <= 131072 / k { return m }
+    (m - 1) / workers / 4 + 1
+}
+
+priv fn cpu_projection(m: u64, n: u64, k: u64, x: [i8], w: [i8], mut out: [i32]) needs { std.tasks.Tasks } {
+    let rows = projection_rows(m, n, k)
+    if rows == m {
         cpu_rows(n, k, x, w, mut out)
         return
     }
-    let rows = (m - 1) / workers / 4 + 1
     std.tasks.par_for_chunks_mut(mut out, rows * n, |idx: u64, mut chunk: [i32]| -> () {
         let first = idx * rows
         let count = chunk.len() / n
@@ -36,9 +41,36 @@ priv fn cpu_projection(m: u64, n: u64, k: u64, x: [i8], w: [i8], mut out: [i32])
     })
 }
 
-priv fn activate(sums: [i32], shift: u32, mut hidden: [i8]) {
-    for i in 0..sums.len() {
-        let scaled = std.num.max(0i32, sums[i]) >> shift.to_i32()
-        hidden[i] = std.num.min(127i32, scaled).to_i8()
+priv fn activate(sum: i32, shift: u32) -> i8 {
+    let scaled = std.num.max(0i32, sum) >> shift.to_i32()
+    std.num.min(127i32, scaled).to_i8()
+}
+
+// checked_width reserves space for the bias in every signed dot product.
+// The two-layer MLP passes an empty bias slice.
+priv fn hidden_rows(n: u64, k: u64, x: [i8], w: [i8], bias: [i32], shift: u32, mut out: [i8]) {
+    for row in 0..(out.len() / n) {
+        let input = x[(row * k)..((row + 1) * k)]
+        for col in 0..n {
+            let sum = signed_dot(input, w[(col * k)..((col + 1) * k)])
+            if bias.len() != 0 { sum += bias[col] }
+            out[row * n + col] = activate(sum, shift)
+        }
     }
+}
+
+priv fn hidden_layer(
+    m: u64, k: u64, x: [i8], w: [i8], bias: [i32], shift: u32, mut out: [i8],
+) needs { std.tasks.Tasks } {
+    let n = out.len() / m
+    let rows = projection_rows(m, n, k)
+    if rows == m {
+        hidden_rows(n, k, x, w, bias, shift, mut out)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, rows * n, |idx: u64, mut chunk: [i8]| -> () {
+        let first = idx * rows
+        let count = chunk.len() / n
+        hidden_rows(n, k, x[(first * k)..((first + count) * k)], w, bias, shift, mut chunk)
+    })
 }

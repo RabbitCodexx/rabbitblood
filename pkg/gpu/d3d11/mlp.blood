@@ -10,7 +10,6 @@ pub linear struct Mlp {
     priv shift: u32
     priv first: buf<i8>
     priv second: buf<i8>
-    priv sums: buf<i32>
     priv hidden: buf<i8>
     priv scratch: buf<i32>
     priv selection: Selection
@@ -37,7 +36,7 @@ pub fn prepare_mlp(
     let count = if id == 0 { m * h } else { 0u64 }
     Mlp {
         m, h, n, k, shift, first: a, second: b, selection,
-        sums: std.buf.filled<i32>(count, 0), hidden: std.buf.filled<i8>(count, 0),
+        hidden: std.buf.filled<i8>(count, 0),
         scratch: std.buf.new<i32>(),
     }
 }
@@ -62,8 +61,16 @@ pub fn infer(mut p: Mlp, x: [i8], mut out: [i32]) needs { Device, std.tasks.Task
         retire(mut p.selection)
     }
     let start = std.perf.now_ns()
-    cpu_projection(p.m, p.h, p.k, x, p.first.view_of(), mut p.sums.view_of_mut())
-    activate(p.sums.view_of(), p.shift, mut p.hidden.view_of_mut())
+    // For a single short row a separate activation pass was faster
+    // on Windows x64. Limit its temporary sums to 1 KiB on the stack.
+    if p.m == 1 && p.h <= 256 {
+        let sums = [0i32; 256]
+        cpu_rows(p.h, p.k, x, p.first.view_of(), mut sums[0..p.h])
+        let hidden = p.hidden.view_of_mut()
+        for i in 0..p.h { hidden[i] = activate(sums[i], p.shift) }
+    } else {
+        hidden_layer(p.m, p.k, x, p.first.view_of(), [], p.shift, mut p.hidden.view_of_mut())
+    }
     cpu_projection(p.m, p.n, p.h, p.hidden.view_of(), p.second.view_of(), mut out)
     if p.selection.id == 0 { return }
     let middle = std.perf.now_ns()
