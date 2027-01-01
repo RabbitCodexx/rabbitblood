@@ -197,6 +197,7 @@ priv fn emit_op(mut out: std.bytes.Bytes, op: Op, tys: Vec<Ty>, params: Vec<Para
         }
         .Cmp { dst, op: cop, a, b, signed } => {
             need_id(tys, dst)?; need_id(tys, a)?; need_id(tys, b)?
+            if tys[a] is .Pred || tys[b] is .Pred { fail Fault.Refused { what: "predicate compare" } }
             let cmp_ty = if signed { "s32" } else { "u32" }
             out.push_str("    setp.${cmp_name(cop)}.$cmp_ty ")
             push_p(mut out, regs, dst)
@@ -268,6 +269,35 @@ priv fn emit_op(mut out: std.bytes.Bytes, op: Op, tys: Vec<Ty>, params: Vec<Para
                 out.push_str(";\n")
             }
         }
+        .PredWord { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            out.push_str("    selp.u32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", 1, 0, ")
+            push_p(mut out, regs, src)
+            out.push_str(";\n")
+        }
+        .TruncU8 { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            out.push_str("    and.b32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, src)
+            out.push_str(", 255;\n")
+        }
+        .SextU8 { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            out.push_str("    shl.b32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, src)
+            out.push_str(", 24;\n")
+            out.push_str("    shr.s32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, dst)
+            out.push_str(", 24;\n")
+        }
     }
 }
 
@@ -333,9 +363,12 @@ pub fn emit_ptx(m: Module) -> str fails { Fault } {
 }
 
 /// Render PTX text as a C header with one NUL-terminated string.
-pub fn ptx_header(symbol: str, ptx: str) -> str {
+/// Regenerate `pkg/gpu/nvidia/dense_ptx.h` with:
+/// `blood build --emit ptx gpu.nvidia.dense -o dense.ptx` then wrap that text
+/// with `ptx_header("dense_ptx", ptx)`.
+priv fn ptx_header(symbol: str, ptx: str) -> str {
     let out = std.bytes.Bytes.with_capacity(ptx.len() + 128)
-    out.push_str("// Generated PTX. Do not edit by hand.\n")
+    out.push_str("// Generated PTX from gpu.nvidia.dense. Do not edit by hand.\n")
     out.push_str("#ifndef ${symbol}_H\n#define ${symbol}_H\n")
     out.push_str("static const char $symbol[] =\n")
     for line in ptx.split("\n") {

@@ -226,7 +226,7 @@ static const char dense_ptx[] =
     "    add.u32 %r110, %r108, %r109;\n"
     "    mov.u32 %r111, %r110;\n"
     "    mov.u32 %r112, %r100;\n"
-    "    mov.u32 %r113, %r112;\n"
+    "    and.b32 %r113, %r112, 255;\n"
     "    mov.u32 %r114, %r111;\n"
     "    mul.wide.u32 %rd_tmp, %r114, 1;\n"
     "    add.u64 %rd8, %rd3, %rd_tmp;\n"

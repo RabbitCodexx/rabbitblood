@@ -206,3 +206,159 @@ test "dot4_i8 and gpu.kernel thread builtins lower to dp4a and special registers
     assert ptx.contains("%tid.x")
     assert ptx.contains("dp4a.s32.s32")
 }
+
+test "bool equality compares materialized predicates, not the same register twice" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Bool]
+    let params: Vec<compiler.BirParam> = []
+    let slots: Vec<compiler.BirSlot> = []
+    let body = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [
+            inst(.Const { dst: 0, value: .Bool { value: true } }),
+            inst(.Const { dst: 1, value: .Bool { value: false } }),
+            inst(.Binary { dst: 2, operand_ty: 1, op: .Eq, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 0, origin: .None },
+    }
+    let ptx = emit_ptx(Module { entries: [lower_function(types, probe_fn([body], params, slots, 0), Map.new(), "eq")?] })?
+    assert ptx.contains("selp.u32")
+    assert !ptx.contains("setp.eq.u32 %p0, %r0, %r0")
+}
+
+test "to_u8 truncates to eight bits" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, ty_u32(), ty_u8()]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<compiler.BirSlot> = [compiler.BirSlot { id: 0, name: "n", ty: 1, kind: .ParamValue }]
+    let body = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [
+            inst(.LoadPlace { dst: 0, place: compiler.BirPlace { root: 0, projections: [] } }),
+            inst(.Cast { dst: 1, src_ty: 1, dst_ty: 2, kind: .IntTrunc, src: 0 }),
+        ],
+        term: .Return { value: 0, origin: .None },
+    }
+    let ptx = emit_ptx(Module { entries: [lower_function(types, probe_fn([body], params, slots, 0), Map.new(), "trunc")?] })?
+    assert ptx.contains("and.b32")
+    assert ptx.contains("255")
+}
+
+test "a kernel that uses a u64 value wider than 32 bits is refused" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U64 }]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<compiler.BirSlot> = [compiler.BirSlot { id: 0, name: "n", ty: 1, kind: .ParamValue }]
+    let body = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 4294967296 } })],
+        term: .Return { value: 0, origin: .None },
+    }
+    match move (try lower_function(types, probe_fn([body], params, slots, 0), Map.new(), "wide")) {
+        .Err(.Refused { what }) => assert what.contains("u64")
+        _ => assert false
+    }
+}
+
+test "storing an i32 into [u8] is refused" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, ty_u32(), ty_i32(), ty_u8(), ty_slice(3), .Mut { elem: 4 }]
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "dst", slot: 0, ty: 5, convention: .Inout },
+        compiler.BirParam { name: "v", slot: 1, ty: 2, convention: .Read },
+    ]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "dst", ty: 5, kind: .ParamInout },
+        compiler.BirSlot { id: 1, name: "v", ty: 2, kind: .ParamValue },
+    ]
+    let body = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [
+            inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0 } }),
+            inst(.LoadPlace { dst: 1, place: compiler.BirPlace { root: 1, projections: [] } }),
+            inst(.StorePlace { place: compiler.BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 3, bounds: compiler.Bounds.Checked }] }, src: 1 }),
+        ],
+        term: .Return { value: 0, origin: .None },
+    }
+    match move (try lower_function(types, probe_fn([body], params, slots, 0), Map.new(), "badstore")) {
+        .Err(.Refused { what }) => assert what.contains("store")
+        _ => assert false
+    }
+}
+
+test "and, or, xor, not, shl, and shr all lower" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, ty_u32()]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<compiler.BirSlot> = [compiler.BirSlot { id: 0, name: "n", ty: 1, kind: .ParamValue }]
+    let body = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [
+            inst(.LoadPlace { dst: 0, place: compiler.BirPlace { root: 0, projections: [] } }),
+            inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 3 } }),
+            inst(.Binary { dst: 2, operand_ty: 1, op: .BitAnd, lhs: 0, rhs: 1 }),
+            inst(.Binary { dst: 3, operand_ty: 1, op: .BitOr, lhs: 0, rhs: 1 }),
+            inst(.Binary { dst: 4, operand_ty: 1, op: .BitXor, lhs: 0, rhs: 1 }),
+            inst(.Unary { dst: 5, ty: 1, op: .BitNot, src: 0 }),
+            inst(.Binary { dst: 6, operand_ty: 1, op: .ShlWrap, lhs: 0, rhs: 1 }),
+            inst(.Binary { dst: 7, operand_ty: 1, op: .ShrWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 0, origin: .None },
+    }
+    let ptx = emit_ptx(Module { entries: [lower_function(types, probe_fn([body], params, slots, 0), Map.new(), "bits")?] })?
+    assert ptx.contains("and.b32")
+    assert ptx.contains("or.b32")
+    assert ptx.contains("xor.b32")
+    assert ptx.contains("not.b32")
+    assert ptx.contains("shl.b32")
+    assert ptx.contains("shr.u32")
+}
+
+test "a suffix match on a builtin name is refused" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, ty_u32()]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<compiler.BirSlot> = [compiler.BirSlot { id: 0, name: "n", ty: 1, kind: .ParamValue }]
+    let body = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [inst(.Call { dst: 0, callee: 0, args: [] })],
+        term: .Return { value: 0, origin: .None },
+    }
+    let names = Map.new<u32, str>()
+    names.insert(0, "other.thread_x")
+    match move (try lower_function(types, probe_fn([body], params, slots, 0), names, "bad")) {
+        .Err(.Refused { what }) => assert what.contains("call")
+        _ => assert false
+    }
+}
+
+test "the CPU interpreter runs a one-thread store of a truncated byte" {
+    let tys: Vec<Ty> = [.Ptr, .U32, .U32, .U32]
+    let entry = Entry {
+        name: "one",
+        params: [Param { name: "dst", kind: .Ptr }, Param { name: "n", kind: .U32 }],
+        tys,
+        blocks: [Block {
+            ops: [
+                .Param { dst: 0, index: 0 },
+                .Param { dst: 1, index: 1 },
+                .TruncU8 { dst: 2, src: 1 },
+                .ConstU32 { dst: 3, val: 0 },
+                .ByteOffset { dst: 0, base: 0, index: 3, scale: 1 },
+                .Store { addr: 0, src: 2, kind: .U8 },
+            ],
+            term: .Return,
+        }],
+    }
+    let words: Vec<u32> = []
+    let bytes: Vec<u8> = [0, 0]
+    let (words, bytes) = interp_entry(entry, [300], [0, 0], mut words, mut bytes, Launch { threads_x: 1, threads_y: 1, blocks_x: 1, blocks_y: 1 })?
+    assert bytes[0] == 44
+    let _ = words
+}
+
+test "ptx_header wraps dense-shaped PTX the same way dense_ptx.h does" {
+    provide { std.sys.Host } {
+        let ptx = ".version 5.0\n.target sm_61\n.address_size 64\n"
+        let header = ptx_header("dense_ptx", ptx)
+        assert header.contains("static const char dense_ptx[]")
+        assert header.contains(".version 5.0")
+        let on_disk = std.sys.Fs.read_text("pkg/gpu/nvidia/dense_ptx.h")?
+        assert on_disk.contains("Generated PTX from gpu.nvidia.dense")
+        assert on_disk.contains(".visible .entry dense(")
+    }
+}

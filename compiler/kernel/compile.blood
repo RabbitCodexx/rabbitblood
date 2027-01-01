@@ -34,20 +34,45 @@ priv fn callee_names(prog: blood.query.ClosedBundle, lu: blood.link.LinkUnit) ->
     names
 }
 
+priv fn name_is_entry(name: str, entry: str) -> bool {
+    if name == entry { return true }
+    // Closed units may store `pkg:ns.fn`. The CLI still names the fully qualified function.
+    name.ends_with(":$entry")
+}
+
 priv fn find_entry(prog: blood.query.ClosedBundle, entry: str) -> Option<u64> {
+    if !entry.contains(".") { return .None }
     for i in 0..prog.units.len() {
         let name = unit_name(prog.units[i].unit.symbol, "")
-        let want = short_name(entry)
-        if name == entry || name == want || short_name(name) == want || name.ends_with(".$want") { return .Some(i) }
+        if name_is_entry(name, entry) { return .Some(i) }
     }
     .None
 }
 
-/// Lower and print PTX for `entry` in a closed program. `entry` is a
-/// `@kernel` function name, qualified or short.
+priv fn row_is_kernel(prog: blood.query.ClosedBundle, row: u32) -> bool {
+    if row.to_u64() >= prog.sigs.sig_count() { return false }
+    match prog.sigs.sig_view(row.to_u64()).node {
+        .Fn { kernel, .. } => kernel
+        _ => false
+    }
+}
+
+priv fn entry_is_kernel(prog: blood.query.ClosedBundle, cu: blood.query.FinalUnit, entry: str) -> bool {
+    if prog.def_rows.lookup(cu.unit.id) is .Some(row) && row_is_kernel(prog, row) { return true }
+    for i in 0..prog.sigs.names.len() {
+        if name_is_entry(prog.sigs.names[i], entry) && i < prog.sigs.sig_count() {
+            return row_is_kernel(prog, i.to_u32())
+        }
+    }
+    false
+}
+
+/// Lower and print PTX for `entry` in a closed program. `entry` is the fully
+/// qualified `@kernel` function name.
 pub fn compile_ptx(prog: blood.query.ClosedBundle, entry: str) -> str fails { Fault } {
     let .Some(row) = find_entry(prog, entry) else { fail Fault.Refused { what: "missing kernel $entry" } }
     let cu = prog.units[row]
+    if !entry_is_kernel(prog, cu, entry) { fail Fault.Refused { what: "not a @kernel function: $entry" } }
     let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
         blood.Unsupported { .. } | std.Malformed { .. } => fail Fault.Refused { what: "kernel body" }
     }

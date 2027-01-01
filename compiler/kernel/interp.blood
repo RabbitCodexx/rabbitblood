@@ -1,0 +1,215 @@
+/// CPU interpreter for kernel IR. Used to check small launches without a GPU.
+namespace compiler.kernel
+
+@derive(Copy)
+pub struct Launch {
+    pub threads_x: u32,
+    pub threads_y: u32,
+    pub blocks_x: u32,
+    pub blocks_y: u32,
+}
+
+priv struct Mem {
+    words: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+priv fn refuse_run(what: str) -> Fault { Fault.Refused { what: what.clone() } }
+
+priv fn word_at(vals: Vec<u32>, id: u32) -> u32 fails { Fault } {
+    if id.to_u64() >= vals.len() { fail Fault.BadValue { id } }
+    vals[id]
+}
+
+priv fn set_word(mut vals: Vec<u32>, id: u32, v: u32) fails { Fault } {
+    if id.to_u64() >= vals.len() { fail Fault.BadValue { id } }
+    vals[id] = v
+}
+
+priv fn pred_at(preds: Vec<bool>, id: u32) -> bool fails { Fault } {
+    if id.to_u64() >= preds.len() { fail Fault.BadValue { id } }
+    preds[id]
+}
+
+priv fn bin_u32(op: BinOp, a: u32, b: u32, signed: bool) -> u32 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .And => a & b
+        .Or => a | b
+        .Xor => a ^ b
+        .Shl => a << b
+        .Shr => if signed { (a.to_i32() >> b.to_i32()).to_u32() } else { a >> b }
+    }
+}
+
+priv fn cmp_u32(op: CmpOp, a: u32, b: u32, signed: bool) -> bool {
+    if signed {
+        let x = a.to_i32()
+        let y = b.to_i32()
+        match op {
+            .Eq => x == y
+            .Ne => x != y
+            .Lt => x < y
+            .Le => x <= y
+            .Gt => x > y
+            .Ge => x >= y
+        }
+    } else {
+        match op {
+            .Eq => a == b
+            .Ne => a != b
+            .Lt => a < b
+            .Le => a <= b
+            .Gt => a > b
+            .Ge => a >= b
+        }
+    }
+}
+
+priv fn dp4a(a: u32, b: u32, acc: i32) -> i32 {
+    let sum = acc
+    for i in 0..4 {
+        let shift = i.to_u32() * 8
+        let ab = ((a >> shift) & 255).to_u8().to_i8()
+        let bb = ((b >> shift) & 255).to_u8().to_i8()
+        sum += ab.to_i32() * bb.to_i32()
+    }
+    sum
+}
+
+/// Run one kernel entry on the CPU. Pointer parameters index `ptrs` in order.
+/// `words` is the `[u32]` / `[i32]` heap; `bytes` is the `[u8]` heap.
+priv fn interp_entry(
+    e: Entry, scalars: Vec<u32>, ptrs: Vec<u32>, mut words: Vec<u32>, mut bytes: Vec<u8>, launch: Launch,
+) -> (Vec<u32>, Vec<u8>) fails { Fault } {
+    if e.blocks.len() == 0 { fail Fault.BadBlock { id: 0 } }
+    for by in 0..launch.blocks_y {
+        for bx in 0..launch.blocks_x {
+            for ty in 0..launch.threads_y {
+                for tx in 0..launch.threads_x {
+                    interp_thread(e, scalars, ptrs, mut words, mut bytes, launch, bx, by, tx, ty)?
+                }
+            }
+        }
+    }
+    (words.clone(), bytes.clone())
+}
+
+priv fn interp_thread(
+    e: Entry, scalars: Vec<u32>, ptrs: Vec<u32>, mut words: Vec<u32>, mut bytes: Vec<u8>,
+    launch: Launch, bx: u32, by: u32, tx: u32, ty: u32,
+) fails { Fault } {
+    let vals: Vec<u32> = Vec.filled(e.tys.len(), 0)
+    let preds: Vec<bool> = Vec.filled(e.tys.len(), false)
+    let addrs: Vec<u32> = Vec.filled(e.tys.len(), 0)
+    let bb: u32 = 0
+    let steps: u32 = 0
+    while steps < 100000 {
+        steps += 1
+        if bb.to_u64() >= e.blocks.len() { fail Fault.BadBlock { id: bb } }
+        for op in e.blocks[bb].ops {
+            match op {
+                .Param { dst, index } => {
+                    if index.to_u64() >= e.params.len() { fail Fault.BadParam }
+                    if e.params[index].kind is .Ptr {
+                        if index.to_u64() >= ptrs.len() { fail Fault.BadParam }
+                        addrs[dst] = ptrs[index]
+                    } else {
+                        // Scalar params follow pointer params in the host ABI; `scalars`
+                        // is packed in parameter order, skipping pointers.
+                        let si: u64 = 0
+                        for j in 0..index { if e.params[j].kind is .U32 { si += 1 } }
+                        if si >= scalars.len() { fail Fault.BadParam }
+                        vals[dst] = scalars[si]
+                    }
+                }
+                .Thread { dst, op: top } => {
+                    vals[dst] = match top {
+                        .ThreadX => tx
+                        .ThreadY => ty
+                        .BlockDimX => launch.threads_x
+                        .BlockDimY => launch.threads_y
+                        .BlockX => bx
+                        .BlockY => by
+                    }
+                }
+                .ConstU32 { dst, val } => { vals[dst] = val }
+                .ConstI32 { dst, val } => { vals[dst] = val.to_u32() }
+                .Bin { dst, op: bop, a, b } => {
+                    vals[dst] = bin_u32(bop, word_at(vals, a)?, word_at(vals, b)?, e.tys[dst] is .I32)
+                }
+                .Not { dst, src } => { vals[dst] = ~word_at(vals, src)? }
+                .Min { dst, a, b, signed } => {
+                    let x = word_at(vals, a)?
+                    let y = word_at(vals, b)?
+                    vals[dst] = if signed {
+                        if x.to_i32() < y.to_i32() { x } else { y }
+                    } else if x < y { x } else { y }
+                }
+                .Max { dst, a, b, signed } => {
+                    let x = word_at(vals, a)?
+                    let y = word_at(vals, b)?
+                    vals[dst] = if signed {
+                        if x.to_i32() > y.to_i32() { x } else { y }
+                    } else if x > y { x } else { y }
+                }
+                .Cmp { dst, op: cop, a, b, signed } => {
+                    preds[dst] = cmp_u32(cop, word_at(vals, a)?, word_at(vals, b)?, signed)
+                }
+                .ByteOffset { dst, base, index, scale } => {
+                    addrs[dst] = addrs[base] + word_at(vals, index)? * scale
+                }
+                .Load { dst, addr, kind } => {
+                    let at = addrs[addr]
+                    match kind {
+                        .U8 => {
+                            if at.to_u64() >= bytes.len() { fail refuse_run("load") }
+                            vals[dst] = bytes[at].to_u32()
+                        }
+                        .U32 | .I32 => {
+                            let wi = at / 4
+                            if wi.to_u64() >= words.len() { fail refuse_run("load") }
+                            vals[dst] = words[wi]
+                        }
+                    }
+                }
+                .Store { addr, src, kind } => {
+                    let at = addrs[addr]
+                    match kind {
+                        .U8 => {
+                            if at.to_u64() >= bytes.len() { fail refuse_run("store") }
+                            bytes[at] = (word_at(vals, src)? & 255).to_u8()
+                        }
+                        .I32 => {
+                            let wi = at / 4
+                            if wi.to_u64() >= words.len() { fail refuse_run("store") }
+                            words[wi] = word_at(vals, src)?
+                        }
+                    }
+                }
+                .Dot4 { dst, a, b, acc } => {
+                    vals[dst] = dp4a(word_at(vals, a)?, word_at(vals, b)?, word_at(vals, acc)?.to_i32()).to_u32()
+                }
+                .Copy { dst, src } => {
+                    if e.tys[dst] is .Pred { preds[dst] = pred_at(preds, src)? }
+                    else if e.tys[dst] is .Ptr { addrs[dst] = addrs[src] }
+                    else { vals[dst] = word_at(vals, src)? }
+                }
+                .PredWord { dst, src } => { vals[dst] = if pred_at(preds, src)? { 1 } else { 0 } }
+                .TruncU8 { dst, src } => { vals[dst] = word_at(vals, src)? & 255 }
+                .SextU8 { dst, src } => {
+                    let b = (word_at(vals, src)? & 255).to_u8().to_i8()
+                    vals[dst] = b.to_i32().to_u32()
+                }
+            }
+        }
+        match e.blocks[bb].term {
+            .Jump { target } => { bb = target }
+            .Branch { pred, then_bb, else_bb } => { bb = if pred_at(preds, pred)? { then_bb } else { else_bb } }
+            .Return => return
+        }
+    }
+    fail refuse_run("interpreter step limit")
+}

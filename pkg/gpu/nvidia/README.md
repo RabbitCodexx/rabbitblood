@@ -127,14 +127,15 @@ bootstrap workspace, which does not include `pkg/gpu`. Git for Windows provides
 about seven minutes on a Ryzen 7 7700:
 
 ```powershell
-git clone --depth 1 -b gpu/nvidia-direct -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/RabbitCodexx/rabbitblood.git
+git clone --depth 1 -b cursor/ptx-codegen-7f06 -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/RabbitCodexx/rabbitblood.git
 cd rabbitblood
 pwsh -File tools\install\install.ps1 -Version 0.0.26 -InstallRoot "$HOME\blood-0.0.26" -NoPathUpdate
 
 $seed = "$HOME\blood-0.0.26\bin\blood.exe"
 $root = (Get-Location).Path
 $boot = "$HOME\rb-bootstrap-ws"
-bash tools/stage-bootstrap-ws.sh $boot $root
+# Staging deletes $boot. Keep that folder out of OneDrive.
+& "$env:ProgramFiles\Git\bin\bash.exe" tools/stage-bootstrap-ws.sh $boot $root
 Push-Location $boot
 & $seed load --stage-only .
 & $seed build blood.drive.main -o "$root\blood.exe"
@@ -158,30 +159,20 @@ times every path on a real classifier. If the compiler can't find Clang, set
 `$env:BLOOD_CC` to the full path of `clang.exe`. The [Windows guide](../../../docs/windows-bootstrap.md)
 has more detail.
 
-To compare generated PTX with that hand-written kernel on the same card:
+To compare generated PTX with that hand-written kernel on the same card, run
+[`tools/verify-generated.ps1`](tools/verify-generated.ps1) from the repository
+root in PowerShell 7. Pass `-ModelDir` when the 10,000-image set is present.
+The script writes results under `-OutDir` (default `$HOME\rb-nvidia-verify`),
+never into the repo. Leave the generated-PTX macro unset afterwards so the
+hand-written `kernel[]` stays the default until those card scores match.
 
-```powershell
-.\blood.exe build --emit ptx gpu.probe -o probe.ptx
-.\blood.exe build --emit ptx gpu.nvidia.dense -o dense.ptx
-# dense.ptx must keep entry dense and nine parameters in host order.
+Regenerate [`dense_ptx.h`](dense_ptx.h) after a kernel change:
 
-# Generated path: add this flag to pkg/gpu/nvidia/package.blood, then rebuild.
-#   common: Link { c_sources: ["direct.c"], c_flags: ["-DRB_NVIDIA_USE_GENERATED_PTX"] }
-.\blood.exe build gpu.nvidia.smoke.main --release -o nvidia-generated.exe
-.\nvidia-generated.exe
-$LASTEXITCODE
-
-# Optional full score compare when MODEL_DIR holds the 10,000-image set:
-.\blood.exe build bench.gpu.main --release -o gpu-bench-hand.exe
-.\gpu-bench-hand.exe nvidia MODEL_DIR 10
-# rebuild with the generated flag, then:
-.\blood.exe build bench.gpu.main --release -o gpu-bench-generated.exe
-.\gpu-bench-generated.exe nvidia MODEL_DIR 10
+```text
+blood build --emit ptx gpu.nvidia.dense -o dense.ptx
 ```
 
-Both smoke runs must exit 0. Both bench runs check all 100,000 scores against
-the reference files and fail on a mismatch. Leave the macro unset to keep the
-hand-written `kernel[]` as the default until those card scores match.
+Then wrap that text with `compiler.kernel.ptx_header("dense_ptx", ptx)`.
 
 ## Credits
 

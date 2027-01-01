@@ -1,5 +1,27 @@
 /// Check direct calls from slot signatures only; a call in a constant needs the evaluator.
-namespace blood.check;
+namespace blood.check
+
+priv fn caller_is_kernel(env: Env) -> bool {
+    match env.d.kind {
+        blood.DefKind.Fn { func } => func.kernel
+        _ => false
+    }
+}
+
+priv fn call_refuse_device_host(env: Env, t: Target, at: blood.Site) fails { blood.Rejected } {
+    if caller_is_kernel(env) { return }
+    let name = if t.path.slots.len() != 0 && blood.row_at(env.sigs, t.path) is Option.Some(row)
+        && row.to_u64() < env.sigs.names.len() { env.sigs.names[row.to_u64()].clone() } else { "" }
+    if name.starts_with("gpu.kernel.") || name.starts_with("gpu:gpu.kernel.") {
+        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`$name` is legal only inside a `@kernel` function" }])
+    }
+    match t.sig.node {
+        blood.SigNode.Fn { kernel, .. } if kernel => {
+            fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "host code cannot call `@kernel` function `$name`" }])
+        }
+        _ => ()
+    }
+}
 
 @derive(Copy)
 priv enum LeadingDot { None, Concrete { hint: blood.TyId }, Open }
@@ -190,6 +212,7 @@ priv fn call_with_hint(
     match env.d.exprs[r.expr.id] {
         std.meta.ExprNode.Def { target: ref_, type_args } => {
             let t = target(env, ref_, at)?
+            call_refuse_device_host(env, t, at)?
             if call_closure_is_fiber_spawn(env, t) {
                 fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot use `std.tasks.fiber_spawn` as a function value: call it directly so its body cannot capture enclosing ambient services or callbacks" }])
             }
@@ -285,6 +308,7 @@ priv fn call_with_hint(
                     }
                 }
             }
+            call_refuse_device_host(env, t, at)?
             match dot_open {
                 Option.Some(value) => call_sealed_op(env, t.sig, t.path, value, at)?
                 Option.None => call_sealed_op(env, t.sig, t.path, member, at)?
