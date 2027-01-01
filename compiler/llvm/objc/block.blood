@@ -158,7 +158,7 @@ pub fn sig_block_kind_for(sig: CSignature, ci: u64) -> Option<ObjcBlockKind> {
 /// Compute exact 64-bit Apple 32-byte `Block_literal_1` header + optional `Once` atomic claim +
 /// captures, enforcing `PtrWidth.B64`, bounded type ids and representable signature/capture layouts
 /// ([[tramp_check_sig_ty]] / [[layout_or_gap]]), checked `u64` offset arithmetic,
-/// [[MAX_STACK_FRAME_BYTES]] (including alignment slack via [[fn_frame_charge]]), and each Zero-RC
+/// [[MAX_STACK_FRAME_BYTES]] (including alignment slack via [[fn_frame_place]]), and each Zero-RC
 /// tier's capture discipline.
 pub fn objc_block_layout(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, key: u32, kind: ObjcBlockKind, cb: CCallback) -> ObjcBlockLayout fails { BodyGap } {
     require_objc_block_b64(target, memo.abi.ptr)?
@@ -247,7 +247,7 @@ pub fn objc_block_layout(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, k
             }
             (mem_ty(m, mut memo, cty), cap_sa.size, cap_sa.align, false, false)
         }
-        fn_frame_charge(mut off, mut max_al, sz, al, "Objective-C block")?
+        fn_frame_place(mut off, mut max_al, sz, al, "Objective-C block")?
         offs.push(off - sz)
         caps.push(ObjcBlockCap { field_idx: 0u64, ty: cty, llvm_ty: store_ty, align: al, size: sz, by_ptr, is_slice, owns, is_move })
     }

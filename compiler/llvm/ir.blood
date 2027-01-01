@@ -27,9 +27,28 @@ pub struct IrAlloca { name: str, ty: str, align: u64, init: AllocaInit = AllocaI
 /// The label every definition's entry cells sit under.
 pub const ENTRY_ANCHOR: str = "entry_alloca:\n"
 
+/// The largest alignment a stack cell asks LLVM for. On Windows, LLVM touches a frame page by page
+/// and only then rounds the stack pointer down to the frame's alignment. Above 8 KiB that step can
+/// pass the three guard pages below the stack, so the next call would fault.
+pub const MAX_LLVM_CELL_ALIGN: u64 = 8192
+
+/// Spare bytes [[push_cell]] adds to find an aligned address itself, which [[fn_frame_charge]] counts.
+pub fn cell_spare_bytes(align: u64) -> u64 { if align > MAX_LLVM_CELL_ALIGN { align - MAX_LLVM_CELL_ALIGN } else { 0u64 } }
+
+/// Emits `name`, the address of an entry-block cell of `ty` aligned to `align`. Above
+/// [[MAX_LLVM_CELL_ALIGN]] the cell is `name.raw` and `name` its first aligned address.
+pub fn push_cell(mut out: str, name: str, ty: str, align: u64) {
+    let spare = cell_spare_bytes(align)
+    if spare == 0u64 {
+        out.push("  "); out.push(name); out.push(" = alloca "); out.push(ty); out.push(", align "); out.push_u64(align); out.push("\n")
+    } else {
+        out.push("  ${name}.raw = alloca <{ $ty, [$spare x i8] }>, align ${MAX_LLVM_CELL_ALIGN}\n  ${name}.int = ptrtoint ptr ${name}.raw to i64\n  ${name}.neg = sub i64 0, ${name}.int\n  ${name}.gap = and i64 ${name}.neg, ${align - 1u64}\n  ${name} = getelementptr inbounds i8, ptr ${name}.raw, i64 ${name}.gap\n")
+    }
+}
+
 pub fn push_ir_allocas(mut out: str, cells: Vec<IrAlloca>) {
     for i in 0..cells.len() {
-        out.push("  "); out.push(cells[i].name); out.push(" = alloca "); out.push(cells[i].ty); out.push(", align "); out.push_u64(cells[i].align); out.push("\n")
+        push_cell(mut out, cells[i].name, cells[i].ty, cells[i].align)
         match cells[i].init {
             AllocaInit.None => ()
             AllocaInit.ZeroBool => { out.push("  store i1 false, ptr "); out.push(cells[i].name); out.push(", align 1\n") }

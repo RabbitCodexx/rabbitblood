@@ -3514,7 +3514,7 @@ test "objc_block_layout enforces MAX_STACK_FRAME_BYTES and avoids u64 overflow a
     m.refs.push(tcallee(0xB020))
     let base = sample_wire_or_empty().module.functions[0].function.clone()
 
-    // Four 2^62-byte valid plain captures fail immediately on capture 0 via fn_frame_charge (before any u64 wrap).
+    // Four 2^62-byte valid plain captures fail immediately on capture 0 via fn_frame_place (before any u64 wrap).
     let cb4 = CCallback { params: [], ret: CRet.Void, target: Option.Some(20), captures: 4 }
     let r_rep4 = objc_test_layout_reason(m, base, [(4u32, ParamConvention.Read), (4u32, ParamConvention.Read), (4u32, ParamConvention.Read), (4u32, ParamConvention.Read)], 0u32, ObjcBlockKind.Repeatable, cb4)
     assert r_rep4 is Option.Some(msg) && msg.contains("stack frame size")
