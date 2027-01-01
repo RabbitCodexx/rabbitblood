@@ -41,6 +41,19 @@ if (-not (Test-Path -LiteralPath (Join-Path $root "pkg\gpu\nvidia\direct.c"))) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $script:ResultFile = Join-Path $OutDir "verify-generated.txt"
 Set-Content -LiteralPath $script:ResultFile -Value "verify-generated $(Get-Date -Format o)"
+$head = git rev-parse HEAD
+Assert-Exit "git rev-parse HEAD"
+Write-Result "head=$head"
+$bloodVersion = & $Blood --version
+Assert-Exit "blood --version"
+Write-Result "blood_version=$bloodVersion"
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+    $gpu = & nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+    Assert-Exit "nvidia-smi"
+    Write-Result "nvidia=$gpu"
+} else {
+    Write-Result "nvidia=nvidia-smi not found"
+}
 Write-Result "root=$root"
 Write-Result "blood=$Blood"
 Write-Result "out=$OutDir"
@@ -97,18 +110,21 @@ Write-Result "generated smoke exit 0"
 if ($ModelDir -ne "") {
     if (-not (Test-Path -LiteralPath $ModelDir)) { throw "MODEL_DIR not found: $ModelDir" }
     Write-Result "running hand bench nvidia"
-    & $handBench nvidia $ModelDir $Batches
+    $out = & $handBench nvidia $ModelDir $Batches
     Assert-Exit "hand bench nvidia"
+    $out | ForEach-Object { Write-Result $_ }
     Write-Result "hand bench nvidia exit 0"
 
     Write-Result "running generated bench nvidia"
-    & (Join-Path $OutDir "gpu-bench-generated.exe") nvidia $ModelDir $Batches
+    $out = & (Join-Path $OutDir "gpu-bench-generated.exe") nvidia $ModelDir $Batches
     Assert-Exit "generated bench nvidia"
+    $out | ForEach-Object { Write-Result $_ }
     Write-Result "generated bench nvidia exit 0"
 
     Write-Result "running hand bench direct3d"
-    & $handBench direct3d $ModelDir $Batches
+    $out = & $handBench direct3d $ModelDir $Batches
     Assert-Exit "hand bench direct3d"
+    $out | ForEach-Object { Write-Result $_ }
     Write-Result "hand bench direct3d exit 0"
 } else {
     Write-Result "MODEL_DIR omitted; skipped bench.gpu.main"
