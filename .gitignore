@@ -17,6 +17,12 @@ __pycache__/
 *.so
 *.dylib
 *.dSYM/
+mnist-cuda
+mnist-cuda.exe
+gen-model
+gen-model.exe
+scores.bin
+*.ptx
 .env
 .env.*
 # Generated signature indexes (regenerate via: blood-dev gen-std-sig [std|pkg])
