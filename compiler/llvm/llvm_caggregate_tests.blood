@@ -365,7 +365,7 @@ $body")
 
 /// `sh -c script` with the files as `$1`, `$2`: stdout and stderr captured.
 priv fn ca_sh(script: str, c: str, ll: str) -> std.sys.Command {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    let cmd: std.sys.Command = std.sys.command("sh")
     for a in ["-c", script.clone(), "ca", c.clone(), ll.clone()] { std.sys.arg(mut cmd, a.clone()) }
     cmd
 }
@@ -382,15 +382,27 @@ test "a live C oracle reads every record and slice exactly as the host target's 
     let shapes = ca_shapes(mut m)
     let probe = provide { std.sys.SystemProcess } { std.sys.run_batch([ca_sh("uname -sm", "", "")], 1)? }
     let host = probe[0].stdout.clone()
-    let t = if host.contains("x86_64") { LlvmTarget.X86_64Linux } else if host.contains("Darwin") { LlvmTarget.Aarch64MacOs } else { LlvmTarget.Aarch64Linux }
+    let t = if std.os.windows() { LlvmTarget.X86_64Windows } else if host.contains("x86_64") { LlvmTarget.X86_64Linux } else if host.contains("Darwin") { LlvmTarget.Aarch64MacOs } else { LlvmTarget.Aarch64Linux }
     let other = if t is LlvmTarget.X86_64Linux { LlvmTarget.Aarch64Linux } else { LlvmTarget.X86_64Linux }
     let triple = if t is LlvmTarget.X86_64Linux { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
     let cc = provide { std.os.Libc } { ir_judge_cc() }
     assert cc != ""
-    let run = "d=$$(mktemp -d) || exit 1; trap 'rm -rf \"$$d\"' EXIT; printf '%s' \"$$1\" > \"$$d/o.c\"; printf '%s' \"$$2\" > \"$$d/c.ll\"; \"$$3\" -w -O1 \"$$d/c.ll\" \"$$d/o.c\" -o \"$$d/run\" && \"$$d/run\"; echo exit=$$?"
-    let cross = "d=$$(mktemp -d) || exit 1; trap 'rm -rf \"$$d\"' EXIT; printf '%s' \"$$1\" > \"$$d/o.c\"; printf '%s' \"$$2\" > \"$$d/c.ll\"; \"$$3\" -w -O1 --target=$triple -c \"$$d/c.ll\" -o \"$$d/c.o\" && \"$$3\" -w -O1 --target=$triple -c \"$$d/o.c\" -o \"$$d/o.o\"; echo exit=$$?"
-    let outs = provide { std.sys.SystemProcess } { std.sys.run_batch([ca_sh_cc(run, ca_oracle_c(shapes, t), ca_oracle_ll(m, t, shapes)?, cc), ca_sh_cc(cross, ca_oracle_c(shapes, other), ca_oracle_ll(m, other, shapes)?, cc)], 2)? }
-    for o in outs { assert o.stdout.contains("exit=0") }
+    // The programs go through files: they are longer than a Windows command line.
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood-c-oracle")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/o.c", ca_oracle_c(shapes, t))?
+        shard_test_write("$dir/c.ll", ca_oracle_ll(m, t, shapes)?)?
+        shard_test_write("$dir/xo.c", ca_oracle_c(shapes, other))?
+        shard_test_write("$dir/xc.ll", ca_oracle_ll(m, other, shapes)?)?
+        let run = "cd \"$$1\" && \"$$3\" -w -O1 c.ll o.c -o run${std.os.EXE_SUFFIX} && ./run${std.os.EXE_SUFFIX}; echo exit=$$?"
+        let cross = "cd \"$$1\" && \"$$3\" -w -O1 --target=$triple -c xc.ll -o xc.o && \"$$3\" -w -O1 --target=$triple -c xo.c -o xo.o; echo exit=$$?"
+        let outs = provide { std.sys.SystemProcess } { std.sys.run_batch([ca_sh_cc(run, dir, "", cc), ca_sh_cc(cross, dir, "", cc)], 2)? }
+        for o in outs {
+            if !o.stdout.contains("exit=0") { std.rt.print_str("C oracle: ${o.stdout}${o.stderr}\n") }
+            assert o.stdout.contains("exit=0")
+        }
+    }
 }
 
 /// A triple the cross-ABI oracle asks clang about, and the ABI the classifier must answer with.

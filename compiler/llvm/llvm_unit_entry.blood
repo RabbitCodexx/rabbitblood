@@ -722,7 +722,7 @@ priv fn entry_emit_dispatch_body(dispatch_sym: UnitSym, blame: UnitSym, tests: V
             EntryTestResult.FallibleSret { enum_ty, size, align, .. }
             | EntryTestResult.FallibleNicheSret { enum_ty, size, align, .. } => {
                 fn_frame_charge(mut st.frame_bytes, mut st.frame_align, size, align, "test batch dispatcher")?
-                emit_ir3(mut st.reg_allocas, fe, "  ~0 = alloca ~1, align ~2\n", 0, ir_id("%areg_", dst), enum_ty, ir_id("", align))
+                push_cell(mut st.reg_allocas, ir_id("%areg_", dst), enum_ty, align)
             }
             EntryTestResult.FallibleNiche { tag: _, words } => {
                 fn_frame_charge(mut st.frame_bytes, mut st.frame_align, REG_AGGREGATE_BYTES, 8u64, "test batch dispatcher")?
@@ -1071,7 +1071,7 @@ priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option
             EntryTestResult.FallibleSret { enum_ty, size, align, .. }
             | EntryTestResult.FallibleNicheSret { enum_ty, size, align, .. } => {
                 fn_frame_charge(mut frame_bytes, mut frame_align, size, align, "program entry")?
-                out.push("  %main_sret = alloca $enum_ty, align $align\n")
+                push_cell(mut out, "%main_sret", enum_ty, align)
                 "%main_sret"
             }
             EntryTestResult.FallibleNiche { tag: _, words } => {

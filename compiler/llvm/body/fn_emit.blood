@@ -523,10 +523,21 @@ priv fn fn_frame_worst(total: u64, max_align: u64, site: str) -> u64 fails { Bod
     checked_add(rounded, slack) ?? fail BodyGap { reason: "$site: stack frame size overflow" }
 }
 
-/// Charges one entry-block `alloca` against `total` using checked alignment and addition,
+/// Charges one entry-block cell against `total`, with the spare bytes [[push_cell]] gives a cell
+/// aligned above [[MAX_LLVM_CELL_ALIGN]]. Refuses what [[fn_frame_place]] refuses.
+priv fn fn_frame_charge(mut total: u64, mut max_align: u64, size: u64, align: u64, site: str) fails { BodyGap } {
+    let spare = cell_spare_bytes(align)
+    if spare == 0u64 || align > MAX_STACK_FRAME_BYTES || (align & (align - 1u64)) != 0u64 {
+        return fn_frame_place(mut total, mut max_align, size, align, site)?
+    }
+    let whole = checked_add(size, spare) ?? fail BodyGap { reason: "$site: stack frame size overflow" }
+    fn_frame_place(mut total, mut max_align, whole, MAX_LLVM_CELL_ALIGN, site)?
+}
+
+/// Places `size` bytes at `align` after `total` using checked alignment and addition,
 /// refusing invalid alignments and any function whose combined local/register frame (including
 /// the realignment slack for the largest alignment) exceeds [[MAX_STACK_FRAME_BYTES]].
-priv fn fn_frame_charge(mut total: u64, mut max_align: u64, size: u64, align: u64, site: str) fails { BodyGap } {
+priv fn fn_frame_place(mut total: u64, mut max_align: u64, size: u64, align: u64, site: str) fails { BodyGap } {
     if align == 0u64 || (align & (align - 1u64)) != 0u64 {
         fail BodyGap { reason: "$site: invalid stack alignment ($align)" }
     }
@@ -631,7 +642,9 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 let align = sl.align
                 fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, align, "slot $id")?
                 let sname = static_slot_name(idu)
-                out.push("  "); out.push(sname); out.push(" = alloca "); push_mem_ty(mut out, m, mut memo, slot.ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                if align > MAX_LLVM_CELL_ALIGN { push_cell(mut out, sname, mem_ty(m, mut memo, slot.ty), align) } else {
+                    out.push("  "); out.push(sname); out.push(" = alloca "); push_mem_ty(mut out, m, mut memo, slot.ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                }
                 if slot.guarded {
                     fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
                     out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
@@ -685,7 +698,9 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                     let (ty, align): (str, u64) = reg_alloca_ty_align(m, mut memo, id)
                     let rsize = if rl.size < 16u64 && ty == WORD_PAIR_TY { 16u64 } else { rl.size }
                     fn_frame_charge(mut frame_bytes, mut frame_align, rsize, align, "register $i")?
-                    out.push("  %areg_"); out.push_u64(i); out.push(" = alloca "); out.push(ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                    if align > MAX_LLVM_CELL_ALIGN { push_cell(mut out, "%areg_$i", ty, align) } else {
+                        out.push("  %areg_"); out.push_u64(i); out.push(" = alloca "); out.push(ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                    }
                 }
                 RegHome.Dead | RegHome.BorrowPlace { .. } | RegHome.InlinePlace | RegHome.DestBuf { .. } => ()
                 RegHome.DestSret => fail BodyGap { reason: "register $i is homed at sret, which has no storage pointer" }

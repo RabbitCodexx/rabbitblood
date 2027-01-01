@@ -4032,8 +4032,8 @@ test "C23 #embed uses authoritative Clang header-include-file for warm cache, so
         }
         // Both blob.c (has_quoted_embed) and pure-embedded data.bin pin FileIds for hardlink soundness
         // (macOS Apple Clang may also list SDKSettings.json in the depfile).
-        let has_blob_ino = for (ip, _) in proof1.pragma_inodes { if ip.ends_with("/blob.c") { break true } } else { false }
-        let has_data_ino = for (ip, _) in proof1.pragma_inodes { if ip.ends_with("/data.bin") { break true } } else { false }
+        let has_blob_ino = for (ip, _) in proof1.pragma_inodes { if blood.drive_core.path_to_slashes(ip).ends_with("/blob.c") { break true } } else { false }
+        let has_data_ino = for (ip, _) in proof1.pragma_inodes { if blood.drive_core.path_to_slashes(ip).ends_with("/data.bin") { break true } } else { false }
         let has_cwd_pin = for (raw_p, _) in proof1.dotdot_deps { if raw_p == "." { break true } } else { false }
         assert has_blob_ino && has_data_ino && has_cwd_pin
         // Re-verify 0 probes on warm proof via shared CWD-snapshot retry helper.
@@ -4515,7 +4515,7 @@ test "C23 #embed uses authoritative Clang header-include-file for warm cache, so
                 return
             }
             let pinned_b = for (ip, _) in he_proof.pragma_inodes {
-                if ip.ends_with("/B/use.h") { break true }
+                if blood.drive_core.path_to_slashes(ip).ends_with("/B/use.h") { break true }
             } else { false }
             assert pinned_b
             npt_write("$dir/hl_emb/B/use.h", hl_use)?
@@ -4578,7 +4578,7 @@ test "C23 #embed validates #b2-hdr5 receipts and external pre-spawn confinement"
         let .Some(nl0) = (try valid_rcpt.find("\n")).ok() else { assert false; return }
         let hdr_line = valid_rcpt[0..nl0].clone()
         let lines = valid_rcpt[(nl0 + 1)..valid_rcpt.len()].clone().split("\n")
-        assert lines.len() >= 3 && lines[0].ends_with("/a.bin") && lines[1].ends_with("/b.bin")
+        assert lines.len() >= 3 && blood.drive_core.path_to_slashes(lines[0]).ends_with("/a.bin") && blood.drive_core.path_to_slashes(lines[1]).ends_with("/b.bin")
         let rv_a = lines[0].clone()
         let rv_b = lines[1].clone()
         let dep_tail = valid_rcpt[(nl0 + 1 + lines[0].len() + 1 + lines[1].len() + 1)..valid_rcpt.len()].clone()

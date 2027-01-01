@@ -1885,7 +1885,8 @@ priv fn objc_try_rt(target: str, apple_objc: bool, mode: RtMode) -> str fails { 
 }
 
 priv fn objc_try_sh(script: str, dir: str, arg2: str, arg3: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
-    shard_test_command(["-c", script.clone(), "sh", dir.clone(), arg2.clone(), arg3.clone()])?
+    // Clang ends lines with `\r\n` on Windows.
+    std.text.replace(shard_test_command(["-c", script.clone(), "sh", dir.clone(), arg2.clone(), arg3.clone()])?, "\r\n", "\n")
 }
 
 /// Each guard catches everything and is never inlined, so it says `nounwind` itself: the unit's
@@ -3514,7 +3515,7 @@ test "objc_block_layout enforces MAX_STACK_FRAME_BYTES and avoids u64 overflow a
     m.refs.push(tcallee(0xB020))
     let base = sample_wire_or_empty().module.functions[0].function.clone()
 
-    // Four 2^62-byte valid plain captures fail immediately on capture 0 via fn_frame_charge (before any u64 wrap).
+    // Four 2^62-byte valid plain captures fail immediately on capture 0 via fn_frame_place (before any u64 wrap).
     let cb4 = CCallback { params: [], ret: CRet.Void, target: Option.Some(20), captures: 4 }
     let r_rep4 = objc_test_layout_reason(m, base, [(4u32, ParamConvention.Read), (4u32, ParamConvention.Read), (4u32, ParamConvention.Read), (4u32, ParamConvention.Read)], 0u32, ObjcBlockKind.Repeatable, cb4)
     assert r_rep4 is Option.Some(msg) && msg.contains("stack frame size")

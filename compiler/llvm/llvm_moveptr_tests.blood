@@ -697,14 +697,14 @@ test "read BufSlice on move parameter does not disable H1 forwarding on a later 
         shard_test_write("$dir/bridge.ll", bridge)?
         shard_test_write("$dir/main.c", c_src)?
         let bcmd = std.sys.command(cc)
-        for arg in ["-O2", "-Wno-override-module", "$dir/fwd.ll", "$dir/wipe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin"] { std.sys.arg(mut bcmd, arg) }
+        for arg in ["-O2", "-Wno-override-module", "$dir/fwd.ll", "$dir/wipe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin${std.os.EXE_SUFFIX}"] { std.sys.arg(mut bcmd, arg) }
         let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
         if !(bout.status is std.sys.Exit.Code { code: 0 }) {
             std.os.remove_all(dir)?
             std.os.print("mp-slice link failed:\n${bout.stderr}\n")?
             fail std.sys.Nonzero { output: bout }
         }
-        let rcmd = std.sys.command("$dir/bin")
+        let rcmd = std.sys.command("$dir/bin${std.os.EXE_SUFFIX}")
         let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(rcmd)? }
         std.os.remove_all(dir)?
         assert rout.status is std.sys.Exit.Code { code: 0 }

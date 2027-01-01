@@ -255,7 +255,7 @@ priv fn dd_run_cmd(prog: str, args: [str], cwd: str, scrub: bool) -> bool needs 
 
 test "specialized cell drop compiles and executes LIFO order, spill, and mixed fields" {
     let m = dd_tree_module()
-    let target = if std.os.linux() { LlvmTarget.X86_64Linux } else { LlvmTarget.Aarch64MacOs }
+    let target = if std.os.windows() { LlvmTarget.X86_64Windows } else if std.os.linux() { LlvmTarget.X86_64Linux } else { LlvmTarget.Aarch64MacOs }
     let memo = emit_memo_for(m, target)
     let ids: Vec<u32> = [1, 2, 3, 4, 10]
     let g = glue_out(target)
@@ -285,7 +285,7 @@ test "specialized cell drop compiles and executes LIFO order, spill, and mixed f
     ir_hooked.push("define void @call_drop_1(ptr %p) #0 {\n  call void @__blood_drop_1(ptr nonnull %p)\n  ret void\n}\ndefine void @call_drop_2(ptr %p) #0 {\n  call void @__blood_drop_2(ptr nonnull %p)\n  ret void\n}\ndefine void @call_drop_3(ptr %p) #0 {\n  call void @__blood_drop_3(ptr nonnull %p)\n  ret void\n}\ndefine void @call_drop_4(ptr %p) #0 {\n  call void @__blood_drop_4(ptr nonnull %p)\n  ret void\n}\nattributes #0 = { nounwind }\nattributes #1 = { cold noreturn nounwind }\n")
 
     let drv: str = ""
-    drv.push("#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n")
+    drv.push("#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n")
     drv.push("typedef void *NVal;\n")
     drv.push("typedef struct { NVal l; NVal r; } TreeCell;\n")
     drv.push("typedef struct { uint64_t head; NVal tail; } ListCell;\n")
@@ -361,11 +361,11 @@ test "specialized cell drop compiles and executes LIFO order, spill, and mixed f
         defer { std.os.remove_all(dir) ?? () }
         shard_test_write("$dir/glue.ll", ir_hooked)?
         shard_test_write("$dir/driver.c", drv)?
-        let cargs: Vec<str> = ["-Wno-override-module", "-O2", "driver.c", "glue.ll", "-o", "run"]
+        let cargs: Vec<str> = ["-Wno-override-module", "-O2", "driver.c", "glue.ll", "-o", "run${std.os.EXE_SUFFIX}"]
         if std.os.linux() { cargs.push("-fsanitize=address") }
         assert dd_run_cmd(cc, cargs.view_of(), dir, false)?
-        assert dd_run_cmd("$dir/run", [], dir, false)?
-        assert dd_run_cmd("$dir/run", [], dir, true)?
+        assert dd_run_cmd("$dir/run${std.os.EXE_SUFFIX}", [], dir, false)?
+        assert dd_run_cmd("$dir/run${std.os.EXE_SUFFIX}", [], dir, true)?
     }
 }
 

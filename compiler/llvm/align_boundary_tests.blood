@@ -334,6 +334,39 @@ test "clang-23 compiles aligned const and empty-slice globals up to each object 
     }
 }
 
+test "a stack cell aligned past 8 KiB finds its own address, so Windows never skips its guard pages" {
+    let at_limit = ""
+    push_cell(mut at_limit, "%c", "[8192 x i8]", MAX_LLVM_CELL_ALIGN)
+    assert at_limit == "  %c = alloca [8192 x i8], align 8192\n"
+    assert cell_spare_bytes(MAX_LLVM_CELL_ALIGN) == 0u64 && cell_spare_bytes(65536u64) == 57344u64
+
+    // The spare bytes count toward the frame: 8 MiB at 8 MiB fits the 16 MiB limit once, not twice.
+    let total = 0u64
+    let widest = 16u64
+    fn_frame_charge(mut total, mut widest, 8388608u64, 8388608u64, "cell")?
+    assert total == 8388608u64 * 2u64 - MAX_LLVM_CELL_ALIGN && widest == MAX_LLVM_CELL_ALIGN
+    let twice = try {
+        fn_frame_charge(mut total, mut widest, 8388608u64, 8388608u64, "cell")?
+        ""
+    } catch {
+        BodyGap { reason } => reason
+    }
+    assert twice.contains("stack frame size")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for align in [8192u64, 16384u64, 65536u64, 1048576u64] {
+            let cell = ""
+            push_cell(mut cell, "%c", "[$align x i8]", align)
+            let ir = "target triple = \"x86_64-pc-windows-msvc\"\ndeclare void @use(ptr)\ndefine void @f() \"stack-probe-size\"=\"4096\" {\n${cell}  call void @use(ptr align $align %c)\n  ret void\n}\n"
+            let asm = ab_clang_check(cc, "x86_64-pc-windows-msvc", "-O2", true, "ab_cell_$align", ir)?
+            assert asm.contains("__chkstk") && asm.contains("andq\t$$-8192, %rsp")
+            assert align == 8192u64 || !asm.contains("andq\t$$-$align, %rsp")
+        }
+    }
+}
+
 @derive(Copy) @align(64) priv struct AbS64 { priv x: u64 }
 @derive(Copy) @align(128) priv struct AbS128 { priv x: u64 }
 @derive(Copy) @align(4096) priv struct AbS4096 { priv x: u64 }

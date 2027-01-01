@@ -25,10 +25,10 @@ priv fn require_target_ptr_width(ptr: PtrWidth, target: LlvmTarget, label: str) 
 }
 
 /// Charge `(size, align)` against `t`'s cumulative entry-block frame budget
-/// ([[MAX_STACK_FRAME_BYTES]] via [[fn_frame_charge]]) before emitting `alloca $ty, align $align`.
+/// ([[MAX_STACK_FRAME_BYTES]] via [[fn_frame_charge]]) before emitting the cell.
 pub fn tramp_alloca(mut t: Tramp, name: str, ty: str, size: u64, align: u64) fails { BodyGap } {
     fn_frame_charge(mut t.frame_bytes, mut t.frame_align, size, align, "trampoline")?
-    t.allocas.push("  $name = alloca $ty, align $align\n")
+    push_cell(mut t.allocas, name, ty, align)
 }
 
 /// Validate type-id bounds and layout of `ty` (plus the element types of `Slice`, `View`, `Mut`,

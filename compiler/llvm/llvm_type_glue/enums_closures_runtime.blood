@@ -790,8 +790,8 @@ priv fn write_closure_helpers_checked(mut out: GlueOut, m: BirModule, mut memo: 
         let plan = task_packet_plan(m, mut memo, body_fn, body, env.caps.len())?
         for i in 0..env.caps.len() {
             match plan.kinds[i] {
-                TaskCapKind.ByPtr => if env_capture_scratch_ty(m, mut memo, body.params[np + i], body_fn.params[np + i].ty) is Option.Some((sty, sal)) { glue_use(mut out, "@llvm.memcpy.p0.p0.i64"); out.body.push("  %vw_$i = alloca $sty, align $sal\n"); has_alloca = true }
-                TaskCapKind.ByValPlain { size, align, pkt_align } => if align > pkt_align { out.body.push("  %av_$i = alloca [$size x i8], align $align\n"); has_alloca = true }
+                TaskCapKind.ByPtr => if env_capture_scratch_ty(m, mut memo, body.params[np + i], body_fn.params[np + i].ty) is Option.Some((sty, sal)) { glue_use(mut out, "@llvm.memcpy.p0.p0.i64"); push_cell(mut out.body, "%vw_$i", sty, sal); has_alloca = true }
+                TaskCapKind.ByValPlain { size, align, pkt_align } => if align > pkt_align { push_cell(mut out.body, "%av_$i", "[$size x i8]", align); has_alloca = true }
                 _ => ()
             }
         }
@@ -848,7 +848,7 @@ priv fn write_closure_helpers_checked(mut out: GlueOut, m: BirModule, mut memo: 
         }
     } else {
         for i in 0..env.caps.len() {
-            if env_capture_scratch_ty(m, mut memo, body.params[np + i], body_fn.params[np + i].ty) is Option.Some((sty, sal)) { glue_use(mut out, "@llvm.memcpy.p0.p0.i64"); out.body.push("  %vw_$i = alloca $sty, align $sal\n"); has_alloca = true }
+            if env_capture_scratch_ty(m, mut memo, body.params[np + i], body_fn.params[np + i].ty) is Option.Some((sty, sal)) { glue_use(mut out, "@llvm.memcpy.p0.p0.i64"); push_cell(mut out.body, "%vw_$i", sty, sal); has_alloca = true }
         }
         for i in 0..env.caps.len() {
             out.body.push("  %cp_$i = getelementptr inbounds $st, ptr %env, i64 0, i64 $i\n  %c_$i = load ptr, ptr %cp_$i, align ${ptr_bytes(memo.abi.ptr)}\n")

@@ -486,8 +486,8 @@ test "clang compiles CpuHas x86-64-v3 probe IR and host execution matches cpu_su
         let _ = w32_run_out(cc, ["-O3", "-march=x86-64-v3", "-Wno-override-module", "-c", "$dir/normal.ll", "-o", "$dir/normal.o"])?
         let _ = w32_run_out(cc, ["-O3", "-march=x86-64-v3", "-Wno-override-module", "-c", "$dir/seeded.ll", "-o", "$dir/seeded.o"])?
         let _ = w32_run_out(cc, ["-O3", "-c", "$dir/main.c", "-o", "$dir/main.o"])?
-        let _ = w32_run_out(cc, ["-O3", "$dir/main.o", "$dir/normal.o", "$dir/seeded.o", "-o", "$dir/run"])?
-        let _ = w32_run_out("$dir/run", [])?
+        let _ = w32_run_out(cc, ["-O3", "$dir/main.o", "$dir/normal.o", "$dir/seeded.o", "-o", "$dir/run${std.os.EXE_SUFFIX}"])?
+        let _ = w32_run_out("$dir/run${std.os.EXE_SUFFIX}", [])?
     }
 }
 
@@ -610,7 +610,7 @@ test "x86_cpu_features_probe_ir handles synthetic CPUID/XCR0 cases and caches on
         defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
         shard_test_write("$dir/mock.ll", ll)?
         shard_test_write("$dir/main.c", c)?
-        let _ = w32_run_out(cc, ["-O2", "-Wno-override-module", "$dir/mock.ll", "$dir/main.c", "-o", "$dir/run"])?
-        let _ = w32_run_out("$dir/run", [])?
+        let _ = w32_run_out(cc, ["-O2", "-Wno-override-module", "$dir/mock.ll", "$dir/main.c", "-o", "$dir/run${std.os.EXE_SUFFIX}"])?
+        let _ = w32_run_out("$dir/run${std.os.EXE_SUFFIX}", [])?
     }
 }

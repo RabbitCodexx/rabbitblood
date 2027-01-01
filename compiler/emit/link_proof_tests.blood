@@ -96,6 +96,9 @@ priv fn lpt_coff_obj(drectve_opt: Option<str>, tag: [u8]) -> Vec<u8> {
     out
 }
 
+/// The file a static library `name` is linked from on this host: `name.lib` on Windows.
+priv fn lpt_static_lib(name: str) -> str { if std.os.windows() { "$name.lib" } else { "lib$name.a" } }
+
 /// Build a valid target-native 1-member `ar` archive (`.a` / `.lib`) whose member passes strict
 /// target inspection (Mach-O 64, ELF64, or COFF64) while embedding `tag` for digest distinctness.
 priv fn lpt_valid_ar_for(target: str, tag: str) -> Vec<u8> {
@@ -470,7 +473,7 @@ test "proves native inputs with zero double probes, optional= libs, ld_flags -lf
             return
         }
         let ar_opt_bytes = lpt_valid_ar_for(cc.target, "v1-archive-body")
-        std.os.replace_file("$dir/lib_late/libopt_lib.a", ar_opt_bytes.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file("$dir/lib_late/${lpt_static_lib("opt_lib")}", ar_opt_bytes.view_of(), std.os.Durability.RenameOnly)?
         let .Some(p_opt_present) = prove_native_inputs(opt_spec, .Test, .Executable, "", "$dir/objs", wrap_cc.clone(), cc.clone(), mut disk) else {
             assert false
             return
@@ -479,7 +482,7 @@ test "proves native inputs with zero double probes, optional= libs, ld_flags -lf
 
         // Negative search-directory probe + `ld_flags` `-lfoo` resolution + GNU ld ASCII script / thin archive / corrupt `ar` / `-static` / `-fuse-ld=*` / `-Wl,` fail-closed refusal!
         let ar_foo_bytes = lpt_valid_ar_for(cc.target, "archive-bytes-v1")
-        std.os.replace_file("$dir/lib_late/libfoo.a", ar_foo_bytes.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file("$dir/lib_late/${lpt_static_lib("foo")}", ar_foo_bytes.view_of(), std.os.Durability.RenameOnly)?
         let lib_spec = NativeLinkSpec {
             inputs: blood.drive_core.LinkInputs {
                 lib_dirs: ["$dir/lib_early", "$dir/lib_late"],
@@ -497,18 +500,18 @@ test "proves native inputs with zero double probes, optional= libs, ld_flags -lf
             assert false
             return
         }
-        std.os.replace_file("$dir/lib_early/libfoo.a", ar_foo_bytes.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file("$dir/lib_early/${lpt_static_lib("foo")}", ar_foo_bytes.view_of(), std.os.Durability.RenameOnly)?
         let .Some(p_early_same) = prove_native_inputs(lib_spec.clone(), .Test, .Executable, "", "$dir/objs", wrap_cc.clone(), cc.clone(), mut disk) else {
             assert false
             return
         }
         assert !p_late.input_digest.eq(p_early_same.input_digest)
-        std.os.unlink("$dir/lib_early/libfoo.a")?
+        std.os.unlink("$dir/lib_early/${lpt_static_lib("foo")}")?
 
         // GNU ld ASCII script (`INPUT(...)`), thin archive (`!<thin>\n`), and corrupt `!<arch>\ngarbage` in `-L` fail closed (`.None`)!
-        lpt_write("$dir/lib_early/libscript.a", "INPUT(libfoo.a)\n")?
-        lpt_write("$dir/lib_early/libthin.a", "!<thin>\n")?
-        lpt_write("$dir/lib_early/libcorrupt.a", "!<arch>\ngarbage-not-60-byte-header\n")?
+        lpt_write("$dir/lib_early/${lpt_static_lib("script")}", "INPUT(libfoo.a)\n")?
+        lpt_write("$dir/lib_early/${lpt_static_lib("thin")}", "!<thin>\n")?
+        lpt_write("$dir/lib_early/${lpt_static_lib("corrupt")}", "!<arch>\ngarbage-not-60-byte-header\n")?
         assert prove_native_inputs(
             NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["script"], lib_dirs: ["$dir/lib_early"] } },
             .Test, .Executable, "", "$dir/objs", wrap_cc.clone(), cc.clone(), mut disk,
@@ -1446,7 +1449,7 @@ test "link_package_with_proof reuses proof jobs on single-object tamper when inp
         let cc = probe_cc(wrap_cc.clone(), .Test)?
         let disk = blood.drive_core.system_disk()
         let ar_bytes = lpt_valid_ar_for(cc.target, "dup-lib")
-        std.os.replace_file("$dir/lib/libdup.a", ar_bytes.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file("$dir/lib/${lpt_static_lib("dup")}", ar_bytes.view_of(), std.os.Durability.RenameOnly)?
         let objs_dir = "$dir/objs"
         let target = blood.drive_core.Target.parse_or_host(cc.target)?
         let dup_lib_spec = NativeLinkSpec {
