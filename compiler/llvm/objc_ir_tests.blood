@@ -1885,7 +1885,8 @@ priv fn objc_try_rt(target: str, apple_objc: bool, mode: RtMode) -> str fails { 
 }
 
 priv fn objc_try_sh(script: str, dir: str, arg2: str, arg3: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
-    shard_test_command(["-c", script.clone(), "sh", dir.clone(), arg2.clone(), arg3.clone()])?
+    // Clang ends lines with `\r\n` on Windows.
+    std.text.replace(shard_test_command(["-c", script.clone(), "sh", dir.clone(), arg2.clone(), arg3.clone()])?, "\r\n", "\n")
 }
 
 /// Each guard catches everything and is never inlined, so it says `nounwind` itself: the unit's
