@@ -1,0 +1,34 @@
+/// Backend-neutral GPU kernel builtins. Legal in a `@kernel` body. A host
+/// call returns a dummy so the names type-check; the kernel compiler lowers
+/// the real device operations.
+namespace gpu.kernel
+
+pub fn thread_x() -> u32 { 0 }
+pub fn thread_y() -> u32 { 0 }
+pub fn block_dim_x() -> u32 { 0 }
+pub fn block_dim_y() -> u32 { 0 }
+pub fn block_x() -> u32 { 0 }
+pub fn block_y() -> u32 { 0 }
+
+/// Four signed bytes in each word, little-endian, accumulated into `i32`.
+pub fn dot4_i8(a: u32, b: u32, acc: i32) -> i32 {
+    let sum = acc
+    for i in 0..4 {
+        let shift = i.to_u32() * 8
+        let ab = ((a >> shift) & 255).to_u8().to_i8()
+        let bb = ((b >> shift) & 255).to_u8().to_i8()
+        sum += ab.to_i32() * bb.to_i32()
+    }
+    sum
+}
+
+/// Store one INT32 at byte index `at` in a `mut [u8]` destination.
+pub fn store_i32_le(mut dst: [u8], at: u32, value: i32) {
+    let bits = value.to_u32()
+    let i = at.to_u64()
+    if i + 4 > dst.len() { return }
+    dst[i] = (bits & 255).to_u8()
+    dst[i + 1] = ((bits >> 8) & 255).to_u8()
+    dst[i + 2] = ((bits >> 16) & 255).to_u8()
+    dst[i + 3] = ((bits >> 24) & 255).to_u8()
+}

@@ -1,0 +1,208 @@
+namespace compiler.kernel
+
+priv fn dense_like_module() -> Module {
+    let params: Vec<Param> = [
+        Param { name: "x", kind: .Ptr },
+        Param { name: "dst", kind: .Ptr },
+        Param { name: "n", kind: .U32 },
+    ]
+    let tys: Vec<Ty> = [.Ptr, .Ptr, .U32, .U32, .U32, .U32, .U32, .I32, .I32, .Pred, .Ptr]
+    let b0: Vec<Op> = [
+        .Param { dst: 0, index: 0 },
+        .Param { dst: 1, index: 1 },
+        .Param { dst: 2, index: 2 },
+        .Thread { dst: 3, op: .ThreadX },
+        .Thread { dst: 4, op: .BlockDimX },
+        .Thread { dst: 5, op: .BlockX },
+        .Bin { dst: 6, op: .Mul, a: 5, b: 4 },
+        .Bin { dst: 6, op: .Add, a: 6, b: 3 },
+        .Cmp { dst: 9, op: .Ge, a: 6, b: 2, signed: false },
+    ]
+    let b1: Vec<Op> = [
+        .ConstU32 { dst: 3, val: 3 },
+        .Not { dst: 4, src: 3 },
+        .Bin { dst: 5, op: .And, a: 2, b: 4 },
+        .ByteOffset { dst: 10, base: 0, index: 6, scale: 4 },
+        .Load { dst: 7, addr: 10, kind: .U32 },
+        .ConstI32 { dst: 8, val: 0 },
+        .Dot4 { dst: 8, a: 7, b: 7, acc: 8 },
+        .ByteOffset { dst: 10, base: 1, index: 6, scale: 1 },
+        .Store { addr: 10, src: 8, kind: .U8 },
+    ]
+    Module {
+        entries: [Entry {
+            name: "probe",
+            params,
+            tys,
+            blocks: [
+                Block { ops: b0, term: .Branch { pred: 9, then_bb: 2, else_bb: 1 } },
+                Block { ops: b1, term: .Return },
+                Block { ops: [], term: .Return },
+            ],
+        }],
+    }
+}
+
+test "emitted PTX names version 5.0, sm_61, 64-bit addresses, and a visible entry" {
+    let ptx = emit_ptx(dense_like_module())?
+    assert ptx.contains(".version 5.0")
+    assert ptx.contains(".target sm_61")
+    assert ptx.contains(".address_size 64")
+    assert ptx.contains(".visible .entry probe(")
+    assert ptx.contains("dp4a.s32.s32")
+    assert ptx.contains("not.b32")
+    assert ptx.contains("and.b32")
+}
+
+test "the printer refuses an empty module" {
+    assert (try emit_ptx(Module { entries: [] })) is .Err(.EmptyModule)
+}
+
+priv fn ty_u32() -> compiler.BirTypeNode { .Scalar { scalar: .U32 } }
+priv fn ty_i32() -> compiler.BirTypeNode { .Scalar { scalar: .I32 } }
+priv fn ty_u8() -> compiler.BirTypeNode { .Scalar { scalar: .U8 } }
+priv fn ty_slice(elem: u32) -> compiler.BirTypeNode { .Slice { elem } }
+
+priv fn inst(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { ownership: .None, origin: .None, op, body_start: 0, body_len: 0 }
+}
+
+priv fn probe_fn(move blocks: Vec<compiler.BirBlock>, move params: Vec<compiler.BirParam>, move slots: Vec<compiler.BirSlot>, ret: u32) -> compiler.BirFunction {
+    compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params, return_type: ret, slots, reg_types: [], blocks,
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+test "a subset kernel with a load, store, loop-shaped branch, and bitwise and-not lowers" {
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit, ty_u32(), ty_i32(), ty_u8(), .Bool, ty_slice(1), ty_slice(3), .Mut { elem: 6 },
+    ]
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "x", slot: 0, ty: 5, convention: .Read },
+        compiler.BirParam { name: "dst", slot: 1, ty: 7, convention: .Inout },
+        compiler.BirParam { name: "n", slot: 2, ty: 1, convention: .Read },
+    ]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "x", ty: 5, kind: .ParamBorrow },
+        compiler.BirSlot { id: 1, name: "dst", ty: 7, kind: .ParamInout },
+        compiler.BirSlot { id: 2, name: "n", ty: 1, kind: .ParamValue },
+    ]
+    let load_place = compiler.BirPlace {
+        root: 0,
+        projections: [.Index { index: 1, elem_ty: 1, bounds: compiler.Bounds.Checked }],
+    }
+    let store_place = compiler.BirPlace {
+        root: 1,
+        projections: [.Index { index: 1, elem_ty: 3, bounds: compiler.Bounds.Checked }],
+    }
+    let b0 = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [
+            inst(.LoadPlace { dst: 0, place: compiler.BirPlace { root: 2, projections: [] } }),
+            inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 0 } }),
+            inst(.Binary { dst: 2, operand_ty: 1, op: .Lt, lhs: 1, rhs: 0 }),
+        ],
+        term: .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None },
+    }
+    let b1 = compiler.BirBlock {
+        id: 1, label: "b1", loop_origin: .None,
+        insts: [
+            inst(.CheckBounds { place: load_place.clone(), index: 1 }),
+            inst(.LoadPlace { dst: 3, place: load_place }),
+            inst(.Const { dst: 4, value: .Scalar { scalar: .U32, bits: 3 } }),
+            inst(.Unary { dst: 5, ty: 1, op: .BitNot, src: 4 }),
+            inst(.Binary { dst: 6, operand_ty: 1, op: .BitAnd, lhs: 3, rhs: 5 }),
+            inst(.StorePlace { place: store_place, src: 6 }),
+        ],
+        term: .Jump { target: 2 },
+    }
+    let b2 = compiler.BirBlock {
+        id: 2, label: "b2", loop_origin: .None, insts: [],
+        term: .Return { value: 0, origin: .None },
+    }
+    let f = probe_fn([b0, b1, b2], params, slots, 0)
+    check_signature(types, f)?
+    let entry = lower_function(types, f, Map.new(), "probe")?
+    let ptx = emit_ptx(Module { entries: [entry] })?
+    assert ptx.contains(".visible .entry probe(")
+    assert ptx.contains("ld.global.u32")
+    assert ptx.contains("st.global.u8")
+    assert ptx.contains("not.b32")
+    assert ptx.contains("and.b32")
+}
+
+test "a kernel that allocates or uses a float is refused" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, ty_u32(), .Scalar { scalar: .F32 }]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<compiler.BirSlot> = [compiler.BirSlot { id: 0, name: "n", ty: 1, kind: .ParamValue }]
+    let alloc = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [inst(.BufNew { dst: 0, elem_ty: 1 })],
+        term: .Return { value: 0, origin: .None },
+    }
+    let f_alloc = probe_fn([alloc], params.clone(), slots.clone(), 0)
+    assert (try lower_function(types, f_alloc, Map.new(), "bad")) is .Err(.Refused { .. })
+    let flt = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 0 } })],
+        term: .Return { value: 0, origin: .None },
+    }
+    let f_flt = probe_fn([flt], params, slots, 0)
+    assert (try lower_function(types, f_flt, Map.new(), "bad")) is .Err(.Refused { .. })
+}
+
+test "a kernel that calls a normal function is refused" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, ty_u32()]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<compiler.BirSlot> = [compiler.BirSlot { id: 0, name: "n", ty: 1, kind: .ParamValue }]
+    let call = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [inst(.Call { dst: 0, callee: 0, args: [] })],
+        term: .Return { value: 0, origin: .None },
+    }
+    let names = Map.new<u32, str>()
+    names.insert(0, "app.helper")
+    let f = probe_fn([call], params, slots, 0)
+    match move (try lower_function(types, f, names, "bad")) {
+        .Err(.Refused { what }) => assert what.contains("call")
+        _ => assert false
+    }
+}
+
+test "dot4_i8 and gpu.kernel thread builtins lower to dp4a and special registers" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, ty_u32(), ty_i32()]
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        compiler.BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+        compiler.BirParam { name: "acc", slot: 2, ty: 2, convention: .Read },
+    ]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
+        compiler.BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
+        compiler.BirSlot { id: 2, name: "acc", ty: 2, kind: .ParamValue },
+    ]
+    let body = compiler.BirBlock {
+        id: 0, label: "b0", loop_origin: .None,
+        insts: [
+            inst(.Call { dst: 0, callee: 1, args: [] }),
+            inst(.LoadPlace { dst: 1, place: compiler.BirPlace { root: 0, projections: [] } }),
+            inst(.LoadPlace { dst: 2, place: compiler.BirPlace { root: 1, projections: [] } }),
+            inst(.LoadPlace { dst: 3, place: compiler.BirPlace { root: 2, projections: [] } }),
+            inst(.Call { dst: 4, callee: 2, args: [
+                .ByValue { reg: 1, convention: .Read },
+                .ByValue { reg: 2, convention: .Read },
+                .ByValue { reg: 3, convention: .Read },
+            ] }),
+        ],
+        term: .Return { value: 0, origin: .None },
+    }
+    let names = Map.new<u32, str>()
+    names.insert(1, "gpu.kernel.thread_x")
+    names.insert(2, "gpu.kernel.dot4_i8")
+    let f = probe_fn([body], params, slots, 0)
+    let ptx = emit_ptx(Module { entries: [lower_function(types, f, names, "dot")?] })?
+    assert ptx.contains("%tid.x")
+    assert ptx.contains("dp4a.s32.s32")
+}

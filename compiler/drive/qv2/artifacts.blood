@@ -976,7 +976,7 @@ priv fn qv2_binary_archived(
 }
 
 /// IR has its own report in both terminal and JSON formats.
-enum Artifacts { Built { text: str }, Ir(blood.emit.EmitIrReport) }
+enum Artifacts { Built { text: str }, Ir(blood.emit.EmitIrReport), Ptx { path: str } }
 
 /// Where [[qv2_artifacts]] stages emitted objects: `$db/k2-objects` for writable incremental
 /// builds, or disposable scratch (bypassing object receipts) for `--frozen` and cold-oracle runs.
@@ -1474,9 +1474,28 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { out, dev, emit_ir, emit_ptx, emit_header, rt_prefix, entry, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
+        if emit_ptx {
+            prefetched = Map.new()
+            blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            let prog = try { cs.closed_with_link(root.product, link)? } catch {
+                why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+            }
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let ptx = try { compiler.kernel.compile_ptx(prog, entry.clone())? } catch {
+                compiler.kernel.Fault.Refused { what } => fail HostRefusal { text: "kernel refused: $what" }
+                compiler.kernel.Fault.EmptyModule | compiler.kernel.Fault.EmptyName | compiler.kernel.Fault.BadParam
+                | compiler.kernel.Fault.BadType => fail HostRefusal { text: "kernel refused" }
+                compiler.kernel.Fault.BadValue { id } => fail HostRefusal { text: "kernel refused: bad value $id" }
+                compiler.kernel.Fault.BadBlock { id } => fail HostRefusal { text: "kernel refused: bad block $id" }
+            }
+            try { std.sys.Fs.write(out.clone(), std.bytes.of_str(ptx))? } catch {
+                std.sys.IoError { .. } => fail HostRefusal { text: "cannot write $out" }
+            }
+            return .Ptx { path: out.clone() }
+        }
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
         if emit_ir {
             prefetched = Map.new()

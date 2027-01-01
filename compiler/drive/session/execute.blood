@@ -721,10 +721,10 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     let db = inv.db.clone()
     let branch = inv.branch.clone()
     // An IR seed needs a valid target and SDK, but never asks the host linker for an image.
-    if cmd is .Build { kind, out, emit_header, emit_ir, .. } {
+    if cmd is .Build { kind, out, emit_header, emit_ir, emit_ptx, .. } {
         let triple = qv2_target_triple(cmd)
         // Refuse an invalid output path or target before build-product reuse or compilation.
-        let refusal = if emit_ir {
+        let refusal = if emit_ir || emit_ptx {
             blood.drive_core.apple_target_refusal(triple)
         } else if qv2_build_output_dir_refusal(out) is .Some(why) {
             Option<str>.Some(why)
@@ -745,7 +745,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
         if blood.drive_core.link_is_apple_app(pt) && blood.drive_core.apple_sdk_path(pt) is Option.None {
             return qv2_host_refused(HostRefusal { text: blood.drive_core.apple_sdk_missing_message(pt) }, fmt, 1u8)
         }
-        if !emit_ir && pt.is_android() && blood.drive_core.env_text("BLOOD_CC") == "" && blood.drive_core.android_ndk_clang() is Option.None {
+        if !emit_ir && !emit_ptx && pt.is_android() && blood.drive_core.env_text("BLOOD_CC") == "" && blood.drive_core.android_ndk_clang() is Option.None {
             return qv2_host_refused(HostRefusal { text: blood.drive_core.android_ndk_missing_message() }, fmt, 1u8)
         }
     }
@@ -1913,6 +1913,9 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
             .Ok(.Ir(report)) => {
                 warnings = move product.warnings
                 return qv2_emit_ir(report, fmt)
+            }
+            .Ok(.Ptx { path }) => {
+                return blood.diag.Rendered { text: "emit-ptx: $path\n", code: 0 }
             }
             .Ok(.Built { text }) => {
                 observed_cc = std.mem.take(mut product.observed_cc)

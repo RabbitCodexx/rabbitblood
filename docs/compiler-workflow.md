@@ -1,19 +1,19 @@
 # Working on the Blood compiler
 
-How to change `compiler/`, `std/` or `pkg/`. [`AGENTS.md`](../AGENTS.md) has the rules and wins where
-the two differ. [`SKILL.md`](../skills/blood/SKILL.md) teaches the language.
+How to change `compiler/`, `std/` or `pkg/`. [`AGENTS.md`](../AGENTS.md) wins where the two differ.
+[`SKILL.md`](../skills/blood/SKILL.md) teaches the language.
 
 ## Set up a checkout
 
-Work in a Git worktree with its own store, and record its files once:
+Work in a Git worktree with its own store, then record its files:
 
 ```sh
 blood load --stage-only .
 ```
 
-- `--stage-only` skips checking; `blood load .` checks the whole workspace.
-- The store lives in [the cache](#the-cache) (`--db DIR` overrides it). Keep it warm between runs.
-- Here, Blood uses the `std/` you're editing, not the compiler's bundled copy.
+- `--stage-only` skips checking; `blood load .` checks the workspace.
+- The store lives in [the cache](#the-cache) (`--db DIR` overrides it). Keep it warm.
+- Here, Blood uses the `std/` you edit, not the compiler's bundled copy.
 - Commands pick up edits automatically; `--read-only-store` disables that and refuses changed files.
 - `blood --version` prints the active compiler.
 
@@ -80,6 +80,7 @@ blood load --stage-only .
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
+| `--emit ptx` | `@kernel` PTX to `-o OUT.ptx` |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
 
 On Linux and macOS, a program that runs with ASan skips the runtime's cache of freed blocks, so a read of a

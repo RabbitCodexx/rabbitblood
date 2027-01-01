@@ -1,0 +1,58 @@
+/// Compile one closed kernel unit to PTX text.
+namespace compiler.kernel
+
+priv fn unit_name(sym: Option<compiler.SymbolName>, fallback: str) -> str {
+    match sym {
+        .Some(.Public { qualified, .. }) if qualified.len() > 0 => qualified.clone()
+        .Some(.Private { name, .. }) if name.len() > 0 => name.clone()
+        _ => fallback.clone()
+    }
+}
+
+priv fn short_name(name: str) -> str {
+    let at = 0
+    let last = 0
+    while at < name.len() {
+        if name.byte(at) == 46 { last = at + 1 }
+        at += 1
+    }
+    name[last..name.len()].clone()
+}
+
+priv fn callee_names(prog: blood.query.ClosedBundle, lu: blood.link.LinkUnit) -> Map<u32, str> {
+    let names = Map.new<u32, str>()
+    for i in 0..lu.refs.len() {
+        if lu.refs[i] is .Some(h) {
+            if prog.unit_by_hash.lookup(h) is .Some(row) {
+                let cu = prog.units[row]
+                names.insert(i.to_u32(), unit_name(cu.unit.symbol, h.hex()))
+            } else {
+                names.insert(i.to_u32(), h.hex())
+            }
+        }
+    }
+    names
+}
+
+priv fn find_entry(prog: blood.query.ClosedBundle, entry: str) -> Option<u64> {
+    for i in 0..prog.units.len() {
+        let name = unit_name(prog.units[i].unit.symbol, "")
+        let want = short_name(entry)
+        if name == entry || name == want || short_name(name) == want || name.ends_with(".$want") { return .Some(i) }
+    }
+    .None
+}
+
+/// Lower and print PTX for `entry` in a closed program. `entry` is a
+/// `@kernel` function name, qualified or short.
+pub fn compile_ptx(prog: blood.query.ClosedBundle, entry: str) -> str fails { Fault } {
+    let .Some(row) = find_entry(prog, entry) else { fail Fault.Refused { what: "missing kernel $entry" } }
+    let cu = prog.units[row]
+    let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
+        blood.Unsupported { .. } | std.Malformed { .. } => fail Fault.Refused { what: "kernel body" }
+    }
+    check_signature(cu.unit.unit.types, f)?
+    let names = callee_names(prog, cu.unit)
+    let lowered = lower_function(cu.unit.unit.types, f, names, short_name(unit_name(cu.unit.symbol, entry)))?
+    emit_ptx(Module { entries: [lowered] })?
+}

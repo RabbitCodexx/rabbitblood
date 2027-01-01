@@ -12,8 +12,14 @@
 #define RB_NVIDIA_LIBRARY L"nvcuda.dll"
 #endif
 
+#ifdef RB_NVIDIA_USE_GENERATED_PTX
+#include "dense_ptx.h"
+#endif
+
 // Hand-written PTX. The driver compiles it for the installed card. dp4a needs
 // PTX ISA 5.0 and sm_61, so the card needs compute capability 6.1 or later.
+// Define RB_NVIDIA_USE_GENERATED_PTX to load dense_ptx.h instead. The default
+// stays this reference string until generated scores match on a card.
 //   https://docs.nvidia.com/cuda/parallel-thread-execution/
 // One thread owns one (row, channel) pair. Four signed bytes share a word.
 // Word p of channel j sits at w[p * cols + j], so neighbouring threads read
@@ -191,8 +197,13 @@ static int open_device(void) {
     // Leave its scheduling flags to the application.
     if (cu.retain(&context, device)) { context = NULL; return 5; }
     if (!cu.push(context)) {
+#ifdef RB_NVIDIA_USE_GENERATED_PTX
+        status = cu.load(&module, dense_ptx) || cu.function(&dense, module, "dense") ? 4 :
+            (cu.stream(&queue, 0) ? 5 : 0);
+#else
         status = cu.load(&module, kernel) || cu.function(&dense, module, "dense") ? 4 :
             (cu.stream(&queue, 0) ? 5 : 0);
+#endif
         cu.pop(&old);
     }
     if (status) { int state = probe_state; shut_device(); probe_state = state; }

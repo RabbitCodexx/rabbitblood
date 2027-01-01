@@ -74,8 +74,19 @@ or waits for the last live plan to close.
 * One device, the first the driver lists. `CUDA_VISIBLE_DEVICES` is honored.
 * Up to 16 live plans. Calls from several threads are safe and run one at a time.
 
-The kernel is hand-written PTX in [`direct.c`](direct.c). The driver compiles it
-for the installed card and keeps the result in its own cache.
+The default kernel is still the hand-written PTX string `kernel[]` in
+[`direct.c`](direct.c). The driver compiles it for the installed card and keeps
+the result in its own cache. [`dense_kernel.blood`](dense_kernel.blood) is the
+same kernel written in the `@kernel` subset. After building a compiler that
+accepts `@kernel`:
+
+```text
+blood build --emit ptx gpu.nvidia.dense -o dense.ptx
+```
+
+Define `RB_NVIDIA_USE_GENERATED_PTX` and rebuild the host to load
+[`dense_ptx.h`](dense_ptx.h) instead of `kernel[]`. Leave the macro unset to
+keep the hand-written reference path. Direct3D 11 does not load CUDA libraries.
 
 ## Measured
 

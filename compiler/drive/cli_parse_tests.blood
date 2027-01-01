@@ -2669,7 +2669,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
 
     // Invalid and repeated `--emit` values.
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit=wasm"])?; false } catch {
-        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib or ir"
+        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib, ir or ptx"
         _ => ?
     }
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit", "exe", "--emit", "dylib"])?; false } catch {
@@ -2724,8 +2724,8 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     let build_usage = help_line_for_verb(bh, "usage: blood build")
     let build_flags = help_line_for_verb(bh, "flags:")
     assert has_flag_token(bh, "--emit") && has_flag_token(all, "--emit")
-    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir") && all.contains("--emit exe|dylib|cdylib|staticlib|ir")
-    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|ir | --export-rt]")
+    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir|ptx") && all.contains("--emit exe|dylib|cdylib|staticlib|ir|ptx")
+    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|ir|ptx | --export-rt]")
     assert has_flag_token(build_flags, "--export-rt")
     assert !build_flags.contains("--export-rt=")
     assert !build_flags.contains("--export-rt[")

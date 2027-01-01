@@ -1,0 +1,16 @@
+/// Minimal `@kernel` used to check PTX emission: thread indices, a global
+/// load and store, a counted loop, `dot4_i8`, and `& ~3`.
+namespace gpu
+
+@kernel
+pub fn probe(x: [u32], mut dst: [u8], n: u32) {
+    let i = gpu.kernel.block_x() * gpu.kernel.block_dim_x() + gpu.kernel.thread_x()
+    if i >= n { return }
+    let stride = (n + 3) & ~3
+    let acc = 0i32
+    for p in 0..n {
+        acc = gpu.kernel.dot4_i8(x[p], x[p], acc)
+    }
+    dst[i] = (std.num.min(std.num.max(acc, 0i32), 127i32)).to_u8()
+    let _ = stride
+}

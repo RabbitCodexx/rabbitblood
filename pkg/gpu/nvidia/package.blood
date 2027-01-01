@@ -4,7 +4,7 @@ Package {
     name: "gpu.nvidia"
     src: "."
     test_caps: [.Scheduler]
-    deps: [Dep { name: "gpu.d3d11", allow_ffi: true }]
+    deps: [Dep { name: "gpu.d3d11", allow_ffi: true }, Dep { name: "gpu" }]
     ffi: Ffi {
         symbols: [
             "rb_nvidia_prime", "rb_nvidia_open", "rb_nvidia_run", "rb_nvidia_close", "rb_nvidia_trim",

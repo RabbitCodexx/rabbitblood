@@ -1,0 +1,84 @@
+/// Backend-neutral kernel IR. Codegen reads only this IR. PTX version and SM
+/// target are printer choices, not IR fields. Later training ops can be added
+/// as new variants without changing `@kernel` source.
+namespace compiler.kernel
+
+@derive(Copy, Eq)
+pub enum Ty { U32, I32, Pred, Ptr }
+
+@derive(Copy, Eq)
+pub enum ParamKind { Ptr, U32 }
+
+@derive(Copy, Eq)
+pub enum ThreadOp { ThreadX, ThreadY, BlockDimX, BlockDimY, BlockX, BlockY }
+
+@derive(Copy, Eq)
+pub enum BinOp { Add, Sub, Mul, And, Or, Xor, Shl, Shr }
+
+@derive(Copy, Eq)
+pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+@derive(Copy, Eq)
+pub enum LoadKind { U8, U32, I32 }
+
+@derive(Copy, Eq)
+pub enum StoreKind { U8, I32 }
+
+pub struct Param {
+    pub name: str,
+    pub kind: ParamKind,
+}
+
+@derive(Copy)
+pub enum Op {
+    Param { dst: u32, index: u32 },
+    Thread { dst: u32, op: ThreadOp },
+    ConstU32 { dst: u32, val: u32 },
+    ConstI32 { dst: u32, val: i32 },
+    Bin { dst: u32, op: BinOp, a: u32, b: u32 },
+    Not { dst: u32, src: u32 },
+    Min { dst: u32, a: u32, b: u32, signed: bool },
+    Max { dst: u32, a: u32, b: u32, signed: bool },
+    Cmp { dst: u32, op: CmpOp, a: u32, b: u32, signed: bool },
+    ByteOffset { dst: u32, base: u32, index: u32, scale: u32 },
+    Load { dst: u32, addr: u32, kind: LoadKind },
+    Store { addr: u32, src: u32, kind: StoreKind },
+    Dot4 { dst: u32, a: u32, b: u32, acc: u32 },
+    Copy { dst: u32, src: u32 },
+}
+
+@derive(Copy)
+pub enum Term {
+    Jump { target: u32 },
+    Branch { pred: u32, then_bb: u32, else_bb: u32 },
+    Return,
+}
+
+pub struct Block {
+    pub ops: Vec<Op>,
+    pub term: Term,
+}
+
+pub struct Entry {
+    pub name: str,
+    pub params: Vec<Param>,
+    pub blocks: Vec<Block>,
+    pub tys: Vec<Ty>,
+}
+
+pub struct Module {
+    pub entries: Vec<Entry>,
+}
+
+@derive(Eq, Show)
+pub enum Fault {
+    EmptyModule,
+    EmptyName,
+    BadParam,
+    BadValue { id: u32 },
+    BadBlock { id: u32 },
+    BadType,
+    Refused { what: str },
+}
+
+pub fn ty_is_word(t: Ty) -> bool { t is .U32 || t is .I32 }
