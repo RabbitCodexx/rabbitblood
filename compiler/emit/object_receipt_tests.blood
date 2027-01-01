@@ -1184,7 +1184,7 @@ test "glue receipt key hashes only the support rows its own bucket emits" {
 fn ort_glue_specs_serial(specs: Vec<ShardSpec>, glue_refs: Map<str, blood.Hash>, defs: Map<str, compiler.IrGlueDef>, sup_types: Map<str, str>, sup_decls: Map<str, str>, sup_attrs: Map<str, str>, target: str, emitter: compiler.UnitEmitterId) -> Map<u8, (blood.Hash, Vec<ParGlueRef>)> {
     let buckets = [Vec.new<ParGlueRef>() for _b: u64 in 0..EMIT_GLUE_SHARD_COUNT.to_u64()]
     for sym in compiler.sorted_text(glue_refs.keys()) {
-        let gb = compiler.shard_index(sym, EMIT_GLUE_SHARD_COUNT)
+        let gb = compiler.shard_index(sym, direct_glue_count(target))
         if glue_refs.lookup(sym) is Option.Some { value: def } { buckets[gb.to_u64()].push(ParGlueRef { sym: sym.clone(), def }) }
     }
     let prefix = obj_receipt_glue_prefix(target, emitter, compiler.LocateMode.Off)
