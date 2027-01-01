@@ -1404,7 +1404,7 @@ test "glueset partial wiring publishes locally, hits without decoding, heals, fa
         assert local.publish_shard_glue(k1, f1.view_of())
         let fn_kind = ShardKind.FnShard { bucket: ShardBucket.body(0) }
         let fn_spec = ort_hash(501)
-        let full_bucket = compiler.shard_index("@ort_g1", EMIT_GLUE_SHARD_COUNT).to_u8()
+        let full_bucket = compiler.shard_index("@ort_g1", direct_glue_count(target)).to_u8()
         let empty_bucket: u8 = if full_bucket == 0 { 1 } else { 0 }
         let g_empty_kind = ShardKind.GlueShard { bucket: empty_bucket }
         let g_full_kind = ShardKind.GlueShard { bucket: full_bucket }
