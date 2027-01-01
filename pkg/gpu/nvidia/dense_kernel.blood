@@ -1,0 +1,26 @@
+/// MNIST INT8 `dense` kernel. Parameter order and launch shape match the
+/// hand-written PTX in `direct.c`: one thread owns one `(row, channel)` pair,
+/// four signed bytes share a word, and weight word `p` of channel `j` sits at
+/// `w[p * cols + j]`.
+namespace gpu.nvidia
+
+@kernel
+pub fn dense(
+    x: [u32], w: [u32], bias: [i32], mut dst: [u8],
+    rows: u32, words: u32, cols: u32, shift: u32, last: u32,
+) {
+    let channel = gpu.kernel.block_x() * gpu.kernel.block_dim_x() + gpu.kernel.thread_x()
+    let row = gpu.kernel.block_y() * gpu.kernel.block_dim_y() + gpu.kernel.thread_y()
+    if channel >= cols || row >= rows { return }
+    let acc = bias[channel]
+    for p in 0..words {
+        acc = gpu.kernel.dot4_i8(x[row * words + p], w[p * cols + channel], acc)
+    }
+    if last != 0 {
+        gpu.kernel.store_i32_le(mut dst, (row * cols + channel) * 4, acc)
+        return
+    }
+    let shifted = std.num.max(acc, 0i32).to_u32() >> shift
+    let hidden = std.num.min(shifted, 127)
+    dst[row * ((cols + 3) & ~3) + channel] = hidden.to_u8()
+}

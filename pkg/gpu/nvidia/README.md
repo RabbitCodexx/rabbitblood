@@ -74,8 +74,19 @@ or waits for the last live plan to close.
 * One device, the first the driver lists. `CUDA_VISIBLE_DEVICES` is honored.
 * Up to 16 live plans. Calls from several threads are safe and run one at a time.
 
-The kernel is hand-written PTX in [`direct.c`](direct.c). The driver compiles it
-for the installed card and keeps the result in its own cache.
+The default kernel is still the hand-written PTX string `kernel[]` in
+[`direct.c`](direct.c). The driver compiles it for the installed card and keeps
+the result in its own cache. [`dense_kernel.blood`](dense_kernel.blood) is the
+same kernel written in the `@kernel` subset. After building a compiler that
+accepts `@kernel`:
+
+```text
+blood build --emit ptx gpu.nvidia.dense -o dense.ptx
+```
+
+Define `RB_NVIDIA_USE_GENERATED_PTX` and rebuild the host to load
+[`dense_ptx.h`](dense_ptx.h) instead of `kernel[]`. Leave the macro unset to
+keep the hand-written reference path. Direct3D 11 does not load CUDA libraries.
 
 ## Measured
 
@@ -110,21 +121,31 @@ There is nothing to download yet, so build the compiler first. You need:
 
 Start from Anomaly's Blood 0.0.26 release. These commands put it in its own
 folder, leave your `PATH` alone and use it to build the RabbitBlood compiler.
-From a clean clone, that took about seven minutes on a Ryzen 7 7700:
+Blood 0.0.26 cannot parse `@kernel`, so the seed builds the compiler from the
+bootstrap workspace, which does not include `pkg/gpu`. Git for Windows provides
+`bash` for that staging step. From a clean clone, the earlier seed build took
+about seven minutes on a Ryzen 7 7700:
 
 ```powershell
-git clone --depth 1 -b gpu/nvidia-direct -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/RabbitCodexx/rabbitblood.git
+git clone --depth 1 -b cursor/ptx-codegen-7f06 -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/RabbitCodexx/rabbitblood.git
 cd rabbitblood
 pwsh -File tools\install\install.ps1 -Version 0.0.26 -InstallRoot "$HOME\blood-0.0.26" -NoPathUpdate
 
 $seed = "$HOME\blood-0.0.26\bin\blood.exe"
+$root = (Get-Location).Path
+$boot = "$HOME\rb-bootstrap-ws"
+# Staging deletes $boot. Keep that folder out of OneDrive.
+& "$env:ProgramFiles\Git\bin\bash.exe" tools/stage-bootstrap-ws.sh $boot $root
+Push-Location $boot
 & $seed load --stage-only .
-& $seed build blood.drive.main -o .\blood.exe
+& $seed build blood.drive.main -o "$root\blood.exe"
+Pop-Location
+.\blood.exe load --stage-only .
 .\blood.exe build --std-store .\std-store
 $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
 ```
 
-Then, in the same window, check the card:
+Then, in the same window, check the card with the default hand-written kernel:
 
 ```powershell
 .\blood.exe build gpu.nvidia.smoke.main --release -o nvidia-check.exe
@@ -137,6 +158,21 @@ implementation. A missing card is an error here. [`bench/gpu`](../../../bench/gp
 times every path on a real classifier. If the compiler can't find Clang, set
 `$env:BLOOD_CC` to the full path of `clang.exe`. The [Windows guide](../../../docs/windows-bootstrap.md)
 has more detail.
+
+To compare generated PTX with that hand-written kernel on the same card, run
+[`tools/verify-generated.ps1`](tools/verify-generated.ps1) from the repository
+root in PowerShell 7. Pass `-ModelDir` when the 10,000-image set is present.
+The script writes results under `-OutDir` (default `$HOME\rb-nvidia-verify`),
+never into the repo. Leave the generated-PTX macro unset afterwards so the
+hand-written `kernel[]` stays the default until those card scores match.
+
+Regenerate [`dense_ptx.h`](dense_ptx.h) after a kernel change:
+
+```text
+blood build --emit ptx gpu.nvidia.dense -o dense.ptx
+```
+
+Then wrap that text with `compiler.kernel.ptx_header("dense_ptx", ptx)`.
 
 ## Credits
 

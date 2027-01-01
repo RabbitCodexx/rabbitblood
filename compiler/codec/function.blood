@@ -19,6 +19,8 @@ pub const TAIL_TARGET: u8 = 128;
 pub const EXPORT_SIGNAL_SAFE: u8 = 128;
 /// Optional trailer byte for top-level `@interpolator` functions (distinct from `LANG_TRAILER` = 76).
 pub const INTERPOLATOR_TRAILER: u8 = 73u8;
+/// Optional trailer byte for top-level `@kernel` functions.
+pub const KERNEL_TRAILER: u8 = 75u8;
 /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
 /// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
 /// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
@@ -136,6 +138,11 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
         if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
         r.at = r.at + 1
     }
+    let kernel = site is FnSite.Item && r.at < bs.len && bs[r.at] == KERNEL_TRAILER
+    if kernel {
+        if interpolator || (tail & TAIL_INTRINSIC) != 0 || (tail & TAIL_EXPORT) != 0 { fail Malformed { at: r.at } }
+        r.at = r.at + 1
+    }
     let iface_start = match site { FnSite.Member { start } => start, FnSite.Item => 0 }
     if end > iface_start { iface.reserve((end - iface_start) + 6) }
     project_span(bs, r.projected, r.uses, iface_start, end, mut iface)?
@@ -143,9 +150,10 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     put_intrinsic_suffix(intrinsic, mut iface)
     if export_name is Option.Some { value } { put_str(mut iface, value) }
     if interpolator { iface.push(INTERPOLATOR_TRAILER) }
+    if kernel { iface.push(KERNEL_TRAILER) }
     r.locals = base; r.in_iface = true
     if site is FnSite.Member { r.type_params = ty_base }
-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features, kernel }
 }
 
 @inline
@@ -209,15 +217,19 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
         if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some { fail Malformed { at: out.len() } }
         out.push(INTERPOLATOR_TRAILER)
     }
+    if f.kernel {
+        if !(d.kind is blood.DefKind.Fn) || f.interpolator || f.intrinsic is Option.Some || f.export_name is Option.Some { fail Malformed { at: out.len() } }
+        out.push(KERNEL_TRAILER)
+    }
 }
 
 /// Conservative over-approximation of whether a valid `DefTag.Fn` canonical byte slice
 /// (`encode_into` / `SlotForm.canon`) carries a post-`annotated` trailer: `export_name`,
-/// `target_flag`, `intrinsic`, `interpolator`, or `LANG_TRAILER`. All five end in a non-zero
+/// `target_flag`, `intrinsic`, `interpolator`, `kernel`, or `LANG_TRAILER`. Those end in a non-zero
 /// byte (via `export_name_ok`, non-zero target option byte, [[intrinsic_name_ok]],
-/// `INTERPOLATOR_TRAILER`, and `lang_item_known`), whereas a plain function ends in `tail == 0`.
+/// `INTERPOLATOR_TRAILER`, `KERNEL_TRAILER`, and `lang_item_known`), whereas a plain function ends in `tail == 0`.
 /// May also return `true` for other non-zero tail bytes (`@inline`, `@cold`, non-default
-/// overflow). Guarantees no false negatives only for those five trailers; must not be used to
+/// overflow). Guarantees no false negatives only for those trailers; must not be used to
 /// detect `target_features` or `annotated`, which can end in `0x00`. Returns `false` on an
 /// empty slice, so callers that must fail closed should reject `canon.len() == 0` first.
 pub fn fn_may_have_trailer(canon: [u8]) -> bool {

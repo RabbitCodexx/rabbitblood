@@ -52,8 +52,8 @@ blood load --stage-only .
   in `.github/release/seed.json`, so a feature you add today can't be used there until the next
   release is pinned.
 - **Compile-time code** runs on the BIR VM (both `const` initializers and `@derive` expansion).
-- **Numbers need context.** Give the compiler version and the machine with every measurement.
-- **Something annoyed you?** File a GitHub issue labelled `pain` before you work around it.
+- **Numbers need context.** Name the compiler and machine with each measurement.
+- **Something annoyed you?** File a `pain` issue before working around it.
 
 ## Debug a test
 
@@ -80,6 +80,8 @@ blood load --stage-only .
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
+| `--emit ptx` | PTX |
+
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
 
 On Linux and macOS, a program that runs with ASan skips the runtime's cache of freed blocks, so a read of a

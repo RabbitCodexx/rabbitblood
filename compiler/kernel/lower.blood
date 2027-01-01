@@ -1,0 +1,516 @@
+/// Check a `@kernel` BIR body against the closed subset and lower it to kernel IR.
+/// Host BIR ops that a GPU kernel cannot use are refused by name.
+namespace compiler.kernel
+
+priv struct Lower {
+    tys: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    names: Map<u32, str>,
+    vals: Vec<u32>,
+    val_ty: Vec<Ty>,
+    slot_val: Vec<u32>,
+    next: u32,
+    blocks: Vec<Block>,
+    params: Vec<Param>,
+}
+
+priv fn refuse(what: str) -> Fault { Fault.Refused { what: what.clone() } }
+
+priv fn bir_ty(st: Lower, id: u32) -> compiler.BirTypeNode fails { Fault } {
+    if id.to_u64() >= st.tys.len() { fail refuse("type") }
+    st.tys[id].clone()
+}
+
+priv fn scalar_of(t: compiler.BirTypeNode) -> Option<compiler.BirScalar> {
+    match t {
+        .Scalar { scalar } => .Some(scalar)
+        _ => .None
+    }
+}
+
+priv fn kernel_ty_of(t: compiler.BirTypeNode) -> Option<Ty> {
+    match t {
+        .Bool => .Some(.Pred)
+        .Scalar { scalar: .U32 } | .Scalar { scalar: .U8 } => .Some(.U32)
+        .Scalar { scalar: .I32 } => .Some(.I32)
+        .Slice { .. } | .View { .. } | .Mut { .. } => .Some(.Ptr)
+        _ => .None
+    }
+}
+
+priv fn scale_of_elem(t: compiler.BirTypeNode) -> u32 fails { Fault } {
+    match t {
+        .Scalar { scalar: .U8 } => 1
+        .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } => 4
+        _ => fail refuse("slice element")
+    }
+}
+
+priv fn new_val(mut st: Lower, ty: Ty) -> u32 {
+    let id = st.next
+    st.next += 1
+    st.val_ty.push(ty)
+    id
+}
+
+priv fn set_reg(mut st: Lower, reg: u32, val: u32) {
+    while st.vals.len() <= reg.to_u64() { st.vals.push(std.u32.MAX) }
+    st.vals[reg] = val
+}
+
+priv fn get_reg(st: Lower, reg: u32) -> u32 fails { Fault } {
+    if reg.to_u64() >= st.vals.len() || st.vals[reg] == std.u32.MAX { fail refuse("undefined value") }
+    st.vals[reg]
+}
+
+priv fn signed_ty(st: Lower, ty: u32) -> bool fails { Fault } {
+    match bir_ty(st, ty)? {
+        .Scalar { scalar: .I32 } => true
+        _ => false
+    }
+}
+
+priv fn push_op(mut st: Lower, bi: u32, move op: Op) fails { Fault } {
+    if bi.to_u64() >= st.blocks.len() { fail Fault.BadBlock { id: bi } }
+    st.blocks[bi].ops.push(move op)
+}
+
+priv fn slot_index(st: Lower, slot: u32) -> u32 fails { Fault } {
+    if slot.to_u64() >= st.slot_val.len() || st.slot_val[slot] == std.u32.MAX { fail refuse("slot") }
+    st.slot_val[slot]
+}
+
+priv fn ensure_slot(mut st: Lower, slot: u32, ty: Ty) -> u32 fails { Fault } {
+    if slot.to_u64() >= st.slot_val.len() { fail refuse("slot $slot") }
+    if st.slot_val[slot] == std.u32.MAX {
+        st.slot_val[slot] = new_val(mut st, ty)
+    }
+    st.slot_val[slot]
+}
+
+priv fn load_place(mut st: Lower, bi: u32, dst_reg: u32, place: compiler.BirPlace) fails { Fault } {
+    if place.projections.len() == 0 {
+        let src = ensure_slot(mut st, place.root, .U32)?
+        let ty = st.val_ty[src]
+        let dst = new_val(mut st, ty)
+        push_op(mut st, bi, .Copy { dst, src })?
+        set_reg(mut st, dst_reg, dst)
+        return
+    }
+    if place.projections.len() != 1 { fail refuse("place") }
+    match place.projections[0] {
+        .Index { index, elem_ty, .. } => {
+            let base = slot_index(st, place.root)?
+            let idx0 = get_reg(st, index)?
+            let idx = new_val(mut st, .U32)
+            push_op(mut st, bi, .Copy { dst: idx, src: idx0 })?
+            let elem = bir_ty(st, elem_ty)?
+            let scale = scale_of_elem(elem)?
+            let addr = new_val(mut st, .Ptr)
+            push_op(mut st, bi, .ByteOffset { dst: addr, base, index: idx, scale })?
+            match elem {
+                .Scalar { scalar: .I32 } => {
+                    let dst = new_val(mut st, .I32)
+                    push_op(mut st, bi, .Load { dst, addr, kind: .I32 })?
+                    set_reg(mut st, dst_reg, dst)
+                }
+                .Scalar { scalar: .U32 } => {
+                    let dst = new_val(mut st, .U32)
+                    push_op(mut st, bi, .Load { dst, addr, kind: .U32 })?
+                    set_reg(mut st, dst_reg, dst)
+                }
+                .Scalar { scalar: .U8 } => {
+                    let dst = new_val(mut st, .U32)
+                    push_op(mut st, bi, .Load { dst, addr, kind: .U8 })?
+                    set_reg(mut st, dst_reg, dst)
+                }
+                _ => fail refuse("load type")
+            }
+        }
+        .Variant { .. } | .Field { .. } | .Deref { .. } | .UnionField { .. } => fail refuse("place")
+    }
+}
+
+priv fn store_place(mut st: Lower, bi: u32, place: compiler.BirPlace, src_reg: u32) fails { Fault } {
+    if place.projections.len() == 0 {
+        let src = get_reg(st, src_reg)?
+        let dst = ensure_slot(mut st, place.root, st.val_ty[src])?
+        push_op(mut st, bi, .Copy { dst, src })?
+        return
+    }
+    if place.projections.len() != 1 { fail refuse("place") }
+    match place.projections[0] {
+        .Index { index, elem_ty, .. } => {
+            let base = slot_index(st, place.root)?
+            let idx0 = get_reg(st, index)?
+            let idx = new_val(mut st, .U32)
+            push_op(mut st, bi, .Copy { dst: idx, src: idx0 })?
+            let elem = bir_ty(st, elem_ty)?
+            let src = get_reg(st, src_reg)?
+            match elem {
+                .Scalar { scalar: .U8 } => {
+                    if st.val_ty[src] is .I32 { fail refuse("store i32 to [u8]") }
+                    let addr = new_val(mut st, .Ptr)
+                    push_op(mut st, bi, .ByteOffset { dst: addr, base, index: idx, scale: 1 })?
+                    push_op(mut st, bi, .Store { addr, src, kind: .U8 })?
+                }
+                .Scalar { scalar: .I32 } => {
+                    let addr = new_val(mut st, .Ptr)
+                    push_op(mut st, bi, .ByteOffset { dst: addr, base, index: idx, scale: 4 })?
+                    push_op(mut st, bi, .Store { addr, src, kind: .I32 })?
+                }
+                .Scalar { scalar: .U32 } => {
+                    let addr = new_val(mut st, .Ptr)
+                    push_op(mut st, bi, .ByteOffset { dst: addr, base, index: idx, scale: 4 })?
+                    push_op(mut st, bi, .Store { addr, src, kind: .I32 })?
+                }
+                _ => fail refuse("store type")
+            }
+        }
+        .Variant { .. } | .Field { .. } | .Deref { .. } | .UnionField { .. } => fail refuse("place")
+    }
+}
+
+priv fn bin_of(op: compiler.BirBinOp) -> Option<BinOp> {
+    match op {
+        .IntAddChecked | .IntAddWrap | .IntAddNoWrap => .Some(.Add)
+        .IntSubChecked | .IntSubWrap | .IntSubNoWrap => .Some(.Sub)
+        .IntMulChecked | .IntMulWrap | .IntMulNoWrap => .Some(.Mul)
+        .BitAnd => .Some(.And)
+        .BitOr => .Some(.Or)
+        .BitXor => .Some(.Xor)
+        .ShlChecked | .ShlInRange | .ShlWrap => .Some(.Shl)
+        .ShrChecked | .ShrInRange | .ShrWrap => .Some(.Shr)
+        _ => .None
+    }
+}
+
+priv fn cmp_of(op: compiler.BirBinOp) -> Option<CmpOp> {
+    match op {
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        _ => .None
+    }
+}
+
+priv fn call_arg_reg(st: Lower, arg: compiler.BirCallArg) -> u32 fails { Fault } {
+    match arg {
+        .ByValue { reg, .. } => get_reg(st, reg)?
+        .ByPlace { place, .. } => {
+            if place.projections.len() != 0 { fail refuse("call argument") }
+            slot_index(st, place.root)?
+        }
+    }
+}
+
+priv fn canon_name(name: str) -> str {
+    let at = 0
+    while at < name.len() {
+        if name.byte(at) == 58 { return name[(at + 1)..name.len()].clone() }
+        at += 1
+    }
+    name.clone()
+}
+
+priv fn builtin_thread(name: str) -> Option<ThreadOp> {
+    let n = canon_name(name)
+    if n == "gpu.kernel.thread_x" { return .Some(.ThreadX) }
+    if n == "gpu.kernel.thread_y" { return .Some(.ThreadY) }
+    if n == "gpu.kernel.block_dim_x" { return .Some(.BlockDimX) }
+    if n == "gpu.kernel.block_dim_y" { return .Some(.BlockDimY) }
+    if n == "gpu.kernel.block_x" { return .Some(.BlockX) }
+    if n == "gpu.kernel.block_y" { return .Some(.BlockY) }
+    .None
+}
+
+priv fn is_dot4(name: str) -> bool { canon_name(name) == "gpu.kernel.dot4_i8" }
+
+priv fn is_store_i32(name: str) -> bool { canon_name(name) == "gpu.kernel.store_i32_le" }
+
+priv fn is_min(name: str) -> bool { canon_name(name) == "std.num.min" }
+priv fn is_max(name: str) -> bool { canon_name(name) == "std.num.max" }
+
+priv fn word_operand(mut st: Lower, bi: u32, val: u32) -> u32 fails { Fault } {
+    if st.val_ty[val] is .Pred {
+        let dst = new_val(mut st, .U32)
+        push_op(mut st, bi, .PredWord { dst, src: val })?
+        return dst
+    }
+    if st.val_ty[val] is .Ptr { fail refuse("pointer operand") }
+    val
+}
+
+priv fn lower_call(mut st: Lower, bi: u32, dst_reg: u32, callee: u32, args: Vec<compiler.BirCallArg>) fails { Fault } {
+    let name = st.names.get_cloned(callee) ?? ""
+    if name == "" { fail refuse("call") }
+    if builtin_thread(name) is .Some(op) {
+        if args.len() != 0 { fail refuse("call") }
+        let dst = new_val(mut st, .U32)
+        push_op(mut st, bi, .Thread { dst, op })?
+        set_reg(mut st, dst_reg, dst)
+        return
+    }
+    if is_dot4(name) {
+        if args.len() != 3 { fail refuse("dot4_i8") }
+        let a = call_arg_reg(st, args[0])?
+        let b = call_arg_reg(st, args[1])?
+        let acc = call_arg_reg(st, args[2])?
+        let dst = new_val(mut st, .I32)
+        push_op(mut st, bi, .Dot4 { dst, a, b, acc })?
+        set_reg(mut st, dst_reg, dst)
+        return
+    }
+    if is_store_i32(name) {
+        if args.len() != 3 { fail refuse("store_i32_le") }
+        let base = call_arg_reg(st, args[0])?
+        let index = call_arg_reg(st, args[1])?
+        let src = call_arg_reg(st, args[2])?
+        let addr = new_val(mut st, .Ptr)
+        push_op(mut st, bi, .ByteOffset { dst: addr, base, index, scale: 1 })?
+        push_op(mut st, bi, .Store { addr, src, kind: .I32 })?
+        return
+    }
+    if is_min(name) || is_max(name) {
+        if args.len() != 2 { fail refuse("min/max") }
+        let a = call_arg_reg(st, args[0])?
+        let b = call_arg_reg(st, args[1])?
+        let signed = st.val_ty[a] is .I32
+        let dst = new_val(mut st, if signed { .I32 } else { .U32 })
+        if is_min(name) { push_op(mut st, bi, .Min { dst, a, b, signed })? }
+        else { push_op(mut st, bi, .Max { dst, a, b, signed })? }
+        set_reg(mut st, dst_reg, dst)
+        return
+    }
+    fail refuse("call $name")
+}
+
+priv fn lower_op(mut st: Lower, bi: u32, op: compiler.BirOp) fails { Fault } {
+    match op {
+        .Const { dst, value } => {
+            match value {
+                .Bool { value: b } => {
+                    let v = new_val(mut st, .Pred)
+                    // Predicates are produced by compares; a bool const becomes 0/1 then cmp.
+                    let w = new_val(mut st, .U32)
+                    push_op(mut st, bi, .ConstU32 { dst: w, val: if b { 1 } else { 0 } })?
+                    let z = new_val(mut st, .U32)
+                    push_op(mut st, bi, .ConstU32 { dst: z, val: 0 })?
+                    push_op(mut st, bi, .Cmp { dst: v, op: .Ne, a: w, b: z, signed: false })?
+                    set_reg(mut st, dst, v)
+                }
+                .Scalar { scalar: .U32, bits } => {
+                    let v = new_val(mut st, .U32)
+                    push_op(mut st, bi, .ConstU32 { dst: v, val: bits.to_u32() })?
+                    set_reg(mut st, dst, v)
+                }
+                .Scalar { scalar: .I32, bits } => {
+                    let v = new_val(mut st, .I32)
+                    push_op(mut st, bi, .ConstI32 { dst: v, val: bits.to_i64().to_i32() })?
+                    set_reg(mut st, dst, v)
+                }
+                .Scalar { scalar: .U8, bits } => {
+                    let v = new_val(mut st, .U32)
+                    push_op(mut st, bi, .ConstU32 { dst: v, val: bits.to_u32() })?
+                    set_reg(mut st, dst, v)
+                }
+                .Scalar { scalar: .U64, bits } => {
+                    if bits > 4294967295 { fail refuse("u64") }
+                    let v = new_val(mut st, .U32)
+                    push_op(mut st, bi, .ConstU32 { dst: v, val: bits.to_u32() })?
+                    set_reg(mut st, dst, v)
+                }
+                .Unit => {
+                    let v = new_val(mut st, .U32)
+                    push_op(mut st, bi, .ConstU32 { dst: v, val: 0 })?
+                    set_reg(mut st, dst, v)
+                }
+                .Bool { .. } | .Scalar { .. } => fail refuse("const")
+            }
+        }
+        .Copy { dst, src } => {
+            let s = get_reg(st, src)?
+            let v = new_val(mut st, st.val_ty[s])
+            push_op(mut st, bi, .Copy { dst: v, src: s })?
+            set_reg(mut st, dst, v)
+        }
+        .Unary { dst, ty, op: uop, src } => {
+            match uop {
+                .BitNot => {
+                    let s = get_reg(st, src)?
+                    let v = new_val(mut st, if signed_ty(st, ty)? { .I32 } else { .U32 })
+                    push_op(mut st, bi, .Not { dst: v, src: s })?
+                    set_reg(mut st, dst, v)
+                }
+                .BoolNot => {
+                    let s = get_reg(st, src)?
+                    let z = new_val(mut st, .U32)
+                    push_op(mut st, bi, .ConstU32 { dst: z, val: 0 })?
+                    // bool not: compare pred via xor of 0/1 is heavier; refuse unless we materialize.
+                    let _ = s
+                    fail refuse("bool not")
+                }
+                .IntNegChecked | .IntNegWrap | .IntNegNoWrap | .FloatNeg | .TrailingZeros
+                | .LeadingZeros | .PopCount | .SwapBytes => fail refuse("unary")
+            }
+        }
+        .Binary { dst, operand_ty, op: bop, lhs, rhs } => {
+            let a0 = get_reg(st, lhs)?
+            let b0 = get_reg(st, rhs)?
+            let a = word_operand(mut st, bi, a0)?
+            let b = word_operand(mut st, bi, b0)?
+            if cmp_of(bop) is .Some(cop) {
+                let v = new_val(mut st, .Pred)
+                let signed = if st.val_ty[a] is .I32 || st.val_ty[b] is .I32 { true } else { signed_ty(st, operand_ty)? }
+                push_op(mut st, bi, .Cmp { dst: v, op: cop, a, b, signed })?
+                set_reg(mut st, dst, v)
+            } else if bin_of(bop) is .Some(bop2) {
+                let signed = signed_ty(st, operand_ty)?
+                let v = new_val(mut st, if signed { .I32 } else { .U32 })
+                push_op(mut st, bi, .Bin { dst: v, op: bop2, a, b })?
+                set_reg(mut st, dst, v)
+            } else {
+                fail refuse("binary")
+            }
+        }
+        .Cast { dst, src_ty, dst_ty, kind, src } => {
+            match kind {
+                .IntTrunc | .IntExtendSigned | .IntExtendUnsigned | .Bitcast => {
+                    let s0 = get_reg(st, src)?
+                    let s = word_operand(mut st, bi, s0)?
+                    let src_node = bir_ty(st, src_ty)?
+                    let dst_node = bir_ty(st, dst_ty)?
+                    let src_u64 = match src_node { .Scalar { scalar: .U64 } => true, _ => false }
+                    let dst_u64 = match dst_node { .Scalar { scalar: .U64 } => true, _ => false }
+                    if src_u64 || dst_u64 {
+                        // BIR widens slice indices to u64. Keep the 32-bit kernel value.
+                        let dt = if dst_u64 { Ty.U32 } else { kernel_ty_of(dst_node) ?? fail refuse("cast") }
+                        let v = new_val(mut st, dt)
+                        push_op(mut st, bi, .Copy { dst: v, src: s })?
+                        set_reg(mut st, dst, v)
+                        return
+                    }
+                    let dt = kernel_ty_of(dst_node) ?? fail refuse("cast")
+                    let v = new_val(mut st, dt)
+                    match kind {
+                        .IntTrunc => {
+                            match dst_node {
+                                .Scalar { scalar: .U8 } => push_op(mut st, bi, .TruncU8 { dst: v, src: s })?
+                                .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } => push_op(mut st, bi, .Copy { dst: v, src: s })?
+                                _ => fail refuse("cast")
+                            }
+                        }
+                        .IntExtendSigned => {
+                            match src_node {
+                                .Scalar { scalar: .U8 } => push_op(mut st, bi, .SextU8 { dst: v, src: s })?
+                                _ => push_op(mut st, bi, .Copy { dst: v, src: s })?
+                            }
+                        }
+                        .IntExtendUnsigned | .Bitcast => push_op(mut st, bi, .Copy { dst: v, src: s })?
+                        _ => fail refuse("cast")
+                    }
+                    set_reg(mut st, dst, v)
+                }
+                .IntToFloatSigned | .IntToFloatUnsigned | .FloatToIntSatSigned
+                | .FloatToIntSatUnsigned | .FloatExtend | .FloatTrunc => fail refuse("float")
+            }
+        }
+        .LoadPlace { dst, place } => load_place(mut st, bi, dst, place)?
+        .StorePlace { place, src } => store_place(mut st, bi, place, src)?
+        .CheckBounds { .. } => ()
+        .DropSlot { .. } => ()
+        .Call { dst, callee, args } => lower_call(mut st, bi, dst, callee, args)?
+        .TakeSlot { dst, slot } => {
+            let src = slot_index(st, slot)?
+            let v = new_val(mut st, st.val_ty[src])
+            push_op(mut st, bi, .Copy { dst: v, src })?
+            set_reg(mut st, dst, v)
+        }
+        _ => fail refuse("op")
+    }
+}
+
+priv fn lower_term(st: Lower, term: compiler.BirTerminator) -> Term fails { Fault } {
+    match term {
+        .Jump { target } => .Jump { target }
+        .Branch { cond, then_bb, else_bb, .. } => .Branch { pred: get_reg(st, cond)?, then_bb, else_bb }
+        .Return { .. } => .Return
+        .Trap { .. } => fail refuse("trap")
+        .Switch { .. } => fail refuse("switch")
+        .Interrupt { .. } => fail refuse("interrupt")
+    }
+}
+
+priv fn param_kind(st: Lower, ty: u32) -> ParamKind fails { Fault } {
+    match bir_ty(st, ty)? {
+        .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } => .U32
+        .Scalar { scalar: .U64 } => fail refuse("u64")
+        .Slice { elem } => {
+            match bir_ty(st, elem)? {
+                .Scalar { scalar: .U32 } | .Scalar { scalar: .I32 } | .Scalar { scalar: .U8 } => .Ptr
+                _ => fail refuse("parameter type")
+            }
+        }
+        .Mut { elem } => param_kind(st, elem)?
+        .View { elem } => param_kind(st, elem)?
+        _ => fail refuse("parameter type")
+    }
+}
+
+/// Lower one checked kernel BIR function. `names` maps BIR callee indexes to
+/// qualified names so builtins and `std.num.min` / `max` can be recognized.
+pub fn lower_function(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, names: Map<u32, str>, entry_name: str) -> Entry fails { Fault } {
+    if f.params.len() == 0 && entry_name.len() == 0 { fail Fault.EmptyName }
+    let mut_params: Vec<Param> = []
+    let slot_val: Vec<u32> = Vec.filled(f.slots.len(), std.u32.MAX)
+    let st = Lower {
+        tys: types.clone(), f: f.clone(), names: names.clone(), vals: [], val_ty: [], slot_val, next: 0,
+        blocks: [], params: mut_params,
+    }
+    for p in f.params {
+        let kind = param_kind(st, p.ty)?
+        st.params.push(Param { name: p.name.clone(), kind })
+    }
+    for i in 0..f.blocks.len() {
+        st.blocks.push(Block { ops: [], term: .Return })
+    }
+    // Materialize parameters in the entry block.
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let ty = if st.params[i].kind is .Ptr { Ty.Ptr } else if bir_ty(st, p.ty)? is .Scalar { scalar: .I32 } { Ty.I32 } else { Ty.U32 }
+        let dst = new_val(mut st, ty)
+        push_op(mut st, 0, .Param { dst, index: i.to_u32() })?
+        if p.slot.to_u64() >= st.slot_val.len() { fail refuse("parameter slot") }
+        st.slot_val[p.slot] = dst
+    }
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for inst in blk.insts { lower_op(mut st, bi.to_u32(), inst.op)? }
+        st.blocks[bi].term = lower_term(st, blk.term)?
+    }
+    Entry { name: entry_name.clone(), params: st.params, blocks: st.blocks, tys: st.val_ty }
+}
+
+/// Check kernel parameter and return types before lowering.
+pub fn check_signature(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) fails { Fault } {
+    match bir_ty_raw(types, f.return_type)? {
+        .Unit => ()
+        _ => fail refuse("return type")
+    }
+    if f.needs.len() != 0 { fail refuse("needs") }
+    if f.fails is .Some(_) { fail refuse("fails") }
+    for p in f.params {
+        let _ = param_kind(Lower {
+            tys: types.clone(), f: f.clone(), names: Map.new(), vals: [], val_ty: [],
+            slot_val: [], next: 0, blocks: [], params: [],
+        }, p.ty)?
+    }
+}
+
+priv fn bir_ty_raw(types: Vec<compiler.BirTypeNode>, id: u32) -> compiler.BirTypeNode fails { Fault } {
+    if id.to_u64() >= types.len() { fail refuse("type") }
+    types[id].clone()
+}

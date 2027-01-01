@@ -1,0 +1,387 @@
+/// NVIDIA PTX printer for kernel IR. Emits PTX ISA 5.0, `.target sm_61`,
+/// 64-bit addresses. The printer is the only place PTX names appear.
+namespace compiler.kernel
+
+priv fn push_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0 {
+        out.push_byte(48)
+        return
+    }
+    let digits: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    let cur = v
+    while cur > 0 {
+        digits[n] = (48 + (cur % 10)).to_u8()
+        cur = cur / 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        out.push_byte(digits[n])
+    }
+}
+
+priv fn push_i32(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0 {
+        out.push_byte(45)
+        push_u64(mut out, (0i64 - v.to_i64()).to_u64())
+    } else {
+        push_u64(mut out, v.to_u64())
+    }
+}
+
+priv struct Regs {
+    pred: Vec<u32>,
+    word: Vec<u32>,
+    ptr: Vec<u32>,
+    n_pred: u32,
+    n_word: u32,
+    n_ptr: u32,
+}
+
+priv fn assign_regs(tys: Vec<Ty>) -> Regs {
+    let pred: Vec<u32> = Vec.filled(tys.len(), 0)
+    let word: Vec<u32> = Vec.filled(tys.len(), 0)
+    let ptr: Vec<u32> = Vec.filled(tys.len(), 0)
+    let n_pred: u32 = 0
+    let n_word: u32 = 0
+    let n_ptr: u32 = 0
+    for i in 0..tys.len() {
+        match tys[i] {
+            .Pred => { pred[i] = n_pred; n_pred += 1 }
+            .Ptr => { ptr[i] = n_ptr; n_ptr += 1 }
+            .U32 | .I32 => { word[i] = n_word; n_word += 1 }
+        }
+    }
+    Regs { pred, word, ptr, n_pred, n_word, n_ptr }
+}
+
+priv fn push_p(mut out: std.bytes.Bytes, regs: Regs, id: u32) {
+    out.push_str("%p")
+    push_u64(mut out, regs.pred[id].to_u64())
+}
+
+priv fn push_r(mut out: std.bytes.Bytes, regs: Regs, id: u32) {
+    out.push_str("%r")
+    push_u64(mut out, regs.word[id].to_u64())
+}
+
+priv fn push_a(mut out: std.bytes.Bytes, regs: Regs, id: u32) {
+    out.push_str("%rd")
+    push_u64(mut out, regs.ptr[id].to_u64())
+}
+
+priv fn thread_sreg(op: ThreadOp) -> str {
+    match op {
+        .ThreadX => "%tid.x"
+        .ThreadY => "%tid.y"
+        .BlockDimX => "%ntid.x"
+        .BlockDimY => "%ntid.y"
+        .BlockX => "%ctaid.x"
+        .BlockY => "%ctaid.y"
+    }
+}
+
+priv fn bin_ptx(op: BinOp, signed: bool) -> str {
+    match op {
+        .Add => if signed { "add.s32" } else { "add.u32" }
+        .Sub => if signed { "sub.s32" } else { "sub.u32" }
+        .Mul => "mul.lo.u32"
+        .And => "and.b32"
+        .Or => "or.b32"
+        .Xor => "xor.b32"
+        .Shl => "shl.b32"
+        .Shr => if signed { "shr.s32" } else { "shr.u32" }
+    }
+}
+
+priv fn cmp_name(op: CmpOp) -> str {
+    match op {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+    }
+}
+
+priv fn word_signed(tys: Vec<Ty>, id: u32) -> bool {
+    id.to_u64() < tys.len() && tys[id] is .I32
+}
+
+priv fn need_id(tys: Vec<Ty>, id: u32) fails { Fault } {
+    if id.to_u64() >= tys.len() { fail Fault.BadValue { id } }
+}
+
+priv fn emit_op(mut out: std.bytes.Bytes, op: Op, tys: Vec<Ty>, params: Vec<Param>, regs: Regs) fails { Fault } {
+    match op {
+        .Param { dst, index } => {
+            need_id(tys, dst)?
+            if index.to_u64() >= params.len() { fail Fault.BadParam }
+            let p = params[index]
+            if p.kind is .Ptr {
+                out.push_str("    ld.param.u64 ")
+                push_a(mut out, regs, dst)
+                out.push_str(", [${p.name}];\n")
+                out.push_str("    cvta.to.global.u64 ")
+                push_a(mut out, regs, dst)
+                out.push_str(", ")
+                push_a(mut out, regs, dst)
+                out.push_str(";\n")
+            } else {
+                out.push_str("    ld.param.u32 ")
+                push_r(mut out, regs, dst)
+                out.push_str(", [${p.name}];\n")
+            }
+        }
+        .Thread { dst, op: top } => {
+            need_id(tys, dst)?
+            out.push_str("    mov.u32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ${thread_sreg(top)};\n")
+        }
+        .ConstU32 { dst, val } => {
+            need_id(tys, dst)?
+            out.push_str("    mov.u32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_u64(mut out, val.to_u64())
+            out.push_str(";\n")
+        }
+        .ConstI32 { dst, val } => {
+            need_id(tys, dst)?
+            out.push_str("    mov.s32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_i32(mut out, val)
+            out.push_str(";\n")
+        }
+        .Bin { dst, op: bop, a, b } => {
+            need_id(tys, dst)?; need_id(tys, a)?; need_id(tys, b)?
+            out.push_str("    ${bin_ptx(bop, word_signed(tys, dst))} ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, a)
+            out.push_str(", ")
+            push_r(mut out, regs, b)
+            out.push_str(";\n")
+        }
+        .Not { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            out.push_str("    not.b32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, src)
+            out.push_str(";\n")
+        }
+        .Min { dst, a, b, signed } => {
+            need_id(tys, dst)?; need_id(tys, a)?; need_id(tys, b)?
+            out.push_str(if signed { "    min.s32 " } else { "    min.u32 " })
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, a)
+            out.push_str(", ")
+            push_r(mut out, regs, b)
+            out.push_str(";\n")
+        }
+        .Max { dst, a, b, signed } => {
+            need_id(tys, dst)?; need_id(tys, a)?; need_id(tys, b)?
+            out.push_str(if signed { "    max.s32 " } else { "    max.u32 " })
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, a)
+            out.push_str(", ")
+            push_r(mut out, regs, b)
+            out.push_str(";\n")
+        }
+        .Cmp { dst, op: cop, a, b, signed } => {
+            need_id(tys, dst)?; need_id(tys, a)?; need_id(tys, b)?
+            if tys[a] is .Pred || tys[b] is .Pred { fail Fault.Refused { what: "predicate compare" } }
+            let cmp_ty = if signed { "s32" } else { "u32" }
+            out.push_str("    setp.${cmp_name(cop)}.$cmp_ty ")
+            push_p(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, a)
+            out.push_str(", ")
+            push_r(mut out, regs, b)
+            out.push_str(";\n")
+        }
+        .ByteOffset { dst, base, index, scale } => {
+            need_id(tys, dst)?; need_id(tys, base)?; need_id(tys, index)?
+            out.push_str("    mul.wide.u32 %rd_tmp, ")
+            push_r(mut out, regs, index)
+            out.push_str(", $scale;\n")
+            out.push_str("    add.u64 ")
+            push_a(mut out, regs, dst)
+            out.push_str(", ")
+            push_a(mut out, regs, base)
+            out.push_str(", %rd_tmp;\n")
+        }
+        .Load { dst, addr, kind } => {
+            need_id(tys, dst)?; need_id(tys, addr)?
+            let load_ty = match kind { .I32 => "s32", .U32 => "u32", .U8 => "u8" }
+            out.push_str("    ld.global.$load_ty ")
+            push_r(mut out, regs, dst)
+            out.push_str(", [")
+            push_a(mut out, regs, addr)
+            out.push_str("];\n")
+        }
+        .Store { addr, src, kind } => {
+            need_id(tys, addr)?; need_id(tys, src)?
+            out.push_str(if kind is .I32 { "    st.global.s32 [" } else { "    st.global.u8 [" })
+            push_a(mut out, regs, addr)
+            out.push_str("], ")
+            push_r(mut out, regs, src)
+            out.push_str(";\n")
+        }
+        .Dot4 { dst, a, b, acc } => {
+            need_id(tys, dst)?; need_id(tys, a)?; need_id(tys, b)?; need_id(tys, acc)?
+            out.push_str("    dp4a.s32.s32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, a)
+            out.push_str(", ")
+            push_r(mut out, regs, b)
+            out.push_str(", ")
+            push_r(mut out, regs, acc)
+            out.push_str(";\n")
+        }
+        .Copy { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            if tys[dst] is .Ptr {
+                out.push_str("    mov.u64 ")
+                push_a(mut out, regs, dst)
+                out.push_str(", ")
+                push_a(mut out, regs, src)
+                out.push_str(";\n")
+            } else if tys[dst] is .Pred {
+                out.push_str("    mov.pred ")
+                push_p(mut out, regs, dst)
+                out.push_str(", ")
+                push_p(mut out, regs, src)
+                out.push_str(";\n")
+            } else {
+                out.push_str("    mov.u32 ")
+                push_r(mut out, regs, dst)
+                out.push_str(", ")
+                push_r(mut out, regs, src)
+                out.push_str(";\n")
+            }
+        }
+        .PredWord { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            out.push_str("    selp.u32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", 1, 0, ")
+            push_p(mut out, regs, src)
+            out.push_str(";\n")
+        }
+        .TruncU8 { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            out.push_str("    and.b32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, src)
+            out.push_str(", 255;\n")
+        }
+        .SextU8 { dst, src } => {
+            need_id(tys, dst)?; need_id(tys, src)?
+            out.push_str("    shl.b32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, src)
+            out.push_str(", 24;\n")
+            out.push_str("    shr.s32 ")
+            push_r(mut out, regs, dst)
+            out.push_str(", ")
+            push_r(mut out, regs, dst)
+            out.push_str(", 24;\n")
+        }
+    }
+}
+
+priv fn emit_entry(mut out: std.bytes.Bytes, e: Entry) fails { Fault } {
+    if e.name.len() == 0 { fail Fault.EmptyName }
+    if e.blocks.len() == 0 { fail Fault.BadBlock { id: 0 } }
+    let regs = assign_regs(e.tys)
+    out.push_str(".visible .entry ${e.name}(\n")
+    for i in 0..e.params.len() {
+        let p = e.params[i]
+        if p.name.len() == 0 { fail Fault.BadParam }
+        out.push_str(if p.kind is .Ptr { "    .param .u64 ${p.name}" } else { "    .param .u32 ${p.name}" })
+        if i + 1 < e.params.len() { out.push_str(",\n") } else { out.push_byte(10) }
+    }
+    out.push_str(")\n{\n")
+    if regs.n_pred > 0 {
+        out.push_str("    .reg .pred %p<")
+        push_u64(mut out, regs.n_pred.to_u64())
+        out.push_str(">;\n")
+    }
+    if regs.n_word > 0 {
+        out.push_str("    .reg .b32 %r<")
+        push_u64(mut out, regs.n_word.to_u64())
+        out.push_str(">;\n")
+    }
+    if regs.n_ptr > 0 {
+        out.push_str("    .reg .b64 %rd<")
+        push_u64(mut out, regs.n_ptr.to_u64())
+        out.push_str(">;\n")
+        out.push_str("    .reg .b64 %rd_tmp;\n")
+    }
+    for i in 0..e.blocks.len() {
+        out.push_str("BB$i:\n")
+        for op in e.blocks[i].ops { emit_op(mut out, op, e.tys, e.params, regs)? }
+        match e.blocks[i].term {
+            .Jump { target } => {
+                if target.to_u64() >= e.blocks.len() { fail Fault.BadBlock { id: target } }
+                out.push_str("    bra BB$target;\n")
+            }
+            .Branch { pred, then_bb, else_bb } => {
+                need_id(e.tys, pred)?
+                if then_bb.to_u64() >= e.blocks.len() { fail Fault.BadBlock { id: then_bb } }
+                if else_bb.to_u64() >= e.blocks.len() { fail Fault.BadBlock { id: else_bb } }
+                out.push_str("    @")
+                push_p(mut out, regs, pred)
+                out.push_str(" bra BB$then_bb;\n")
+                out.push_str("    bra BB$else_bb;\n")
+            }
+            .Return => out.push_str("    ret;\n")
+        }
+    }
+    out.push_str("}\n")
+}
+
+/// Print one kernel module as PTX text. Always uses `.version 5.0`,
+/// `.target sm_61`, and `.address_size 64`.
+pub fn emit_ptx(m: Module) -> str fails { Fault } {
+    if m.entries.len() == 0 { fail Fault.EmptyModule }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str(".version 5.0\n.target sm_61\n.address_size 64\n")
+    for e in m.entries { emit_entry(mut out, e)? }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail Fault.Refused { what: "ptx text" } }
+}
+
+/// Render PTX text as a C header with one NUL-terminated string.
+/// Regenerate `pkg/gpu/nvidia/dense_ptx.h` with:
+/// `blood build --emit ptx gpu.nvidia.dense -o dense.ptx` then wrap that text
+/// with `ptx_header("dense_ptx", ptx)`.
+priv fn ptx_header(symbol: str, ptx: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(ptx.len() + 128)
+    out.push_str("// Generated PTX from gpu.nvidia.dense. Do not edit by hand.\n")
+    out.push_str("#ifndef ${symbol}_H\n#define ${symbol}_H\n")
+    out.push_str("static const char $symbol[] =\n")
+    for line in ptx.split("\n") {
+        if line.len() == 0 { continue }
+        out.push_str("    \"")
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b == 34 { out.push_str("\\\"") }
+            else if b == 92 { out.push_str("\\\\") }
+            else { out.push_byte(b) }
+        }
+        out.push_str("\\n\"\n")
+    }
+    out.push_str("    ;\n#endif\n")
+    out.to_str() ?? ""
+}

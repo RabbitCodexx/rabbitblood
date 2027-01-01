@@ -7,13 +7,20 @@
 #include <windows.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 #ifndef RB_NVIDIA_LIBRARY
 #define RB_NVIDIA_LIBRARY L"nvcuda.dll"
 #endif
 
+#ifdef RB_NVIDIA_USE_GENERATED_PTX
+#include "dense_ptx.h"
+#endif
+
 // Hand-written PTX. The driver compiles it for the installed card. dp4a needs
 // PTX ISA 5.0 and sm_61, so the card needs compute capability 6.1 or later.
+// Define RB_NVIDIA_USE_GENERATED_PTX to load dense_ptx.h instead. The default
+// stays this reference string until generated scores match on a card.
 //   https://docs.nvidia.com/cuda/parallel-thread-execution/
 // One thread owns one (row, channel) pair. Four signed bytes share a word.
 // Word p of channel j sits at w[p * cols + j], so neighbouring threads read
@@ -104,6 +111,7 @@ static const char kernel[] =
     X(push, "cuCtxPushCurrent", (void *)) \
     X(pop, "cuCtxPopCurrent", (void **)) \
     X(load, "cuModuleLoadData", (void **, const void *)) \
+    X(load_ex, "cuModuleLoadDataEx", (void **, const void *, unsigned, int *, void **)) \
     X(unload, "cuModuleUnload", (void *)) \
     X(function, "cuModuleGetFunction", (void **, void *, const char *)) \
     X(alloc, "cuMemAlloc_v2", (uint64_t *, size_t)) \
@@ -191,8 +199,27 @@ static int open_device(void) {
     // Leave its scheduling flags to the application.
     if (cu.retain(&context, device)) { context = NULL; return 5; }
     if (!cu.push(context)) {
-        status = cu.load(&module, kernel) || cu.function(&dense, module, "dense") ? 4 :
-            (cu.stream(&queue, 0) ? 5 : 0);
+        char jit_log[4096];
+        unsigned jit_bytes = (unsigned)sizeof(jit_log);
+        int jit_opts[2] = { 5, 6 };  // CU_JIT_ERROR_LOG_BUFFER, SIZE_BYTES
+        void *jit_vals[2];
+        const char *image;
+        jit_log[0] = 0;
+        jit_vals[0] = jit_log;
+        jit_vals[1] = (void *)(uintptr_t)jit_bytes;
+#ifdef RB_NVIDIA_USE_GENERATED_PTX
+        image = dense_ptx;
+#else
+        image = kernel;
+#endif
+        if (cu.load_ex(&module, image, 2, jit_opts, jit_vals)) {
+            fprintf(stderr, "gpu.nvidia: PTX JIT failed:\n%s\n", jit_log);
+            status = 4;
+        } else if (cu.function(&dense, module, "dense")) {
+            status = 4;
+        } else {
+            status = cu.stream(&queue, 0) ? 5 : 0;
+        }
         cu.pop(&old);
     }
     if (status) { int state = probe_state; shut_device(); probe_state = state; }
