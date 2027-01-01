@@ -750,11 +750,14 @@ test "a failed test's exit line names the test and the error its tag carries" {
     assert ir.contains("bb_fail_1:") && ir.contains("bb_fail_2:") && !ir.contains("bb_fail_3:")
     assert ir.contains("switch i8 %r_") && !ir.contains(", i64 %r_0)")
     assert !ir.contains("dispatched case")
-    let script = "command -v clang >/dev/null || { echo no-clang; exit 0; }; d=$$(mktemp -d); printf '%s' \"$$1\" > $$d/e.ll; clang --target=x86_64-unknown-linux-gnu -Wno-override-module -O1 -c $$d/e.ll -o $$d/e.o; echo exit=$$?; rm -rf $$d"
-    let cmd: std.sys.Command = std.sys.command("/bin/sh")
-    for a in ["-c", script, "tdisp", ir] { std.sys.arg(mut cmd, a) }
-    let outs = provide { std.sys.SystemProcess } { std.sys.run_batch([cmd], 1)? }
-    assert outs[0].stdout.contains("no-clang") || outs[0].stdout.contains("exit=0")
+    // The module goes through a file: it is longer than some Windows shells accept as an argument.
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood-exit-line")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/e.ll", ir)?
+        let out = shard_test_command(["-c", "command -v clang >/dev/null || { echo no-clang; exit 0; }; clang --target=x86_64-unknown-linux-gnu -Wno-override-module -O1 -c \"$$1/e.ll\" -o \"$$1/e.o\" && echo built", "sh", dir.clone()])?
+        assert out.contains("no-clang") || out.contains("built")
+    }
 }
 
 test "typed shared definitions track deterministic body hashes on ELF and Darwin" {

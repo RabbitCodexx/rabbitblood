@@ -804,15 +804,15 @@ test "B6: partial-moved owning struct lent via BorrowPtr refuses DestPlace noali
         shard_test_write("$dir/bridge.ll", bridge_ir)?
         shard_test_write("$dir/main.c", c_src)?
         let bcmd = std.sys.command(cc)
-        for a in ["-O3", "-Wno-override-module", "$dir/b6.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/b6_bin"] { std.sys.arg(mut bcmd, a) }
+        for a in ["-O3", "-Wno-override-module", "$dir/b6.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/b6_bin${std.os.EXE_SUFFIX}"] { std.sys.arg(mut bcmd, a) }
         let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
         if !(bout.status is std.sys.Exit.Code { code: 0 }) {
             std.os.remove_all(dir)?
             std.os.print("b6 link failed:\n${bout.stderr}\n")?
             fail std.sys.Nonzero { output: bout }
         }
-        let rcmd = std.sys.command("/usr/bin/env")
-        for a in ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", "$dir/b6_bin"] { std.sys.arg(mut rcmd, a) }
+        let rcmd = std.sys.command("$dir/b6_bin${std.os.EXE_SUFFIX}")
+        rcmd.env = Option.Some(["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1"])
         let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(rcmd)? }
         std.os.remove_all(dir)?
         assert rout.status is std.sys.Exit.Code { code: 0 }
@@ -1246,14 +1246,14 @@ test "H6 refuses inline-array BufSlice root and compiled binary reads original e
         shard_test_write("$dir/bridge.ll", bridge)?
         shard_test_write("$dir/main.c", c_src)?
         let bcmd = std.sys.command(cc)
-        for a in ["-O2", "-Wno-override-module", "$dir/probe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin"] { std.sys.arg(mut bcmd, a) }
+        for a in ["-O2", "-Wno-override-module", "$dir/probe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin${std.os.EXE_SUFFIX}"] { std.sys.arg(mut bcmd, a) }
         let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
         if !(bout.status is std.sys.Exit.Code { code: 0 }) {
             std.os.remove_all(dir)?
             std.os.print("h6-bs link failed:\n${bout.stderr}\n")?
             fail std.sys.Nonzero { output: bout }
         }
-        let rcmd = std.sys.command("$dir/bin")
+        let rcmd = std.sys.command("$dir/bin${std.os.EXE_SUFFIX}")
         let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(rcmd)? }
         std.os.remove_all(dir)?
         assert rout.status is std.sys.Exit.Code { code: 0 }
@@ -1480,10 +1480,10 @@ test "H2 compiled binary reads original element 3 (not 9) across live inline-arr
         shard_test_write("$dir/bridge.ll", bridge)?
         shard_test_write("$dir/main.c", "#include <stdint.h>\nextern uint64_t run_h2_bs(void);\nint main(void) { return run_h2_bs() == 3ULL ? 0 : 1; }\n")?
         let bcmd = std.sys.command(cc)
-        for a in ["-O2", "-Wno-override-module", "$dir/probe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin"] { std.sys.arg(mut bcmd, a) }
+        for a in ["-O2", "-Wno-override-module", "$dir/probe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin${std.os.EXE_SUFFIX}"] { std.sys.arg(mut bcmd, a) }
         let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
         assert bout.status is std.sys.Exit.Code { code: 0 }
-        let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/bin"))? }
+        let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/bin${std.os.EXE_SUFFIX}"))? }
         assert rout.status is std.sys.Exit.Code { code: 0 }
     }
 }
@@ -2511,14 +2511,14 @@ test "H6: DestField handles LargeAggregate tagged MakeEnum single-field, multi-f
         shard_test_write("$dir/bridge.ll", bridge)?
         shard_test_write("$dir/main.c", c_src)?
         let bcmd = std.sys.command(cc)
-        for a in ["-O2", "-Wno-override-module", "$dir/probe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin"] { std.sys.arg(mut bcmd, a) }
+        for a in ["-O2", "-Wno-override-module", "$dir/probe.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/bin${std.os.EXE_SUFFIX}"] { std.sys.arg(mut bcmd, a) }
         let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
         if !(bout.status is std.sys.Exit.Code { code: 0 }) {
             std.os.remove_all(dir)?
             std.os.print("h6-enum link failed:\n${bout.stderr}\n")?
             fail std.sys.Nonzero { output: bout }
         }
-        let rcmd = std.sys.command("$dir/bin")
+        let rcmd = std.sys.command("$dir/bin${std.os.EXE_SUFFIX}")
         let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(rcmd)? }
         std.os.remove_all(dir)?
         assert rout.status is std.sys.Exit.Code { code: 0 }

@@ -2952,15 +2952,15 @@ test "B7: MakeStackFn by-value >23B heap str capture runs with 0 UAF and 0 leaks
         shard_test_write("$dir/bridge.ll", bridge_ir)?
         shard_test_write("$dir/main.c", c_src)?
         let bcmd = std.sys.command(cc)
-        for a in ["-O3", "-Wno-override-module", "$dir/cl0.ll", "$dir/cl1.ll", "$dir/c4.ll", "$dir/c5.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/b7_bin"] { std.sys.arg(mut bcmd, a) }
+        for a in ["-O3", "-Wno-override-module", "$dir/cl0.ll", "$dir/cl1.ll", "$dir/c4.ll", "$dir/c5.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/b7_bin${std.os.EXE_SUFFIX}"] { std.sys.arg(mut bcmd, a) }
         let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
         if !(bout.status is std.sys.Exit.Code { code: 0 }) {
             std.os.remove_all(dir)?
             std.os.print("b7 link failed:\n${bout.stderr}\n")?
             fail std.sys.Nonzero { output: bout }
         }
-        let rcmd = std.sys.command("/usr/bin/env")
-        for a in ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", "$dir/b7_bin"] { std.sys.arg(mut rcmd, a) }
+        let rcmd = std.sys.command("$dir/b7_bin${std.os.EXE_SUFFIX}")
+        rcmd.env = Option.Some(["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1"])
         let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(rcmd)? }
         std.os.remove_all(dir)?
         assert rout.status is std.sys.Exit.Code { code: 0 }
