@@ -38,6 +38,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      # The runner's Clang 18 has no C23 #embed, and its llvm-nm is not on PATH.
+      - name: Install LLVM 23 (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: 'clang-23 lld-23 llvm-23 libclang-rt-23-dev'
+      - name: Put LLVM 23 first on PATH (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          bin=/usr/lib/llvm-23/bin
+          for tool in clang ld.lld llvm-nm; do "$bin/$tool" --version; done
+          echo "$bin" >> "$GITHUB_PATH"
       - name: Verify pinned Unix seed
         if: runner.os != 'Windows'
         env:
@@ -83,6 +96,16 @@ jobs:
           "BLOOD_CC=$env:ProgramFiles/LLVM/bin/clang.exe" >> $env:GITHUB_ENV
           "$env:ProgramFiles/LLVM/bin" >> $env:GITHUB_PATH
           "$env:VCToolsInstallDir/bin/Host$hostArch/$hostArch" >> $env:GITHUB_PATH
+          # The C23 #embed tests fail when the temp folder has a shortened name, and the runner's
+          # TEMP is C:\Users\RUNNER~1\...
+          $tests = (New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/tests").FullName
+          "TEMP=$tests" >> $env:GITHUB_ENV
+          "TMP=$tests" >> $env:GITHUB_ENV
+          Write-Host "Test folder: $tests (was $env:TEMP)"
+          foreach ($tool in 'clang.exe', 'lld-link.exe') {
+            $path = "$env:ProgramFiles/LLVM/bin/$tool"
+            if (Test-Path -LiteralPath $path) { Write-Host "$path"; & $path --version } else { Write-Warning "Missing $path" }
+          }
       - name: Build the integration compiler and matching standard library
         id: bootstrap
         shell: bash
