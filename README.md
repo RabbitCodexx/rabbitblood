@@ -1,5 +1,7 @@
 # Windows x64 SDK source companion
 
+Part of [RabbitBlood](https://github.com/RabbitCodexx/rabbitblood), an independent fork of [Blood](https://github.com/anomalyco/blood) by Anomaly and its contributors. MIT licensed, see [LICENSE](LICENSE).
+
 Local packaging project for the RabbitBlood compiler on windows/native-sdk.
 Keep the Blood checkout separate. The compiler repository excludes Python tooling.
 
