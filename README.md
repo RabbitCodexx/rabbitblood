@@ -8,6 +8,8 @@
 
 </div>
 
+> **You are on the `gpu/nvidia-direct` branch.** It adds [`gpu.nvidia`](pkg/gpu/nvidia), which runs small INT8 networks through NVIDIA’s CUDA driver. Start with [its page](pkg/gpu/nvidia/README.md), or see [the whole project](https://github.com/RabbitCodexx/rabbitblood).
+
 > **All credit for the original Blood language goes to [Anomaly](https://github.com/anomalyco) and [the Blood contributors](https://github.com/anomalyco/blood/graphs/contributors).** They created the language, self-hosting compiler, standard library, tools and original documentation. RabbitBlood is an independent fork maintained by [RabbitCodexx](https://github.com/RabbitCodexx). Blood is [MIT licensed](LICENSE), copyright © 2026 Anomaly. Visit [blood-lang.org](https://blood-lang.org) for the official project.
 
 ## Why RabbitBlood exists
