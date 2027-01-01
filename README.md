@@ -2,7 +2,7 @@
 
 <h1><img src="docs/assets/rabbitblood/svg/rabbitblood.svg" alt="RabbitBlood" width="580"></h1>
 
-**Native Windows applications and GPU inference without the CUDA Toolkit**
+**Native Windows tools, and small INT8 neural nets on NVIDIA GPUs through the CUDA driver or Direct3D 11**
 
 [Compiler integration](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [GPU inference](#nvidia-inference-through-direct3d-11) · [Benchmarks](#what-we-measured) · [Press kit](docs/assets/rabbitblood/)
 
@@ -40,14 +40,14 @@ This is a different test from the digit classifier above, with other images, ano
 
 Every score for all 10,000 test images matched an independent reference. Starting the GPU and answering the first batch took about 59 ms, so the CPU is faster for short jobs. Only INT8 dense networks are supported, and only this one graphics card has been tested.
 
-[Read the measurements and limitations](https://github.com/RabbitCodexx/rabbitblood/blob/gpu/nvidia-direct/pkg/gpu/nvidia/README.md)
+[Build it and run the check](https://github.com/RabbitCodexx/rabbitblood/blob/gpu/nvidia-direct/pkg/gpu/nvidia/README.md#build-it-and-check-your-card) · [Read the measurements and limitations](https://github.com/RabbitCodexx/rabbitblood/blob/gpu/nvidia-direct/pkg/gpu/nvidia/README.md#measured)
 
 ## Choose a branch
 
 - **`main`** is the public starting point. It keeps the original Blood source tree. [`dev`](https://github.com/RabbitCodexx/rabbitblood/tree/dev) preserves the snapshot used to start this branch.
 - **[`integration/compiler`](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler)** combines the Windows compiler work and tested fixes for review. [`windows/native-sdk`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk) retains the SDK 17 compiler history.
 - **[`gpu/nvidia-direct`](https://github.com/RabbitCodexx/rabbitblood/tree/gpu/nvidia-direct)** builds on `integration/compiler` and adds the experimental [direct NVIDIA path](#direct-nvidia-inference-experimental).
-- **[`windows/native-kit`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-kit)** contains the packaging tools and examples. The [SDK guide](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) covers installation and usage. Building the installer from source requires a Windows toolchain.
+- **[`windows/native-kit`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-kit)** contains the packaging tools and examples. The [SDK guide](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) covers installation and usage. No installer is published yet, so you need a Windows toolchain to build one from source.
 
 ## What we’ve built
 
@@ -81,7 +81,7 @@ The integration branch brings in Anomaly’s [read-only slice checks](https://gi
 - **Correctness.** Expand ownership and rename tests, particularly for borrowed values, nested types and generics. Check optimized loops against scalar results before widening eligibility.
 - **ARM64 devices.** The [sample checks](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/portable_checks.py) passed 3,030 numeric cases per target on native Windows x64 and emulated Windows and Android ARM64. Full applications, native ARM64 compiler hosts and physical-device testing remain open.
 
-To help reproduce a result, include the branch, commit, toolchain, CPU, input and expected output. For the original language, follow [Blood’s contribution guidance](https://github.com/anomalyco/blood#issues-and-license).
+Report RabbitBlood problems in [this repository’s issues](https://github.com/RabbitCodexx/rabbitblood/issues), not to Anomaly. To help reproduce a result, include the branch, commit, toolchain, CPU, input and expected output. For the original language, follow [Blood’s contribution guidance](https://github.com/anomalyco/blood#issues-and-license).
 
 ---
 
