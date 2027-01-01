@@ -1,6 +1,7 @@
 # PTX compiler plan
 
-Status: design chosen. Codegen is not started.
+Status: design chosen. PTX codegen is starting now. The CUDA C++ port is
+already in progress.
 
 Blood is by [Anomaly](https://github.com/anomalyco/blood) and its contributors
 (MIT). RabbitBlood is an independent fork. This plan covers compiling a
@@ -173,12 +174,11 @@ into the `kernel[]` array). The driver-loading code does not change.
 
 ## Threads
 
-Owners are unassigned until the coordinator names them. Status for every
-thread is **not started**, except this plan.
+Owners are unassigned until the coordinator names them.
 
 ### 1. PTX codegen in the RabbitBlood compiler
 
-Depends on this plan.
+Status: starting now. Depends on this plan.
 
 - Add `@kernel`, the subset checker, kernel IR, and the PTX printer under
   `compiler/`. Keep host LLVM emission unchanged for ordinary functions.
@@ -203,7 +203,7 @@ before codegen lands; wiring waits for thread 1.
 
 ### 3. CUDA C++ port of the same kernel
 
-Independent of threads 1 and 2. Same math and layout.
+Status: in progress. Independent of threads 1 and 2. Same math and layout.
 
 - One thread per output neuron per image, `dp4a`, weight word
   `p * neurons + j`, batch of 1,000, page-locked upload, one launch per
@@ -218,13 +218,31 @@ Independent of threads 1 and 2. Same math and layout.
 
 Depends on threads 2 and 3.
 
-- Extend [`bench/gpu`](../../bench/gpu) so the compiled RabbitBlood kernel,
-  the hand-written PTX path, and the CUDA C++ port can be timed on the same
-  MNIST batch with transfers included and every score checked.
-- Scripts live with that bench, in Blood where the repo rules require it.
-- Do not put benchmark numbers in any doc.
-- Acceptance: the harness runs the three paths, fails on a wrong score, and
-  prints timings only to its own output.
+The three timed variants are:
+
+1. The RabbitBlood-generated kernel.
+2. The same CUDA C++ kernel built with `nvcc`.
+3. That same CUDA C++ kernel built with Rysana's `ftlc-cuda`.
+
+The hand-written PTX path in `direct.c` may stay as a reference. It is not
+one of the three timed variants.
+
+- Extend [`bench/gpu`](../../bench/gpu) with a harness that times those
+  three variants on the same MNIST net.
+- Add a Windows script that builds and runs the RabbitBlood variant and the
+  `nvcc` variant.
+- Add a Linux or WSL2 script that builds and runs the `nvcc` variant against
+  the `ftlc-cuda` variant.
+- Timing method: round 0 is warm-up and is discarded. Report the median of
+  rounds 1 through 8. Both copies are included: the page-locked upload of
+  the batch and the download of the scores. Each timed call is a batch of
+  1,000 images. Identical scores are verified on all 10,000 test images.
+- The bench README explains how Seb runs this on an RTX 4070 SUPER and
+  where the result files land. Do not put timings in any doc. This VM has
+  no GPU, so do not invent numbers.
+- Acceptance: the harness runs the three variants, fails on a wrong score,
+  writes timings only to the result files named in the README, and the two
+  scripts cover the Windows and Linux/WSL2 builds above.
 
 ### 5. Tests and CI
 
@@ -257,8 +275,10 @@ Only Seb, on Windows with an RTX 4070 SUPER (`sm_89`), can:
 - JIT the generated PTX with the installed driver and run
   `gpu.nvidia.smoke`.
 - Run the MNIST batch on the card and confirm every score.
-- Time the compiled kernel, the hand-written PTX path, and the CUDA C++
-  port. Those timings stay out of the docs.
+- Time the three variants: the RabbitBlood-generated kernel, the CUDA C++
+  kernel built with `nvcc`, and that kernel built with Rysana's
+  `ftlc-cuda`. The hand-written PTX path may be timed as a reference only.
+  Those timings stay out of the docs.
 
 ## Constraints later threads must follow
 
@@ -278,8 +298,8 @@ Only Seb, on Windows with an RTX 4070 SUPER (`sm_89`), can:
 | Thread | Status |
 | --- | --- |
 | Plan | Done. This file. |
-| 1. PTX codegen | Not started. |
+| 1. PTX codegen | Starting now. |
 | 2. MNIST kernel and host wiring | Not started. |
-| 3. CUDA C++ port | Not started. |
+| 3. CUDA C++ port | In progress. |
 | 4. Benchmark harness | Not started. |
 | 5. Tests and CI | Not started. |
