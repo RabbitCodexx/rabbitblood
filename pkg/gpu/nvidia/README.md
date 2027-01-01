@@ -109,9 +109,8 @@ There is nothing to download yet, so build the compiler first. You need:
 * Visual Studio Build Tools with the C++ desktop workload and a Windows SDK.
 
 Start from Anomaly's Blood 0.0.26 release. These commands put it in its own
-folder, leave your `PATH` alone and use it to build the RabbitBlood compiler,
-which took about five minutes on a Ryzen 7 7700. We ran the build steps with
-Anomaly's source from the day of that release, not yet with the release file:
+folder, leave your `PATH` alone and use it to build the RabbitBlood compiler.
+From a clean clone, that took about seven minutes on a Ryzen 7 7700:
 
 ```powershell
 git clone --depth 1 -b gpu/nvidia-direct -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/RabbitCodexx/rabbitblood.git
