@@ -13,7 +13,7 @@
 #endif
 
 // Hand-written PTX. The driver compiles it for the installed card. dp4a needs
-// PTX ISA 5.0 and sm_61, so the text loads on Pascal and every later card.
+// PTX ISA 5.0 and sm_61, so the card needs compute capability 6.1 or later.
 //   https://docs.nvidia.com/cuda/parallel-thread-execution/
 // One thread owns one (row, channel) pair. Four signed bytes share a word.
 // Word p of channel j sits at w[p * cols + j], so neighbouring threads read
