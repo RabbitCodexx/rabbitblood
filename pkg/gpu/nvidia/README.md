@@ -121,7 +121,10 @@ There is nothing to download yet, so build the compiler first. You need:
 
 Start from Anomaly's Blood 0.0.26 release. These commands put it in its own
 folder, leave your `PATH` alone and use it to build the RabbitBlood compiler.
-From a clean clone, that took about seven minutes on a Ryzen 7 7700:
+Blood 0.0.26 cannot parse `@kernel`, so the seed builds the compiler from the
+bootstrap workspace, which does not include `pkg/gpu`. Git for Windows provides
+`bash` for that staging step. From a clean clone, the earlier seed build took
+about seven minutes on a Ryzen 7 7700:
 
 ```powershell
 git clone --depth 1 -b gpu/nvidia-direct -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/RabbitCodexx/rabbitblood.git
@@ -129,13 +132,19 @@ cd rabbitblood
 pwsh -File tools\install\install.ps1 -Version 0.0.26 -InstallRoot "$HOME\blood-0.0.26" -NoPathUpdate
 
 $seed = "$HOME\blood-0.0.26\bin\blood.exe"
+$root = (Get-Location).Path
+$boot = "$HOME\rb-bootstrap-ws"
+bash tools/stage-bootstrap-ws.sh $boot $root
+Push-Location $boot
 & $seed load --stage-only .
-& $seed build blood.drive.main -o .\blood.exe
+& $seed build blood.drive.main -o "$root\blood.exe"
+Pop-Location
+.\blood.exe load --stage-only .
 .\blood.exe build --std-store .\std-store
 $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
 ```
 
-Then, in the same window, check the card:
+Then, in the same window, check the card with the default hand-written kernel:
 
 ```powershell
 .\blood.exe build gpu.nvidia.smoke.main --release -o nvidia-check.exe
@@ -148,6 +157,31 @@ implementation. A missing card is an error here. [`bench/gpu`](../../../bench/gp
 times every path on a real classifier. If the compiler can't find Clang, set
 `$env:BLOOD_CC` to the full path of `clang.exe`. The [Windows guide](../../../docs/windows-bootstrap.md)
 has more detail.
+
+To compare generated PTX with that hand-written kernel on the same card:
+
+```powershell
+.\blood.exe build --emit ptx gpu.probe -o probe.ptx
+.\blood.exe build --emit ptx gpu.nvidia.dense -o dense.ptx
+# dense.ptx must keep entry dense and nine parameters in host order.
+
+# Generated path: add this flag to pkg/gpu/nvidia/package.blood, then rebuild.
+#   common: Link { c_sources: ["direct.c"], c_flags: ["-DRB_NVIDIA_USE_GENERATED_PTX"] }
+.\blood.exe build gpu.nvidia.smoke.main --release -o nvidia-generated.exe
+.\nvidia-generated.exe
+$LASTEXITCODE
+
+# Optional full score compare when MODEL_DIR holds the 10,000-image set:
+.\blood.exe build bench.gpu.main --release -o gpu-bench-hand.exe
+.\gpu-bench-hand.exe nvidia MODEL_DIR 10
+# rebuild with the generated flag, then:
+.\blood.exe build bench.gpu.main --release -o gpu-bench-generated.exe
+.\gpu-bench-generated.exe nvidia MODEL_DIR 10
+```
+
+Both smoke runs must exit 0. Both bench runs check all 100,000 scores against
+the reference files and fail on a mismatch. Leave the macro unset to keep the
+hand-written `kernel[]` as the default until those card scores match.
 
 ## Credits
 

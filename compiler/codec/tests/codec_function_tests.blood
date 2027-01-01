@@ -402,6 +402,36 @@ test "codec function: reserved tail bit 128 is rejected" {
     buf[tail_at] = orig
 }
 
+test "codec function: @kernel trailer round-trips, updates stem/iface_stem, and rejects interpolator, intrinsic, or export" {
+    let plain_d = fn_unit_def()
+    let plain_bytes = encode(plain_d)?
+    let plain_back = decode(plain_bytes.view_of())?
+
+    let kernel_d = fn_unit_def()
+    kernel_d.kind = match kernel_d.kind {
+        blood.DefKind.Fn { func } => blood.DefKind.Fn { func: blood.DefFn { kernel: true, ..func } }
+        other => other
+    }
+    let kernel_bytes = encode(kernel_d)?
+    assert kernel_bytes.len() == plain_bytes.len() + 1 && kernel_bytes[kernel_bytes.len() - 1] == KERNEL_TRAILER
+    let kernel_back = decode(kernel_bytes.view_of())?
+    assert match kernel_back.kind { blood.DefKind.Fn { func } => func.kernel, _ => false }
+    assert encode(kernel_back)? == kernel_bytes
+    assert !(kernel_back.stem == plain_back.stem)
+    assert !(kernel_back.iface_stem == plain_back.iface_stem)
+
+    let dup = kernel_bytes.clone()
+    dup.push(KERNEL_TRAILER)
+    assert try { let _ = decode(dup.view_of())?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
+
+    let both = fn_unit_def()
+    both.kind = match both.kind {
+        blood.DefKind.Fn { func } => blood.DefKind.Fn { func: blood.DefFn { kernel: true, interpolator: true, ..func } }
+        other => other
+    }
+    assert try { let _ = encode(both)?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
+}
+
 test "codec function: @interpolator trailer round-trips, updates stem/iface_stem, and rejects intrinsic or duplicate" {
     let plain_d = fn_unit_def()
     let plain_bytes = encode(plain_d)?
@@ -1026,6 +1056,8 @@ test "codec function: intrinsic_name_ok enforces ASCII identifier and fn_may_hav
     assert fn_may_have_trailer(masked.view_of())
     let interp = encode(fn_def_of(blood.DefFn { interpolator: true, ..base.clone() }))?
     assert fn_may_have_trailer(interp.view_of())
+    let kern = encode(fn_def_of(blood.DefFn { kernel: true, ..base.clone() }))?
+    assert fn_may_have_trailer(kern.view_of())
     for item in blood.LANG_ITEMS {
         let ld = fn_unit_def()
         ld.lang = item.clone()

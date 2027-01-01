@@ -225,11 +225,11 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
 
 /// Conservative over-approximation of whether a valid `DefTag.Fn` canonical byte slice
 /// (`encode_into` / `SlotForm.canon`) carries a post-`annotated` trailer: `export_name`,
-/// `target_flag`, `intrinsic`, `interpolator`, or `LANG_TRAILER`. All five end in a non-zero
+/// `target_flag`, `intrinsic`, `interpolator`, `kernel`, or `LANG_TRAILER`. Those end in a non-zero
 /// byte (via `export_name_ok`, non-zero target option byte, [[intrinsic_name_ok]],
-/// `INTERPOLATOR_TRAILER`, and `lang_item_known`), whereas a plain function ends in `tail == 0`.
+/// `INTERPOLATOR_TRAILER`, `KERNEL_TRAILER`, and `lang_item_known`), whereas a plain function ends in `tail == 0`.
 /// May also return `true` for other non-zero tail bytes (`@inline`, `@cold`, non-default
-/// overflow). Guarantees no false negatives only for those five trailers; must not be used to
+/// overflow). Guarantees no false negatives only for those trailers; must not be used to
 /// detect `target_features` or `annotated`, which can end in `0x00`. Returns `false` on an
 /// empty slice, so callers that must fail closed should reject `canon.len() == 0` first.
 pub fn fn_may_have_trailer(canon: [u8]) -> bool {

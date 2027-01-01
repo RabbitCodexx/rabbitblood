@@ -735,6 +735,22 @@ test "trait deriver prints attr_owner and expand_derives and reparses to identic
     assert bp_text.contains("@deriver(expand_derives: [Decode, Encode])")
 }
 
+test "item fn prints @kernel and it parses back" {
+    let d = blood.codec.empty_def()
+    d.types.push(std.meta.TyNode.Unit)
+    d.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit })
+    let func = blood.DefFn { type_params: [], budget: Option.None, todo: Option.None, params: [], ret: std.meta.Ty { id: 0 }, from_clause: std.meta.FromClause { rows: [] }, errors: [], services: [], pre: [], post: [], body: std.meta.Expr { id: 0 }, overflow: std.meta.OverflowMode.Default, always_inline: false, kernel: true }
+    d.kind = blood.DefKind.Fn { func: func.clone() }
+    let p = blood.Presentation { name: "gpu.dense", docs: "", locals: [], slots: [] }
+    let printed = print(d, p)?
+    assert printed.text.contains("@kernel\n") && printed.text.contains("fn dense")
+    let back = blood.parse(printed.text)?
+    assert back.items.len() == 1 && back.items[0].attrs.len() == 1 && back.items[0].attrs[0].path == "kernel" && back.items[0].attrs[0].args.len() == 0
+    d.kind = blood.DefKind.Fn { func: blood.DefFn { kernel: false, ..func } }
+    let unmarked = print(d, p)?
+    assert !unmarked.text.contains("@kernel")
+}
+
 test "item fn prints @interpolator and it parses back" {
     let d = blood.codec.empty_def()
     d.types.push(std.meta.TyNode.Unit)
