@@ -1,0 +1,64 @@
+/// Requires a real NVIDIA GPU. No CPU fallback.
+namespace gpu.cuda.smoke
+
+// Cross the 128-row, 64-column and 64-input tile boundaries. The signed
+// reference exercises the first and last byte without using a second GPU path.
+priv fn tile_edges() -> u8 needs { gpu.cuda.Driver } {
+    let weights = std.buf.filled<i8>(129 * 513, 0)
+    let x = std.buf.filled<i8>(257 * 513, -1)
+    for row in 0..257 {
+        x.set(row * 513, ((row % 256).to_i32() - 128).to_i8())
+        x.set(row * 513 + 512, 127)
+    }
+    for col in 0..129 {
+        weights.set(col * 513, -128)
+        weights.set(col * 513 + 512, (col.to_i32() - 64).to_i8())
+    }
+    let dims = [513u32, 129u32]
+    let bias = [31i32; 129]
+    let y = std.buf.filled<i32>(257 * 129, 0)
+    for policy in [gpu.cuda.Policy.Latency, gpu.cuda.Policy.Throughput] {
+        let net = gpu.cuda.prepare_dense(257, dims, [], weights.view_of(), bias, policy) ?? return 14
+        defer { gpu.cuda.close_dense(move net) }
+        if policy is .Latency && gpu.cuda.tensor_layers(net) != 0 { return 15 }
+        gpu.cuda.predict(net, x.view_of(), mut y.view_of_mut()) ?? return 16
+        for row in 0..257 {
+            let first = ((row % 256).to_i32() - 128) * -128
+            for col in 0..129 {
+                if y.view_of()[row * 129 + col] != first + 127 * (col.to_i32() - 64) + 31 { return 17 }
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { gpu.cuda.Driver } {
+        defer { gpu.cuda.trim() }
+        let dims = [3u32, 2u32, 1u32]
+        let w = [-128i8, 1i8, -1i8, 0i8, 2i8, 0i8, -2i8, 3i8]
+        let plan = gpu.cuda.prepare_dense(2, dims, [1u32], w, [0i32, -1i32, 7i32]) ?? return 1
+        defer { gpu.cuda.close_dense(move plan) }
+        let x = [-128i8, 2i8, 1i8, 127i8, 3i8, -1i8]
+        let y = [55i32; 2]
+        if !((try gpu.cuda.predict(plan, x[0..5], mut y)) is .Err(.Shape)) { return 2 }
+        if !((try gpu.cuda.predict(plan, x, mut y[0..1])) is .Err(.Shape)) { return 3 }
+        if y[0] != 55 || y[1] != 55 { return 4 }
+        gpu.cuda.predict(plan, x, mut y) ?? return 5
+        if y[0] != -244 || y[1] != 13 { return 6 }
+        gpu.cuda.predict(plan, [0i8; 6], mut y) ?? return 7
+        if y[0] != 7 || y[1] != 7 { return 8 }
+        // The final i32 scores reuse the input slot and dwarf every hidden layer.
+        let widths = [1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 65u32]
+        let deep = gpu.cuda.prepare_dense(17, widths, [0u32; 7], [1i8; 72], [1i32; 72]) ?? return 9
+        defer { gpu.cuda.close_dense(move deep) }
+        gpu.cuda.trim()
+        let scores = [0i32; 1105]
+        gpu.cuda.predict(deep, [1i8; 17], mut scores) ?? return 10
+        for score in scores { if score != 9 { return 11 } }
+        // A second live plan and a deferred trim must not invalidate the first.
+        gpu.cuda.predict(plan, x, mut y) ?? return 12
+        if y[0] != -244 || y[1] != 13 { return 13 }
+        tile_edges()
+    }
+}

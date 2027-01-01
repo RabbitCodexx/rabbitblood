@@ -1,0 +1,207 @@
+/// INT8 dense layer for every card with `dp4a`, compute capability 6.1 and later: 32 rows by
+/// 32 columns per block. A thread works on four rows at once, so each weight is loaded once for four.
+namespace gpu.ptx
+
+priv fn dense_abi_params() -> Vec<Param> {
+    let ps: Vec<Param> = Vec.new()
+    ps.push(Param { name: "x", ty: .U64 })
+    ps.push(Param { name: "w", ty: .U64 })
+    ps.push(Param { name: "bias", ty: .U64 })
+    ps.push(Param { name: "dst", ty: .U64 })
+    ps.push(Param { name: "rows", ty: .U32 })
+    ps.push(Param { name: "words", ty: .U32 })
+    ps.push(Param { name: "cols", ty: .U32 })
+    ps.push(Param { name: "shift", ty: .U32 })
+    ps.push(Param { name: "last", ty: .U32 })
+    ps
+}
+
+/// The registers every store of one kernel shares: sizes, output and bias
+/// pointers, and scratch.
+priv struct StoreRegs {
+    pub rows: Reg, pub cols: Reg, pub padded_cols: Reg, pub shift: Reg, pub last: Reg,
+    pub dst: Reg, pub bias: Reg, pub tmp0: Reg, pub tmp1: Reg, pub addr: Reg, pub inside: Reg, pub col_ok: Reg,
+}
+
+/// Bounds-check one output, add its bias and store it: a score, or ReLU, shift and saturate at 127.
+priv fn emit_store_elem(mut body: Vec<Inst>, at: StoreRegs, r_reg: Reg, c_reg: Reg, acc_reg: Reg, skip_lbl: str, hid_lbl: str) {
+    body.push(.Setp { op: .Lt, ty: .U32, dst: at.inside, a: r_reg, b: at.rows })
+    body.push(.Setp { op: .Lt, ty: .U32, dst: at.col_ok, a: c_reg, b: at.cols })
+    body.push(.AndPred { dst: at.inside, a: at.inside, b: at.col_ok })
+    body.push(.BraNotPred { pred: at.inside, target: skip_lbl.clone() })
+
+    // Load bias[c_reg] and add to acc_reg
+    body.push(.MulWideU32Imm { dst: at.addr, a: c_reg, imm: 4 })
+    body.push(.Add { ty: .U64, dst: at.addr, a: at.bias, b: at.addr })
+    body.push(.LdGlobal { ty: .S32, dst: at.tmp0, addr: at.addr })
+    body.push(.Add { ty: .S32, dst: at.tmp0, a: acc_reg, b: at.tmp0 })
+
+    body.push(.BraNotPred { pred: at.last, target: hid_lbl.clone() })
+    body.push(.MadLoU32 { dst: at.tmp1, a: r_reg, b: at.cols, c: c_reg })
+    body.push(.MulWideU32Imm { dst: at.addr, a: at.tmp1, imm: 4 })
+    body.push(.Add { ty: .U64, dst: at.addr, a: at.dst, b: at.addr })
+    body.push(.StGlobal { ty: .S32, addr: at.addr, src: at.tmp0 })
+    body.push(.Bra { target: skip_lbl.clone() })
+
+    body.push(.Label(hid_lbl.clone()))
+    body.push(.MaxS32Imm { dst: at.tmp0, a: at.tmp0, imm: 0 })
+    body.push(.ShrRegU32 { dst: at.tmp0, a: at.tmp0, shift: at.shift })
+    body.push(.MinU32Imm { dst: at.tmp0, a: at.tmp0, imm: 127 })
+    body.push(.MadLoU32 { dst: at.tmp1, a: r_reg, b: at.padded_cols, c: c_reg })
+    body.push(.Cvt { dst_ty: .U64, src_ty: .U32, dst: at.addr, src: at.tmp1 })
+    body.push(.Add { ty: .U64, dst: at.addr, a: at.dst, b: at.addr })
+    body.push(.StGlobal { ty: .U8, addr: at.addr, src: at.tmp0 })
+    body.push(.Label(skip_lbl.clone()))
+}
+
+/// The kernel for cards without INT8 Tensor Cores. Launch blocks of 32 by 8 threads, one per 32 columns and 32 rows.
+pub fn tiled_module() -> Module {
+    let body: Vec<Inst> = Vec.new()
+    let sh: Vec<SharedDecl> = Vec.new()
+    sh.push(SharedDecl { name: "sx", align: 16, ty: .B32, count: 256 })
+    sh.push(SharedDecl { name: "sw", align: 16, ty: .B32, count: 256 })
+
+    // Registers:
+    // r0=tx(0..31), r1=ty(0..7), r2=tid(0..255), r3=col_base, r4=row_base, r5=col
+    // r6=rows, r7=words, r8=cols, r9=xr(0..31), r10=xk(0..7), r11=gx_row, r12=kt
+    // r13=acc0, r14=acc1, r15=acc2, r16=acc3
+    // r17..r24 = temps (w_val, x0..x3, idx, shift, padded_cols, row_q, etc.)
+    // rd0=x_base, rd1=w_base, rd2=sx_base, rd3=sw_base, rd4=sx_st_ptr, rd5=sw_st_ptr
+    // rd6=sx_rd_ptr, rd7=sw_rd_ptr, rd8=bias_base, rd9=dst_base, rd10=tmp_addr
+    body.push(.Comment("32x32 Shared-Memory Tiled + 4-Row Register-Blocked dp4a kernel"))
+    body.push(.MovSreg { dst: reg_r(0), src: .TidX })
+    body.push(.MovSreg { dst: reg_r(1), src: .TidY })
+    body.push(.ShlImmB32 { dst: reg_r(2), a: reg_r(1), imm: 5 })
+    body.push(.OrB32 { dst: reg_r(2), a: reg_r(2), b: reg_r(0) })
+
+    body.push(.MovSreg { dst: reg_r(3), src: .CtaIdX })
+    body.push(.ShlImmB32 { dst: reg_r(3), a: reg_r(3), imm: 5 })
+    body.push(.MovSreg { dst: reg_r(4), src: .CtaIdY })
+    body.push(.ShlImmB32 { dst: reg_r(4), a: reg_r(4), imm: 5 })
+    body.push(.Add { ty: .U32, dst: reg_r(5), a: reg_r(3), b: reg_r(0) })
+
+    body.push(.LdParam { ty: .U32, dst: reg_r(6), param: "rows" })
+    body.push(.LdParam { ty: .U32, dst: reg_r(7), param: "words" })
+    body.push(.LdParam { ty: .U32, dst: reg_r(8), param: "cols" })
+
+    body.push(.ShrImmU32 { dst: reg_r(9), a: reg_r(2), imm: 3 })
+    body.push(.AndImmB32 { dst: reg_r(10), a: reg_r(2), imm: 7u32 })
+    body.push(.Add { ty: .U32, dst: reg_r(11), a: reg_r(4), b: reg_r(9) })
+
+    body.push(.LdParam { ty: .U64, dst: reg_rd(0), param: "x" })
+    body.push(.CvtaGlobal { dst: reg_rd(0), src: reg_rd(0) })
+    body.push(.LdParam { ty: .U64, dst: reg_rd(1), param: "w" })
+    body.push(.CvtaGlobal { dst: reg_rd(1), src: reg_rd(1) })
+    body.push(.MovSymU64 { dst: reg_rd(2), sym: "sx" })
+    body.push(.MovSymU64 { dst: reg_rd(3), sym: "sw" })
+
+    // Shared store pointers (tid * 4)
+    body.push(.MulWideU32Imm { dst: reg_rd(10), a: reg_r(2), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(4), a: reg_rd(2), b: reg_rd(10) })
+    body.push(.Add { ty: .U64, dst: reg_rd(5), a: reg_rd(3), b: reg_rd(10) })
+
+    // Shared read base pointers for inner loop: sx[ty][0] = ty*32 bytes, sw[0][tx] = tx*4 bytes
+    body.push(.MulWideU32Imm { dst: reg_rd(10), a: reg_r(1), imm: 32 })
+    body.push(.Add { ty: .U64, dst: reg_rd(6), a: reg_rd(2), b: reg_rd(10) })
+    body.push(.MulWideU32Imm { dst: reg_rd(10), a: reg_r(0), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(7), a: reg_rd(3), b: reg_rd(10) })
+
+    // Zero the 4 row accumulators
+    body.push(.MovImmS32 { dst: reg_r(13), val: 0 })
+    body.push(.MovImmS32 { dst: reg_r(14), val: 0 })
+    body.push(.MovImmS32 { dst: reg_r(15), val: 0 })
+    body.push(.MovImmS32 { dst: reg_r(16), val: 0 })
+
+    // Precompute row & col predicates for global tile loads
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(0), a: reg_r(11), b: reg_r(6) }) // gx_row < rows
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(1), a: reg_r(5), b: reg_r(8) })  // col < cols
+
+    body.push(.MovImmU32 { dst: reg_r(12), val: 0 })
+    body.push(.SetpImmU32 { op: .Eq, dst: reg_p(2), a: reg_r(7), imm: 0 })
+    body.push(.BraPred { pred: reg_p(2), target: "EPILOGUE" })
+
+    body.push(.Label("KLOOP"))
+    // Load X tile word: k_idx = kt + xk
+    body.push(.Add { ty: .U32, dst: reg_r(17), a: reg_r(12), b: reg_r(10) })
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(2), a: reg_r(17), b: reg_r(7) })
+    body.push(.AndPred { dst: reg_p(2), a: reg_p(2), b: reg_p(0) })
+    body.push(.MovImmU32 { dst: reg_r(18), val: 0 })
+    body.push(.MadLoU32 { dst: reg_r(19), a: reg_r(11), b: reg_r(7), c: reg_r(17) })
+    body.push(.MulWideU32Imm { dst: reg_rd(10), a: reg_r(19), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(10), a: reg_rd(0), b: reg_rd(10) })
+    body.push(.PredLdGlobalU32 { pred: reg_p(2), dst: reg_r(18), addr: reg_rd(10) })
+    body.push(.StShared { ty: .U32, addr: reg_rd(4), src: reg_r(18) })
+
+    // Load W tile word: kw_idx = kt + ty
+    body.push(.Add { ty: .U32, dst: reg_r(17), a: reg_r(12), b: reg_r(1) })
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(3), a: reg_r(17), b: reg_r(7) })
+    body.push(.AndPred { dst: reg_p(3), a: reg_p(3), b: reg_p(1) })
+    body.push(.MovImmU32 { dst: reg_r(18), val: 0 })
+    body.push(.MadLoU32 { dst: reg_r(19), a: reg_r(17), b: reg_r(8), c: reg_r(5) })
+    body.push(.MulWideU32Imm { dst: reg_rd(10), a: reg_r(19), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(10), a: reg_rd(1), b: reg_rd(10) })
+    body.push(.PredLdGlobalU32 { pred: reg_p(3), dst: reg_r(18), addr: reg_rd(10) })
+    body.push(.StShared { ty: .U32, addr: reg_rd(5), src: reg_r(18) })
+
+    body.push(.BarSync { id: 0 })
+
+    // Unrolled 8-word (32-byte K) inner tile: 1 W load reused across 4 rows!
+    for p in 0u32..8u32 {
+        let w_off = (p * 128u32).to_i32()
+        let x0_off = (p * 4u32).to_i32()
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(17), addr: reg_rd(7), off: w_off })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(18), addr: reg_rd(6), off: x0_off })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(19), addr: reg_rd(6), off: x0_off + 256 })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(20), addr: reg_rd(6), off: x0_off + 512 })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(21), addr: reg_rd(6), off: x0_off + 768 })
+        body.push(.Dp4aS32 { dst: reg_r(13), a: reg_r(18), b: reg_r(17), c: reg_r(13) })
+        body.push(.Dp4aS32 { dst: reg_r(14), a: reg_r(19), b: reg_r(17), c: reg_r(14) })
+        body.push(.Dp4aS32 { dst: reg_r(15), a: reg_r(20), b: reg_r(17), c: reg_r(15) })
+        body.push(.Dp4aS32 { dst: reg_r(16), a: reg_r(21), b: reg_r(17), c: reg_r(16) })
+    }
+
+    body.push(.BarSync { id: 0 })
+    body.push(.AddImmU32 { dst: reg_r(12), a: reg_r(12), imm: 8 })
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(2), a: reg_r(12), b: reg_r(7) })
+    body.push(.BraPred { pred: reg_p(2), target: "KLOOP" })
+
+    body.push(.Label("EPILOGUE"))
+    body.push(.LdParam { ty: .U64, dst: reg_rd(8), param: "bias" })
+    body.push(.CvtaGlobal { dst: reg_rd(8), src: reg_rd(8) })
+    body.push(.LdParam { ty: .U64, dst: reg_rd(9), param: "dst" })
+    body.push(.CvtaGlobal { dst: reg_rd(9), src: reg_rd(9) })
+    body.push(.LdParam { ty: .U32, dst: reg_r(22), param: "shift" })
+    body.push(.LdParam { ty: .U32, dst: reg_r(23), param: "last" })
+    body.push(.SetpImmU32 { op: .Ne, dst: reg_p(4), a: reg_r(23), imm: 0 })
+    body.push(.AddImmU32 { dst: reg_r(24), a: reg_r(8), imm: 3 })
+    body.push(.AndImmB32 { dst: reg_r(24), a: reg_r(24), imm: 0xfffffffcu32 })
+
+    let at = StoreRegs {
+        rows: reg_r(6), cols: reg_r(8), padded_cols: reg_r(24), shift: reg_r(22), last: reg_p(4), dst: reg_rd(9),
+        bias: reg_rd(8), tmp0: reg_r(18), tmp1: reg_r(19), addr: reg_rd(10), inside: reg_p(2), col_ok: reg_p(3),
+    }
+    // Store all 4 rows for this thread's column (r5 = col)
+    body.push(.Add { ty: .U32, dst: reg_r(25), a: reg_r(4), b: reg_r(1) })
+    emit_store_elem(mut body, at, reg_r(25), reg_r(5), reg_r(13), "S0_DONE", "S0_HID")
+
+    body.push(.AddImmU32 { dst: reg_r(25), a: reg_r(25), imm: 8 })
+    emit_store_elem(mut body, at, reg_r(25), reg_r(5), reg_r(14), "S1_DONE", "S1_HID")
+
+    body.push(.AddImmU32 { dst: reg_r(25), a: reg_r(25), imm: 8 })
+    emit_store_elem(mut body, at, reg_r(25), reg_r(5), reg_r(15), "S2_DONE", "S2_HID")
+
+    body.push(.AddImmU32 { dst: reg_r(25), a: reg_r(25), imm: 8 })
+    emit_store_elem(mut body, at, reg_r(25), reg_r(5), reg_r(16), "S3_DONE", "S3_HID")
+
+    body.push(.Ret)
+
+    let ks: Vec<Kernel> = Vec.new()
+    ks.push(Kernel {
+        name: "dense_tiled",
+        params: dense_abi_params(),
+        shared: sh,
+        regs: RegBudget { pred: 6, b32: 26, b64: 12, f32: 0 },
+        body,
+    })
+    Module { version: .V50, target: .Sm61, kernels: ks }
+}

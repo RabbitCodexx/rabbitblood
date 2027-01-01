@@ -1,0 +1,6 @@
+Package {
+    name: "gpu.cuda.smoke"
+    src: "."
+    entry: "gpu.cuda.smoke.main"
+    deps: [Dep { name: "gpu.cuda", allow_ffi: true }]
+}

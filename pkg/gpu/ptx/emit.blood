@@ -1,0 +1,565 @@
+// Deterministic PTX assembly text emitter. Always runs verify_module first.
+namespace gpu.ptx
+
+priv fn push_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0
+    let cur = v
+    while cur > 0 {
+        digits[n] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        out.push_byte(digits[n])
+    }
+}
+
+priv fn push_i32(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0 {
+        out.push_byte(45u8)
+        let mag = (0i64 - v.to_i64()).to_u64()
+        push_u64(mut out, mag)
+    } else {
+        push_u64(mut out, v.to_u64())
+    }
+}
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_str("0x")
+    let hex = b"0123456789abcdef"
+    let shift: u32 = 28
+    loop (i: u32 = 0) {
+        if i >= 8 { break }
+        let nib = ((v >> (shift - i * 4)) & 15u32).to_u64()
+        out.push_byte(hex[nib])
+        continue(i + 1)
+    }
+}
+
+priv fn push_reg(mut out: std.bytes.Bytes, r: Reg) {
+    match r.class {
+        .Pred => out.push_str("%p")
+        .B32 => out.push_str("%r")
+        .B64 => out.push_str("%rd")
+        .F32 => out.push_str("%f")
+    }
+    push_u64(mut out, r.id.to_u64())
+}
+
+priv fn emit_inst(mut out: std.bytes.Bytes, inst: Inst) {
+    match inst {
+        .Comment(text) => {
+            out.push_str("    // ")
+            out.push_str(text)
+            out.push_byte(10u8)
+        }
+        .Label(lbl) => {
+            out.push_str(lbl)
+            out.push_str(":\n")
+        }
+        .MovSreg { dst, src } => {
+            out.push_str("    mov.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            out.push_str(sreg_str(src))
+            out.push_str(";\n")
+        }
+        .MovReg { ty, dst, src } => {
+            out.push_str("    mov.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, src)
+            out.push_str(";\n")
+        }
+        .MovImmU32 { dst, val } => {
+            out.push_str("    mov.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_u64(mut out, val.to_u64())
+            out.push_str(";\n")
+        }
+        .MovImmS32 { dst, val } => {
+            out.push_str("    mov.s32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_i32(mut out, val)
+            out.push_str(";\n")
+        }
+        .MovImmU64 { dst, val } => {
+            out.push_str("    mov.u64 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_u64(mut out, val)
+            out.push_str(";\n")
+        }
+        .MovSymU64 { dst, sym } => {
+            out.push_str("    mov.u64 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            out.push_str(sym)
+            out.push_str(";\n")
+        }
+        .LdParam { ty, dst, param } => {
+            out.push_str("    ld.param.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", [")
+            out.push_str(param)
+            out.push_str("];\n")
+        }
+        .CvtaGlobal { dst, src } => {
+            out.push_str("    cvta.to.global.u64 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, src)
+            out.push_str(";\n")
+        }
+        .LdGlobal { ty, dst, addr } => {
+            out.push_str("    ld.global.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", [")
+            push_reg(mut out, addr)
+            out.push_str("];\n")
+        }
+        .LdGlobalOff { ty, dst, addr, off } => {
+            out.push_str("    ld.global.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", [")
+            push_reg(mut out, addr)
+            if off >= 0 { out.push_byte(43u8) }
+            push_i32(mut out, off)
+            out.push_str("];\n")
+        }
+        .StGlobal { ty, addr, src } => {
+            out.push_str("    st.global.")
+            out.push_str(ptx_type_str(ty))
+            out.push_str(" [")
+            push_reg(mut out, addr)
+            out.push_str("], ")
+            push_reg(mut out, src)
+            out.push_str(";\n")
+        }
+        .LdShared { ty, dst, addr } => {
+            out.push_str("    ld.shared.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", [")
+            push_reg(mut out, addr)
+            out.push_str("];\n")
+        }
+        .LdSharedOff { ty, dst, addr, off } => {
+            out.push_str("    ld.shared.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", [")
+            push_reg(mut out, addr)
+            if off >= 0 { out.push_byte(43u8) }
+            push_i32(mut out, off)
+            out.push_str("];\n")
+        }
+        .StShared { ty, addr, src } => {
+            out.push_str("    st.shared.")
+            out.push_str(ptx_type_str(ty))
+            out.push_str(" [")
+            push_reg(mut out, addr)
+            out.push_str("], ")
+            push_reg(mut out, src)
+            out.push_str(";\n")
+        }
+        .Add { ty, dst, a, b } => {
+            out.push_str("    add.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(";\n")
+        }
+        .AddImmU32 { dst, a, imm } => {
+            out.push_str("    add.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .AddImmU64 { dst, a, imm } => {
+            out.push_str("    add.u64 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm)
+            out.push_str(";\n")
+        }
+        .SubImmU32 { dst, a, imm } => {
+            out.push_str("    sub.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .MulLo { ty, dst, a, b } => {
+            out.push_str("    mul.lo.")
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(";\n")
+        }
+        .MulLoImmU32 { dst, a, imm } => {
+            out.push_str("    mul.lo.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .MulWideU32Imm { dst, a, imm } => {
+            out.push_str("    mul.wide.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .MadLoU32 { dst, a, b, c } => {
+            out.push_str("    mad.lo.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(", ")
+            push_reg(mut out, c)
+            out.push_str(";\n")
+        }
+        .AndImmB32 { dst, a, imm } => {
+            out.push_str("    and.b32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_hex_u32(mut out, imm)
+            out.push_str(";\n")
+        }
+        .XorImmB32 { dst, a, imm } => {
+            out.push_str("    xor.b32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_hex_u32(mut out, imm)
+            out.push_str(";\n")
+        }
+        .OrB32 { dst, a, b } => {
+            out.push_str("    or.b32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(";\n")
+        }
+        .ShlImmB32 { dst, a, imm } => {
+            out.push_str("    shl.b32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .ShrImmU32 { dst, a, imm } => {
+            out.push_str("    shr.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .ShrRegU32 { dst, a, shift } => {
+            out.push_str("    shr.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, shift)
+            out.push_str(";\n")
+        }
+        .MaxS32Imm { dst, a, imm } => {
+            out.push_str("    max.s32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_i32(mut out, imm)
+            out.push_str(";\n")
+        }
+        .MinU32Imm { dst, a, imm } => {
+            out.push_str("    min.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .Cvt { dst_ty, src_ty, dst, src } => {
+            out.push_str("    cvt.")
+            out.push_str(ptx_type_str(dst_ty))
+            out.push_byte(46u8)
+            out.push_str(ptx_type_str(src_ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, src)
+            out.push_str(";\n")
+        }
+        .Setp { op, ty, dst, a, b } => {
+            out.push_str("    setp.")
+            out.push_str(cmp_op_str(op))
+            out.push_byte(46u8)
+            out.push_str(ptx_type_str(ty))
+            out.push_byte(32u8)
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(";\n")
+        }
+        .SetpImmU32 { op, dst, a, imm } => {
+            out.push_str("    setp.")
+            out.push_str(cmp_op_str(op))
+            out.push_str(".u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_u64(mut out, imm.to_u64())
+            out.push_str(";\n")
+        }
+        .OrPred { dst, a, b } => {
+            out.push_str("    or.pred ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(";\n")
+        }
+        .AndPred { dst, a, b } => {
+            out.push_str("    and.pred ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(";\n")
+        }
+        .SelpB32 { dst, a, b, pred } => {
+            out.push_str("    selp.b32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(", ")
+            push_reg(mut out, pred)
+            out.push_str(";\n")
+        }
+        .Dp4aS32 { dst, a, b, c } => {
+            out.push_str("    dp4a.s32.s32 ")
+            push_reg(mut out, dst)
+            out.push_str(", ")
+            push_reg(mut out, a)
+            out.push_str(", ")
+            push_reg(mut out, b)
+            out.push_str(", ")
+            push_reg(mut out, c)
+            out.push_str(";\n")
+        }
+        .BarSync { id } => {
+            out.push_str("    bar.sync ")
+            push_u64(mut out, id.to_u64())
+            out.push_str(";\n")
+        }
+        .CpAsyncCa4 { dst_shared, src_global, src_size } => {
+            out.push_str("    cp.async.ca.shared.global [")
+            push_reg(mut out, dst_shared)
+            out.push_str("], [")
+            push_reg(mut out, src_global)
+            out.push_str("], 4, ")
+            push_reg(mut out, src_size)
+            out.push_str(";\n")
+        }
+        .CpAsyncCommitGroup => {
+            out.push_str("    cp.async.commit_group;\n")
+        }
+        .CpAsyncWaitGroup { n } => {
+            out.push_str("    cp.async.wait_group ")
+            push_u64(mut out, n.to_u64())
+            out.push_str(";\n")
+        }
+        .MmaSyncM16N8K32S8 { d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3 } => {
+            out.push_str("    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {")
+            push_reg(mut out, d0) ; out.push_str(", ") ; push_reg(mut out, d1) ; out.push_str(", ")
+            push_reg(mut out, d2) ; out.push_str(", ") ; push_reg(mut out, d3) ; out.push_str("}, {")
+            push_reg(mut out, a0) ; out.push_str(", ") ; push_reg(mut out, a1) ; out.push_str(", ")
+            push_reg(mut out, a2) ; out.push_str(", ") ; push_reg(mut out, a3) ; out.push_str("}, {")
+            push_reg(mut out, b0) ; out.push_str(", ") ; push_reg(mut out, b1) ; out.push_str("}, {")
+            push_reg(mut out, c0) ; out.push_str(", ") ; push_reg(mut out, c1) ; out.push_str(", ")
+            push_reg(mut out, c2) ; out.push_str(", ") ; push_reg(mut out, c3) ; out.push_str("};\n")
+        }
+        .PredLdGlobalU32 { pred, dst, addr } => {
+            out.push_str("    @")
+            push_reg(mut out, pred)
+            out.push_str(" ld.global.u32 ")
+            push_reg(mut out, dst)
+            out.push_str(", [")
+            push_reg(mut out, addr)
+            out.push_str("];\n")
+        }
+        .PredStGlobalS32 { pred, addr, src } => {
+            out.push_str("    @")
+            push_reg(mut out, pred)
+            out.push_str(" st.global.s32 [")
+            push_reg(mut out, addr)
+            out.push_str("], ")
+            push_reg(mut out, src)
+            out.push_str(";\n")
+        }
+        .PredStGlobalU8 { pred, addr, src } => {
+            out.push_str("    @")
+            push_reg(mut out, pred)
+            out.push_str(" st.global.u8 [")
+            push_reg(mut out, addr)
+            out.push_str("], ")
+            push_reg(mut out, src)
+            out.push_str(";\n")
+        }
+        .Bra { target } => {
+            out.push_str("    bra ")
+            out.push_str(target)
+            out.push_str(";\n")
+        }
+        .BraUni { target } => {
+            out.push_str("    bra.uni ")
+            out.push_str(target)
+            out.push_str(";\n")
+        }
+        .BraPred { pred, target } => {
+            out.push_str("    @")
+            push_reg(mut out, pred)
+            out.push_str(" bra ")
+            out.push_str(target)
+            out.push_str(";\n")
+        }
+        .BraNotPred { pred, target } => {
+            out.push_str("    @!")
+            push_reg(mut out, pred)
+            out.push_str(" bra ")
+            out.push_str(target)
+            out.push_str(";\n")
+        }
+        .Ret => out.push_str("    ret;\n")
+    }
+}
+
+/// Verify `m` and write it as PTX text. The same module always gives the same bytes.
+pub fn emit(m: Module) -> Vec<u8> fails { VerifyError } {
+    verify(m)?
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Generated by gpu.ptx\n")
+    out.push_str(".version ")
+    out.push_str(ptx_version_str(m.version))
+    out.push_str("\n.target ")
+    out.push_str(sm_target_str(m.target))
+    out.push_str("\n.address_size 64\n\n")
+
+    for k in m.kernels {
+        out.push_str(".visible .entry ")
+        out.push_str(k.name)
+        out.push_str("(\n")
+        let n_params = k.params.len()
+        for i in 0u64..n_params {
+            let p = k.params[i]
+            out.push_str("    .param .")
+            out.push_str(ptx_type_str(p.ty))
+            out.push_byte(32u8)
+            out.push_str(p.name)
+            if i + 1 < n_params {
+                out.push_str(",\n")
+            } else {
+                out.push_byte(10u8)
+            }
+        }
+        out.push_str(")\n{\n")
+
+        if k.regs.pred > 0 {
+            out.push_str("    .reg .pred %p<")
+            push_u64(mut out, k.regs.pred.to_u64())
+            out.push_str(">;\n")
+        }
+        if k.regs.b32 > 0 {
+            out.push_str("    .reg .b32 %r<")
+            push_u64(mut out, k.regs.b32.to_u64())
+            out.push_str(">;\n")
+        }
+        if k.regs.b64 > 0 {
+            out.push_str("    .reg .b64 %rd<")
+            push_u64(mut out, k.regs.b64.to_u64())
+            out.push_str(">;\n")
+        }
+        if k.regs.f32 > 0 {
+            out.push_str("    .reg .f32 %f<")
+            push_u64(mut out, k.regs.f32.to_u64())
+            out.push_str(">;\n")
+        }
+
+        for s in k.shared {
+            out.push_str("    .shared .align ")
+            push_u64(mut out, s.align.to_u64())
+            out.push_str(" .")
+            out.push_str(ptx_type_str(s.ty))
+            out.push_byte(32u8)
+            out.push_str(s.name)
+            out.push_byte(91u8)
+            push_u64(mut out, s.count.to_u64())
+            out.push_str("];\n")
+        }
+
+        for inst in k.body {
+            emit_inst(mut out, inst)
+        }
+        out.push_str("}\n\n")
+    }
+    out.into_vec()
+}

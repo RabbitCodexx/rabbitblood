@@ -1,0 +1,7 @@
+/// Generates NVIDIA PTX for INT8 dense layers. A verifier checks every register,
+/// label and card feature before any text is produced. No NVIDIA file is used.
+Package {
+    name: "gpu.ptx"
+    src: "."
+    caps: []
+}

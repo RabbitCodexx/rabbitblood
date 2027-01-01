@@ -1,0 +1,19 @@
+/// Generate verified Tensor Core kernels for the standalone x64 driver archive.
+namespace gpu.ptx.kit
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: emit-ptx OUT")
+            return 2
+        }
+        let root = args[0]
+        let ampere = gpu.ptx.emit(gpu.ptx.tensor_module(.Sm80)) ?? return 3
+        let ada = gpu.ptx.emit(gpu.ptx.tensor_module(.Sm89)) ?? return 3
+        std.sys.Fs.make_dir_all(root) ?? return 4
+        std.sys.Fs.write("$root/sm80.ptx", ampere) ?? return 5
+        std.sys.Fs.write("$root/sm89.ptx", ada) ?? return 5
+        0
+    }
+}

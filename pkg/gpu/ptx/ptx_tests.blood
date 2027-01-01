@@ -1,0 +1,44 @@
+namespace gpu.ptx
+
+priv fn text(m: Module) -> str fails { VerifyError, std.Malformed } { std.bytes.to_str(emit(m)?)? }
+
+/// The error `verify` reports for a kernel with this body, or None.
+priv fn verdict(version: Version, target: SmTarget, move body: Vec<Inst>) -> Option<VerifyError> {
+    let regs = RegBudget { pred: 1, b32: 4, b64: 4, f32: 0 }
+    let kernels: Vec<Kernel> = [Kernel { name: "k", params: [], shared: [], regs, body: move body }]
+    try { verify(Module { version, target, kernels })?; Option.None } catch { e => Option.Some(e) }
+}
+
+test "each card class gets its own kernel and version" {
+    let tiled = text(tiled_module())?
+    assert tiled.contains(".version 5.0\n.target sm_61\n") && tiled.contains(".visible .entry dense_tiled(")
+    assert tiled.contains("dp4a.s32.s32") && !tiled.contains("mma.sync") && !tiled.contains("cp.async")
+    for (target, head) in [(SmTarget.Sm80, ".version 7.0\n.target sm_80\n"), (SmTarget.Sm89, ".version 8.0\n.target sm_89\n")] {
+        let tensor = text(tensor_module(target))?
+        assert tensor.contains(head) && tensor.contains(".visible .entry dense_mma128(")
+        assert tensor.contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32")
+        assert tensor.contains("cp.async.wait_group 1;")
+        assert tensor == text(tensor_module(target))?
+    }
+}
+
+test "a card without Tensor Cores never gets their instructions" {
+    let r = reg_r(0)
+    let mma: Vec<Inst> = [Inst.MmaSyncM16N8K32S8 {
+        d0: r, d1: r, d2: r, d3: r, a0: r, a1: r, a2: r, a3: r, b0: r, b1: r, c0: r, c1: r, c2: r, c3: r,
+    }]
+    assert verdict(.V70, .Sm61, mma.clone()) == .Some(.TargetLacksMmaInt8)
+    assert verdict(.V70, .Sm80, move mma) is .None
+    assert verdict(.V70, .Sm61, [Inst.CpAsyncCommitGroup]) == .Some(.TargetLacksCpAsync)
+    assert verdict(.V50, .Sm80, [Inst.Ret]) == .Some(.VersionTooOldForTarget)
+}
+
+test "broken kernels are refused before any text is written" {
+    assert verdict(.V50, .Sm61, [Inst.Bra { target: "NOWHERE" }]) == .Some(.UndefinedLabel("NOWHERE"))
+    assert verdict(.V50, .Sm61, [Inst.Label("A"), Inst.Label("A")]) == .Some(.DuplicateLabel("A"))
+    assert verdict(.V50, .Sm61, [Inst.MovImmU32 { dst: reg_r(4), val: 1 }]) == .Some(.RegOutOfRange(4))
+    assert verdict(.V50, .Sm61, [Inst.MovImmU32 { dst: reg_rd(0), val: 1 }]) == .Some(.RegWrongClass)
+    assert verdict(.V50, .Sm61, [Inst.LdParam { ty: .U32, dst: reg_r(0), param: "rows" }]) == .Some(.UndefinedParam("rows"))
+    assert verdict(.V50, .Sm61, [Inst.MovSymU64 { dst: reg_rd(0), sym: "sx" }]) == .Some(.UndefinedSharedSym("sx"))
+    assert verdict(.V50, .Sm61, [Inst.Ret]) is .None
+}

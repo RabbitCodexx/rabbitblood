@@ -1,0 +1,317 @@
+/// INT8 Tensor Core dense layer: 128 rows by 64 columns per block, 64 bytes of depth at a time.
+/// Two buffers in shared memory: while the Tensor Cores work on one, `cp.async` fills the other.
+/// Row strides of 17 and 65 words keep the threads of a warp on different memory banks.
+namespace gpu.ptx
+
+// Emit cooperative cp.async tile load of X[128][16] + W[16][64] for K-tile `kt_reg` into `stage_reg` (0 or 1).
+// Uses: r9=rows, r10=words, r11=cols, r58=xr_base, r59=xk, r60=wk_base, r61=wc
+//       r62..r67 = temps (r66=4, r67=0), rd0=x_base, rd1=w_base, rd4=sx_st_base, rd5=sw_st_base
+//       rd10=sx_stage_st, rd11=sw_stage_st, rd12=g_addr, rd13=s_addr, p0..p3
+priv fn emit_cp_async_stage_load(mut body: Vec<Inst>, kt_reg: Reg, stage_reg: Reg) {
+    // Stage base pointers: sx stage stride = 128 * 17 * 4 = 8704 B; sw stage stride = 16 * 65 * 4 = 4160 B
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: stage_reg, imm: 8704 })
+    body.push(.Add { ty: .U64, dst: reg_rd(10), a: reg_rd(4), b: reg_rd(12) })
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: stage_reg, imm: 4160 })
+    body.push(.Add { ty: .U64, dst: reg_rd(11), a: reg_rd(5), b: reg_rd(12) })
+
+    // --- X tile: 8 iterations of 16 rows each (128 rows x 16 words) ---
+    // r62 = k_idx = kt + xk; p0 = (k_idx < words)
+    body.push(.Add { ty: .U32, dst: reg_r(62), a: kt_reg, b: reg_r(59) })
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(0), a: reg_r(62), b: reg_r(10) })
+    for q in 0u32..8u32 {
+        let row_add = q * 16u32
+        let smem_off = (q * 1088u32).to_u64()
+        if row_add == 0 {
+            body.push(.MovReg { ty: .U32, dst: reg_r(63), src: reg_r(58) })
+        } else {
+            body.push(.AddImmU32 { dst: reg_r(63), a: reg_r(58), imm: row_add })
+        }
+        body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(1), a: reg_r(63), b: reg_r(9) })
+        body.push(.AndPred { dst: reg_p(1), a: reg_p(1), b: reg_p(0) })
+        body.push(.SelpB32 { dst: reg_r(65), a: reg_r(66), b: reg_r(67), pred: reg_p(1) }) // src_size = 4 or 0
+        body.push(.MadLoU32 { dst: reg_r(64), a: reg_r(63), b: reg_r(10), c: reg_r(62) })
+        body.push(.SelpB32 { dst: reg_r(64), a: reg_r(64), b: reg_r(67), pred: reg_p(1) }) // clamp idx to 0 when invalid
+        body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(64), imm: 4 })
+        body.push(.Add { ty: .U64, dst: reg_rd(12), a: reg_rd(0), b: reg_rd(12) })
+        if smem_off == 0 {
+            body.push(.CpAsyncCa4 { dst_shared: reg_rd(10), src_global: reg_rd(12), src_size: reg_r(65) })
+        } else {
+            body.push(.AddImmU64 { dst: reg_rd(13), a: reg_rd(10), imm: smem_off })
+            body.push(.CpAsyncCa4 { dst_shared: reg_rd(13), src_global: reg_rd(12), src_size: reg_r(65) })
+        }
+    }
+
+    // --- W tile: 4 iterations of 4 K-words each (16 words x 64 cols) ---
+    // p2 = (wc < cols)
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(2), a: reg_r(61), b: reg_r(11) })
+    for q in 0u32..4u32 {
+        let kw_add = q * 4u32
+        let smem_off = (q * 1040u32).to_u64()
+        body.push(.Add { ty: .U32, dst: reg_r(62), a: kt_reg, b: reg_r(60) })
+        if kw_add > 0 {
+            body.push(.AddImmU32 { dst: reg_r(62), a: reg_r(62), imm: kw_add })
+        }
+        body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(1), a: reg_r(62), b: reg_r(10) })
+        body.push(.AndPred { dst: reg_p(1), a: reg_p(1), b: reg_p(2) })
+        body.push(.SelpB32 { dst: reg_r(65), a: reg_r(66), b: reg_r(67), pred: reg_p(1) })
+        body.push(.MadLoU32 { dst: reg_r(64), a: reg_r(62), b: reg_r(11), c: reg_r(61) })
+        body.push(.SelpB32 { dst: reg_r(64), a: reg_r(64), b: reg_r(67), pred: reg_p(1) })
+        body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(64), imm: 4 })
+        body.push(.Add { ty: .U64, dst: reg_rd(12), a: reg_rd(1), b: reg_rd(12) })
+        if smem_off == 0 {
+            body.push(.CpAsyncCa4 { dst_shared: reg_rd(11), src_global: reg_rd(12), src_size: reg_r(65) })
+        } else {
+            body.push(.AddImmU64 { dst: reg_rd(13), a: reg_rd(11), imm: smem_off })
+            body.push(.CpAsyncCa4 { dst_shared: reg_rd(13), src_global: reg_rd(12), src_size: reg_r(65) })
+        }
+    }
+
+    body.push(.CpAsyncCommitGroup)
+}
+
+priv fn make_lbl(prefix: str, idx: u32, suffix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_str(prefix)
+    let tens = idx / 10u32
+    let ones = idx % 10u32
+    if tens > 0 { b.push_byte((48u32 + tens).to_u8()) }
+    b.push_byte((48u32 + ones).to_u8())
+    b.push_str(suffix)
+    b.to_str() ?? prefix.clone()
+}
+
+/// The Tensor Core kernel for `sm_80` and later. Launch blocks of 256 threads, one per 64 columns and 128 rows.
+pub fn tensor_module(target: SmTarget) -> Module {
+    let ver: Version = if sm_target_num(target) >= 89 {
+        .V80
+    } else {
+        .V70
+    }
+
+    let sh: Vec<SharedDecl> = Vec.new()
+    sh.push(SharedDecl { name: "sx", align: 16, ty: .B32, count: 4352 }) // 2 * 128 * 17 words (17,408 B)
+    sh.push(SharedDecl { name: "sw", align: 16, ty: .B32, count: 2080 }) // 2 * 16 * 65 words (8,320 B)
+
+    let body: Vec<Inst> = Vec.new()
+    body.push(.Comment("Ampere/Ada INT8 Tensor Core 128x64x64 double-buffered cp.async dense (16 MMAs/warp/stage)"))
+
+    // Thread & warp geometry (256 threads = 8 warps in 4x2 grid; each warp owns 32x32)
+    body.push(.MovSreg { dst: reg_r(0), src: .TidX })
+    body.push(.ShrImmU32 { dst: reg_r(1), a: reg_r(0), imm: 5 }) // warp_id (0..7)
+    body.push(.AndImmB32 { dst: reg_r(2), a: reg_r(0), imm: 31u32 }) // lane (0..31)
+
+    body.push(.MovSreg { dst: reg_r(3), src: .CtaIdX })
+    body.push(.ShlImmB32 { dst: reg_r(3), a: reg_r(3), imm: 6 }) // col_base = ctaid.x * 64
+    body.push(.MovSreg { dst: reg_r(4), src: .CtaIdY })
+    body.push(.ShlImmB32 { dst: reg_r(4), a: reg_r(4), imm: 7 }) // row_base = ctaid.y * 128
+
+    // warp_m = (warp_id >> 1) * 32; warp_n = (warp_id & 1) * 32
+    body.push(.ShrImmU32 { dst: reg_r(5), a: reg_r(1), imm: 1 })
+    body.push(.ShlImmB32 { dst: reg_r(5), a: reg_r(5), imm: 5 })
+    body.push(.AndImmB32 { dst: reg_r(6), a: reg_r(1), imm: 1u32 })
+    body.push(.ShlImmB32 { dst: reg_r(6), a: reg_r(6), imm: 5 })
+
+    body.push(.ShrImmU32 { dst: reg_r(7), a: reg_r(2), imm: 2 }) // group (0..7)
+    body.push(.AndImmB32 { dst: reg_r(8), a: reg_r(2), imm: 3u32 }) // t4 (0..3)
+
+    body.push(.LdParam { ty: .U32, dst: reg_r(9), param: "rows" })
+    body.push(.LdParam { ty: .U32, dst: reg_r(10), param: "words" })
+    body.push(.LdParam { ty: .U32, dst: reg_r(11), param: "cols" })
+
+    body.push(.LdParam { ty: .U64, dst: reg_rd(0), param: "x" })
+    body.push(.CvtaGlobal { dst: reg_rd(0), src: reg_rd(0) })
+    body.push(.LdParam { ty: .U64, dst: reg_rd(1), param: "w" })
+    body.push(.CvtaGlobal { dst: reg_rd(1), src: reg_rd(1) })
+    body.push(.MovSymU64 { dst: reg_rd(2), sym: "sx" })
+    body.push(.MovSymU64 { dst: reg_rd(3), sym: "sw" })
+
+    // Cooperative load coordinates:
+    //   X: xr_local = tid >> 4 (0..15), xk = tid & 15 (0..15)
+    //   W: wk_base = tid >> 6 (0..3), wc_local = tid & 63 (0..63)
+    body.push(.ShrImmU32 { dst: reg_r(62), a: reg_r(0), imm: 4 })  // xr_local
+    body.push(.AndImmB32 { dst: reg_r(59), a: reg_r(0), imm: 15u32 }) // xk
+    body.push(.Add { ty: .U32, dst: reg_r(58), a: reg_r(4), b: reg_r(62) }) // xr_base = row_base + xr_local
+    // sx_st_base = sx + (xr_local * 17 + xk) * 4
+    body.push(.MulLoImmU32 { dst: reg_r(63), a: reg_r(62), imm: 17 })
+    body.push(.Add { ty: .U32, dst: reg_r(63), a: reg_r(63), b: reg_r(59) })
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(63), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(4), a: reg_rd(2), b: reg_rd(12) })
+
+    body.push(.ShrImmU32 { dst: reg_r(60), a: reg_r(0), imm: 6 })  // wk_base
+    body.push(.AndImmB32 { dst: reg_r(62), a: reg_r(0), imm: 63u32 }) // wc_local
+    body.push(.Add { ty: .U32, dst: reg_r(61), a: reg_r(3), b: reg_r(62) }) // wc = col_base + wc_local
+    // sw_st_base = sw + (wk_base * 65 + wc_local) * 4
+    body.push(.MulLoImmU32 { dst: reg_r(63), a: reg_r(60), imm: 65 })
+    body.push(.Add { ty: .U32, dst: reg_r(63), a: reg_r(63), b: reg_r(62) })
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(63), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(5), a: reg_rd(3), b: reg_rd(12) })
+
+    // Shared read bases for MMA fragments:
+    //   sx_a_base = sx + ((warp_m + group) * 17 + t4) * 4
+    body.push(.Add { ty: .U32, dst: reg_r(62), a: reg_r(5), b: reg_r(7) })
+    body.push(.MulLoImmU32 { dst: reg_r(62), a: reg_r(62), imm: 17 })
+    body.push(.Add { ty: .U32, dst: reg_r(62), a: reg_r(62), b: reg_r(8) })
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(62), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(6), a: reg_rd(2), b: reg_rd(12) })
+
+    //   sw_b_base = sw + (t4 * 65 + warp_n + group) * 4
+    body.push(.MulLoImmU32 { dst: reg_r(62), a: reg_r(8), imm: 65 })
+    body.push(.Add { ty: .U32, dst: reg_r(62), a: reg_r(62), b: reg_r(6) })
+    body.push(.Add { ty: .U32, dst: reg_r(62), a: reg_r(62), b: reg_r(7) })
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(62), imm: 4 })
+    body.push(.Add { ty: .U64, dst: reg_rd(7), a: reg_rd(3), b: reg_rd(12) })
+
+    // Constants 4 and 0 in r66, r67 for branchless cp.async src_size
+    body.push(.MovImmU32 { dst: reg_r(66), val: 4 })
+    body.push(.MovImmU32 { dst: reg_r(67), val: 0 })
+
+    // Zero all 32 Tensor Core accumulators
+    for i in 0u32..32u32 {
+        body.push(.MovImmS32 { dst: reg_r(16 + i), val: 0 })
+    }
+
+    // Prologue: if words == 0 -> EPILOGUE; else prefetch tile kt=0 into stage 0
+    body.push(.MovImmU32 { dst: reg_r(12), val: 0 }) // kt = 0
+    body.push(.MovImmU32 { dst: reg_r(13), val: 0 }) // cur_stage = 0
+    body.push(.SetpImmU32 { op: .Eq, dst: reg_p(0), a: reg_r(10), imm: 0 })
+    body.push(.BraPred { pred: reg_p(0), target: "EPILOGUE" })
+
+    emit_cp_async_stage_load(mut body, reg_r(12), reg_r(13))
+
+    // --- Double-Buffered Software-Pipelined Main Loop ---
+    body.push(.Label("KLOOP"))
+    body.push(.AddImmU32 { dst: reg_r(14), a: reg_r(12), imm: 16 }) // next_kt = kt + 16
+    body.push(.Setp { op: .Lt, ty: .U32, dst: reg_p(7), a: reg_r(14), b: reg_r(10) }) // has_next
+    body.push(.BraNotPred { pred: reg_p(7), target: "WAIT_LAST" })
+
+    // Prefetch next_kt into next_stage = cur_stage ^ 1, then wait_group 1 (overlapped!)
+    body.push(.XorImmB32 { dst: reg_r(15), a: reg_r(13), imm: 1u32 })
+    emit_cp_async_stage_load(mut body, reg_r(14), reg_r(15))
+    body.push(.CpAsyncWaitGroup { n: 1 })
+    body.push(.Bra { target: "COMPUTE" })
+
+    body.push(.Label("WAIT_LAST"))
+    body.push(.CpAsyncWaitGroup { n: 0 })
+
+    body.push(.Label("COMPUTE"))
+    body.push(.BarSync { id: 0 })
+
+    // Compute read base pointers for cur_stage
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(13), imm: 8704 })
+    body.push(.Add { ty: .U64, dst: reg_rd(14), a: reg_rd(6), b: reg_rd(12) })
+    body.push(.MulWideU32Imm { dst: reg_rd(12), a: reg_r(13), imm: 4160 })
+    body.push(.Add { ty: .U64, dst: reg_rd(15), a: reg_rd(7), b: reg_rd(12) })
+
+    // 2 K-halves (32 bytes each) x 2 M-subtiles x 4 N-subtiles = 16 Tensor Core MMAs per warp!
+    for kh in 0u32..2u32 {
+        let kx_off = (kh * 32u32).to_i32()
+        let kw_off = (kh * 2080u32).to_i32()
+        // Load A-frag for M-subtile 0 (a0..a3) and M-subtile 1 (a4..a7) ONCE
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(48), addr: reg_rd(14), off: kx_off })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(49), addr: reg_rd(14), off: kx_off + 544 })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(50), addr: reg_rd(14), off: kx_off + 16 })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(51), addr: reg_rd(14), off: kx_off + 560 })
+
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(52), addr: reg_rd(14), off: kx_off + 1088 })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(53), addr: reg_rd(14), off: kx_off + 1632 })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(54), addr: reg_rd(14), off: kx_off + 1104 })
+        body.push(.LdSharedOff { ty: .U32, dst: reg_r(55), addr: reg_rd(14), off: kx_off + 1648 })
+
+        for ns in 0u32..4u32 {
+            let n_off = kw_off + (ns * 32u32).to_i32()
+            // Load B-frag ONCE and reuse across both M-subtiles!
+            body.push(.LdSharedOff { ty: .U32, dst: reg_r(56), addr: reg_rd(15), off: n_off })
+            body.push(.LdSharedOff { ty: .U32, dst: reg_r(57), addr: reg_rd(15), off: n_off + 1040 })
+
+            let c0_base = ns * 4u32
+            let c1_base = (4u32 + ns) * 4u32
+            body.push(.MmaSyncM16N8K32S8 {
+                d0: reg_r(16 + c0_base), d1: reg_r(16 + c0_base + 1), d2: reg_r(16 + c0_base + 2), d3: reg_r(16 + c0_base + 3),
+                a0: reg_r(48), a1: reg_r(49), a2: reg_r(50), a3: reg_r(51),
+                b0: reg_r(56), b1: reg_r(57),
+                c0: reg_r(16 + c0_base), c1: reg_r(16 + c0_base + 1), c2: reg_r(16 + c0_base + 2), c3: reg_r(16 + c0_base + 3),
+            })
+            body.push(.MmaSyncM16N8K32S8 {
+                d0: reg_r(16 + c1_base), d1: reg_r(16 + c1_base + 1), d2: reg_r(16 + c1_base + 2), d3: reg_r(16 + c1_base + 3),
+                a0: reg_r(52), a1: reg_r(53), a2: reg_r(54), a3: reg_r(55),
+                b0: reg_r(56), b1: reg_r(57),
+                c0: reg_r(16 + c1_base), c1: reg_r(16 + c1_base + 1), c2: reg_r(16 + c1_base + 2), c3: reg_r(16 + c1_base + 3),
+            })
+        }
+    }
+
+    body.push(.BarSync { id: 0 })
+    body.push(.MovReg { ty: .U32, dst: reg_r(12), src: reg_r(14) })
+    body.push(.MovReg { ty: .U32, dst: reg_r(13), src: reg_r(15) })
+    body.push(.BraPred { pred: reg_p(7), target: "KLOOP" })
+
+    // --- Epilogue: store all 32 Tensor Core outputs per lane ---
+    body.push(.Label("EPILOGUE"))
+    body.push(.LdParam { ty: .U64, dst: reg_rd(8), param: "bias" })
+    body.push(.CvtaGlobal { dst: reg_rd(8), src: reg_rd(8) })
+    body.push(.LdParam { ty: .U64, dst: reg_rd(9), param: "dst" })
+    body.push(.CvtaGlobal { dst: reg_rd(9), src: reg_rd(9) })
+
+    // r58 = r_base_lane = row_base + warp_m + group
+    // r59 = c_base_lane = col_base + warp_n + t4 * 2
+    body.push(.Add { ty: .U32, dst: reg_r(58), a: reg_r(4), b: reg_r(5) })
+    body.push(.Add { ty: .U32, dst: reg_r(58), a: reg_r(58), b: reg_r(7) })
+    body.push(.ShlImmB32 { dst: reg_r(59), a: reg_r(8), imm: 1 })
+    body.push(.Add { ty: .U32, dst: reg_r(59), a: reg_r(59), b: reg_r(3) })
+    body.push(.Add { ty: .U32, dst: reg_r(59), a: reg_r(59), b: reg_r(6) })
+
+    body.push(.LdParam { ty: .U32, dst: reg_r(60), param: "shift" })
+    body.push(.LdParam { ty: .U32, dst: reg_r(61), param: "last" })
+    body.push(.SetpImmU32 { op: .Ne, dst: reg_p(5), a: reg_r(61), imm: 0 })
+    body.push(.AddImmU32 { dst: reg_r(61), a: reg_r(11), imm: 3 })
+    body.push(.AndImmB32 { dst: reg_r(61), a: reg_r(61), imm: 0xfffffffcu32 }) // padded_cols
+
+    let at = StoreRegs {
+        rows: reg_r(9), cols: reg_r(11), padded_cols: reg_r(61), shift: reg_r(60), last: reg_p(5), dst: reg_rd(9),
+        bias: reg_rd(8), tmp0: reg_r(64), tmp1: reg_r(65), addr: reg_rd(12), inside: reg_p(3), col_ok: reg_p(4),
+    }
+    let elem_idx: u32 = 0
+    for ms in 0u32..2u32 {
+        for ns in 0u32..4u32 {
+            let r_off0 = ms * 16u32
+            let c_off0 = ns * 8u32
+            let base = (ms * 4u32 + ns) * 4u32
+            // 4 elements per 16x8 MMA tile: (r0,c0), (r0,c0+1), (r0+8,c0), (r0+8,c0+1)
+            for e in 0u32..4u32 {
+                let ro = r_off0 + (if e >= 2 { 8u32 } else { 0u32 })
+                let co = c_off0 + (e & 1u32)
+                if ro == 0 {
+                    body.push(.MovReg { ty: .U32, dst: reg_r(62), src: reg_r(58) })
+                } else {
+                    body.push(.AddImmU32 { dst: reg_r(62), a: reg_r(58), imm: ro })
+                }
+                if co == 0 {
+                    body.push(.MovReg { ty: .U32, dst: reg_r(63), src: reg_r(59) })
+                } else {
+                    body.push(.AddImmU32 { dst: reg_r(63), a: reg_r(59), imm: co })
+                }
+
+                let s_lbl = make_lbl("E", elem_idx, "_D")
+                let h_lbl = make_lbl("E", elem_idx, "_H")
+                emit_store_elem(mut body, at, reg_r(62), reg_r(63), reg_r(16 + base + e), s_lbl, h_lbl)
+                elem_idx += 1
+            }
+        }
+    }
+
+    body.push(.Ret)
+
+    let kname = "dense_mma128"
+    let params = dense_abi_params()
+    let f32_cnt: u32 = 0
+
+    let ks: Vec<Kernel> = Vec.new()
+    ks.push(Kernel {
+        name: kname,
+        params,
+        shared: sh,
+        regs: RegBudget { pred: 8, b32: 68, b64: 16, f32: f32_cnt },
+        body,
+    })
+    Module { version: ver, target, kernels: ks }
+}

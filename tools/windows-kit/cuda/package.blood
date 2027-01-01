@@ -1,0 +1,12 @@
+/// Direct-only Windows x64 inference. The RabbitBlood kit provides the archive.
+Package {
+    name: "gpu.cuda"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "rb_cuda_tensor_layers",
+            "rb_cuda_prime", "rb_cuda_open", "rb_cuda_run", "rb_cuda_close", "rb_cuda_trim",
+        ]
+        windows: Link { libs: ["rabbit_nvidia"] }
+    }
+}

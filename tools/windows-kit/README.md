@@ -22,6 +22,27 @@ blood build windows_kit.main --release -o windows-kit.exe
 
 Clang is needed to build this folder, not to use it.
 
+## Build the CUDA-only compute kit
+
+Use a fresh output directory. Start at the repository root with a matching
+RabbitBlood 0.0.29 compiler. Keep the generated PTX files in a trusted build
+directory. The packager embeds their bytes in the native archive.
+
+```powershell
+$out = Join-Path $env:TEMP "rabbit-kit-cuda"
+New-Item -ItemType Directory -Path $out -ErrorAction Stop
+blood build gpu.ptx.kit.main --release -o "$out/emit.exe"
+& "$out/emit.exe" "$out/kernels"
+Set-Location tools/windows-kit
+blood build windows_kit.main --release -o "$out/kit.exe"
+& "$out/kit.exe" C:\path\to\llvm\bin startup "$out" --cuda "$out/kernels"
+```
+
+Use LLVM 21 with C23 embed support. Copy the new `rabbit-toolchain` beside
+the matching compiler and its std-store. This mode adds `rabbit_nvidia.lib`
+and omits Direct3D and DXGI import libraries. Do not overlay a graphics kit.
+See [gpu.cuda](cuda/README.md) for application builds and hardware checks.
+
 ## Check it
 
 `check/start_test.c` and `check/start_dll.c` test the startup code from inside:

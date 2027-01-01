@@ -1,0 +1,27 @@
+namespace gpu.cuda
+
+priv fn open_and_close(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32],
+) needs { Driver } fails { Error } {
+    let plan = prepare_dense(m, dims, shifts, weights, bias)?
+    close_dense(move plan)
+}
+
+test "invalid shapes and shifts are refused before loading the driver" {
+    provide { Driver } {
+        assert (try open_and_close(0, [1u32, 1u32], [], [0i8], [0i32])) is .Err(.Shape)
+        assert (try open_and_close(4294967297, [1u32, 1u32], [], [0i8], [0i32])) is .Err(.Limit)
+        assert (try open_and_close(1, [1u32], [], [0i8], [0i32])) is .Err(.Shape)
+        assert (try open_and_close(1, [2u32, 1u32], [], [1i8], [0i32])) is .Err(.Shape)
+        assert (try open_and_close(1, [1u32; 3], [31u32], [0i8; 2], [0i32; 2])) is .Err(.Limit)
+        assert (try open_and_close(1, [1u32; 2], [], [0i8], [2147467264i32])) is .Err(.Limit)
+    }
+}
+
+test "invalid handle cannot write scores" {
+    provide { Driver } {
+        let y = [17i32]
+        assert Driver.run(0, [0i8], mut y) == 1
+        assert y[0] == 17
+    }
+}

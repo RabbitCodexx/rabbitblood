@@ -1,0 +1,72 @@
+/// Signed INT8 inference on the NVIDIA driver. No implicit device fallback.
+namespace gpu.cuda
+
+@derive(Copy)
+pub enum Error { Shape, Limit, Unavailable, Kernel, Resource, Readback }
+
+/// Latency skips Tensor Core compilation. Throughput prefers it on large layers.
+@derive(Copy)
+pub enum Policy { Latency, Throughput }
+
+pub extern service Driver {
+    priv fn prime() -> i32 = "rb_cuda_prime"
+    priv fn count(id: u64) -> u32 = "rb_cuda_tensor_layers"
+    priv fn open(
+        m: u32, dims: [u32], shifts: [u32], w: [i8], bias: [i32], tensor: u32, mut id: u64,
+    ) -> i32 = "rb_cuda_open"
+    priv fn run(id: u64, x: [i8], mut out: [i32]) -> i32 = "rb_cuda_run"
+    priv fn release(id: u64) = "rb_cuda_close"
+    priv fn release_device() = "rb_cuda_trim"
+}
+
+priv fn result(code: i32) fails { Error } {
+    match code {
+        0 => ()
+        1 => fail Error.Shape
+        2 => fail Error.Limit
+        3 => fail Error.Unavailable
+        4 => fail Error.Kernel
+        5 => fail Error.Resource
+        _ => fail Error.Readback
+    }
+}
+
+/// Start an optional background probe. False means it is still pending.
+pub fn prewarm() -> bool needs { Driver } fails { Error } {
+    let status = Driver.prime()
+    if status == 7 { return false }
+    result(status)?
+    true
+}
+
+/// Owns one driver allocation until close_dense consumes it.
+pub linear struct Dense { priv id: u64 }
+
+/// Validate and upload one to eight signed layers. Hidden outputs use
+/// clamp(ReLU(sum + bias) >> shift, 0, 127). Final scores retain i32.
+pub fn prepare_dense(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32], policy: Policy = .Throughput,
+) -> Dense needs { Driver } fails { Error } {
+    if m == 0 { fail Error.Shape }
+    if m > 65535 * 16 { fail Error.Limit }
+    let id = 0u64
+    let tensor = if policy is .Throughput { 1u32 } else { 0u32 }
+    result(Driver.open(m.to_u32(), dims, shifts, weights, bias, tensor, mut id))?
+    Dense { id }
+}
+
+/// The driver checks both lengths and copies results only after successful readback.
+pub fn predict(plan: Dense, x: [i8], mut scores: [i32]) needs { Driver } fails { Error } {
+    result(Driver.run(plan.id, x, mut scores))?
+}
+
+/// Number of layers assigned to the Tensor Core kernel on this device.
+pub fn tensor_layers(plan: Dense) -> u32 needs { Driver } { Driver.count(plan.id) }
+
+pub fn close_dense(move plan: Dense) needs { Driver } {
+    let Dense { id } = move plan
+    Driver.release(id)
+}
+
+/// Release the device once the last plan has closed.
+pub fn trim() needs { Driver } { Driver.release_device() }

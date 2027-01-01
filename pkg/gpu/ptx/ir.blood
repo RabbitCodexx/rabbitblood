@@ -1,0 +1,106 @@
+/// PTX instructions, kernels and modules as Blood values. Registers carry their class.
+namespace gpu.ptx
+
+/// Typed PTX instructions supported by the generator.
+pub enum Inst {
+    Comment(str)
+    Label(str)
+    MovSreg { dst: Reg, src: SpecialReg }
+    MovReg { ty: Type, dst: Reg, src: Reg }
+    MovImmU32 { dst: Reg, val: u32 }
+    MovImmS32 { dst: Reg, val: i32 }
+    MovImmU64 { dst: Reg, val: u64 }
+    MovSymU64 { dst: Reg, sym: str }
+    LdParam { ty: Type, dst: Reg, param: str }
+    CvtaGlobal { dst: Reg, src: Reg }
+    LdGlobal { ty: Type, dst: Reg, addr: Reg }
+    LdGlobalOff { ty: Type, dst: Reg, addr: Reg, off: i32 }
+    StGlobal { ty: Type, addr: Reg, src: Reg }
+    LdShared { ty: Type, dst: Reg, addr: Reg }
+    LdSharedOff { ty: Type, dst: Reg, addr: Reg, off: i32 }
+    StShared { ty: Type, addr: Reg, src: Reg }
+    Add { ty: Type, dst: Reg, a: Reg, b: Reg }
+    AddImmU32 { dst: Reg, a: Reg, imm: u32 }
+    AddImmU64 { dst: Reg, a: Reg, imm: u64 }
+    SubImmU32 { dst: Reg, a: Reg, imm: u32 }
+    MulLo { ty: Type, dst: Reg, a: Reg, b: Reg }
+    MulLoImmU32 { dst: Reg, a: Reg, imm: u32 }
+    MulWideU32Imm { dst: Reg, a: Reg, imm: u32 }
+    MadLoU32 { dst: Reg, a: Reg, b: Reg, c: Reg }
+    AndImmB32 { dst: Reg, a: Reg, imm: u32 }
+    XorImmB32 { dst: Reg, a: Reg, imm: u32 }
+    OrB32 { dst: Reg, a: Reg, b: Reg }
+    ShlImmB32 { dst: Reg, a: Reg, imm: u32 }
+    ShrImmU32 { dst: Reg, a: Reg, imm: u32 }
+    ShrRegU32 { dst: Reg, a: Reg, shift: Reg }
+    MaxS32Imm { dst: Reg, a: Reg, imm: i32 }
+    MinU32Imm { dst: Reg, a: Reg, imm: u32 }
+    Cvt { dst_ty: Type, src_ty: Type, dst: Reg, src: Reg }
+    Setp { op: CmpOp, ty: Type, dst: Reg, a: Reg, b: Reg }
+    SetpImmU32 { op: CmpOp, dst: Reg, a: Reg, imm: u32 }
+    OrPred { dst: Reg, a: Reg, b: Reg }
+    AndPred { dst: Reg, a: Reg, b: Reg }
+    SelpB32 { dst: Reg, a: Reg, b: Reg, pred: Reg }
+    // NVIDIA hardware INT8 4-way dot product accumulate (PTX >= 5.0, sm_61+).
+    Dp4aS32 { dst: Reg, a: Reg, b: Reg, c: Reg }
+    // CTA barrier synchronization.
+    BarSync { id: u32 }
+    // Ampere/Ada asynchronous global->shared copy with built-in zero-fill when src_size == 0 (PTX >= 7.0, sm_80+).
+    CpAsyncCa4 { dst_shared: Reg, src_global: Reg, src_size: Reg }
+    CpAsyncCommitGroup
+    CpAsyncWaitGroup { n: u32 }
+    // Ampere/Ada/Hopper/Blackwell INT8 Tensor Core MMA (PTX >= 7.0, sm_80+):
+    // 16x8x32 row.col s32 = s8 * s8 + s32 (4,096 INT8 MACs per warp instruction).
+    MmaSyncM16N8K32S8 {
+        d0: Reg, d1: Reg, d2: Reg, d3: Reg,
+        a0: Reg, a1: Reg, a2: Reg, a3: Reg,
+        b0: Reg, b1: Reg,
+        c0: Reg, c1: Reg, c2: Reg, c3: Reg,
+    }
+    // Predicated load/store helpers for clean branchless edge masking.
+    PredLdGlobalU32 { pred: Reg, dst: Reg, addr: Reg }
+    PredStGlobalS32 { pred: Reg, addr: Reg, src: Reg }
+    PredStGlobalU8 { pred: Reg, addr: Reg, src: Reg }
+    Bra { target: str }
+    BraUni { target: str }
+    BraPred { pred: Reg, target: str }
+    BraNotPred { pred: Reg, target: str }
+    Ret
+}
+
+/// A single `.visible .entry` PTX kernel.
+pub struct Kernel {
+    pub name: str,
+    pub params: Vec<Param>,
+    pub shared: Vec<SharedDecl>,
+    pub regs: RegBudget,
+    pub body: Vec<Inst>,
+}
+
+/// A complete PTX compilation unit.
+pub struct Module {
+    pub version: Version,
+    pub target: SmTarget,
+    pub kernels: Vec<Kernel>,
+}
+
+/// Structured verification errors returned before any PTX text is emitted.
+@derive(Eq, Show)
+pub enum VerifyError {
+    EmptyModule
+    EmptyKernelName
+    DuplicateKernelName(str)
+    DuplicateParamName(str)
+    InvalidSharedAlign(str)
+    InvalidSharedCount(str)
+    VersionTooOldForTarget
+    TargetLacksDp4a
+    TargetLacksMmaInt8
+    TargetLacksCpAsync
+    RegOutOfRange(u32)
+    RegWrongClass
+    DuplicateLabel(str)
+    UndefinedLabel(str)
+    UndefinedParam(str)
+    UndefinedSharedSym(str)
+}

@@ -1,4 +1,4 @@
-/// Usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT
+/// Usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT [--cuda PTX_DIR]
 ///
 /// Writes OUT/rabbit-toolchain: `lld-link.exe`, `LLVM-C.dll` and `lib/` with
 /// import libraries, startup code and interface numbers. Copy the folder beside
@@ -122,14 +122,26 @@ priv fn import_library(at: Paths, name: str, text: str) -> Option<()>
     .Some(())
 }
 
-priv fn build(at: Paths, kit: str) -> Option<()>
+priv fn build(at: Paths, kit: str, ptx: str) -> Option<()>
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env }
 {
     let root = std.sys.Env.var("SystemRoot") ?? return .None
     std.sys.Fs.make_dir_all(at.lib) ?? return .None
     std.sys.Fs.make_dir_all(at.tmp) ?? return .None
     startup(at)?
+    let cuda = ptx != ""
+    if cuda {
+        run(at.bin, "clang", [
+            "--target=x86_64-pc-windows-msvc", "-nostdinc", "-ffreestanding", "-O2", "-Wall", "-Wextra",
+            "-Werror", "-std=c23", "--embed-dir=$ptx", "-c", "${at.src}/nvidia.c", "-o", "${at.tmp}/nvidia.obj",
+        ])?
+        run(at.bin, "llvm-lib", ["-nologo", "-out:${at.lib}/rabbit_nvidia.lib", "${at.tmp}/nvidia.obj"])?
+    }
     for item in imports() {
+        // The compute-only kit never links a Direct3D fallback.
+        if cuda && (item.lib == "d3d11" || item.lib == "d3d12" || item.lib == "d3dcompiler" || item.lib == "dxgi") {
+            continue
+        }
         let names = export_names(run(at.bin, "llvm-readobj", ["--coff-exports", "$root/System32/${item.dll}"])?)
         // An empty list would make a library that links nothing.
         if names.len() == 0 { std.sys.Stdio.eprintln("windows-kit: no exports in ${item.dll}"); return .None }
@@ -149,13 +161,15 @@ priv fn build(at: Paths, kit: str) -> Option<()>
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let args = std.os.args()
-        if args.len() != 3 {
-            std.sys.Stdio.eprintln("usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT")
+        let cuda = args.len() == 5 && args[3] == "--cuda" && args[4] != ""
+        if args.len() != 3 && !cuda {
+            std.sys.Stdio.eprintln("usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT [--cuda PTX_DIR]")
             return 2
         }
         let kit = "${args[2]}/rabbit-toolchain"
         let at = Paths { bin: args[0].clone(), src: args[1].clone(), tmp: "${args[2]}/work", lib: "$kit/lib" }
-        if build(at, kit) is .None { return 1 }
+        let ptx = if cuda { args[4].clone() } else { "" }
+        if build(at, kit, ptx) is .None { return 1 }
         std.sys.Stdio.eprintln("wrote $kit")
         0
     }

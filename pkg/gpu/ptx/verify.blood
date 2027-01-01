@@ -1,0 +1,260 @@
+/// Checks a module before any text is produced: card features, register class and
+/// range, labels, parameters and shared-memory names.
+namespace gpu.ptx
+
+priv fn check_reg(r: Reg, want: RegClass, budget: RegBudget) fails { VerifyError } {
+    if r.class != want {
+        fail VerifyError.RegWrongClass
+    }
+    let lim = match want {
+        .Pred => budget.pred
+        .B32 => budget.b32
+        .B64 => budget.b64
+        .F32 => budget.f32
+    }
+    if r.id >= lim {
+        fail VerifyError.RegOutOfRange(r.id)
+    }
+}
+
+priv fn class_for_type(ty: Type) -> RegClass {
+    match ty {
+        .Pred => .Pred
+        .B64 | .U64 | .S64 => .B64
+        .F32 => .F32
+        _ => .B32
+    }
+}
+
+priv fn is_pow2_ge4(n: u32) -> bool {
+    n >= 4 && (n & (n - 1)) == 0
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn verify_kernel(k: Kernel, ver_code: u32, sm_num: u32) fails { VerifyError } {
+    if k.name.len() == 0 {
+        fail VerifyError.EmptyKernelName
+    }
+
+    let param_names: Vec<str> = Vec.new()
+    for p in k.params {
+        if str_vec_contains(param_names, p.name) {
+            fail VerifyError.DuplicateParamName(p.name.clone())
+        }
+        param_names.push(p.name.clone())
+    }
+
+    let shared_names: Vec<str> = Vec.new()
+    for s in k.shared {
+        if !is_pow2_ge4(s.align) {
+            fail VerifyError.InvalidSharedAlign(s.name.clone())
+        }
+        if s.count == 0 {
+            fail VerifyError.InvalidSharedCount(s.name.clone())
+        }
+        shared_names.push(s.name.clone())
+    }
+
+    // Pass 1: collect and deduplicate labels.
+    let labels: Vec<str> = Vec.new()
+    for inst in k.body {
+        match inst {
+            .Label(lbl) => {
+                if str_vec_contains(labels, lbl) {
+                    fail VerifyError.DuplicateLabel(lbl.clone())
+                }
+                labels.push(lbl.clone())
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: verify every instruction's ISA requirements, register classes/bounds, and targets.
+    let b = k.regs
+    for inst in k.body {
+        match inst {
+            .Comment(_) | .Label(_) | .BarSync { .. } | .Ret => {}
+            .CpAsyncCa4 { dst_shared, src_global, src_size } => {
+                if sm_num < 80 || ver_code < 70 {
+                    fail VerifyError.TargetLacksCpAsync
+                }
+                check_reg(dst_shared, .B64, b)?
+                check_reg(src_global, .B64, b)?
+                check_reg(src_size, .B32, b)?
+            }
+            .CpAsyncCommitGroup | .CpAsyncWaitGroup { .. } => {
+                if sm_num < 80 || ver_code < 70 {
+                    fail VerifyError.TargetLacksCpAsync
+                }
+            }
+            .MovSreg { dst, .. } => check_reg(dst, .B32, b)?
+            .MovReg { ty, dst, src } => {
+                let c = class_for_type(ty)
+                // Allow bitcast mov.b32 between .B32 and .F32.
+                if ty == .B32 && ((dst.class == .B32 && src.class == .F32) || (dst.class == .F32 && src.class == .B32)) {
+                    check_reg(dst, dst.class, b)?
+                    check_reg(src, src.class, b)?
+                } else {
+                    check_reg(dst, c, b)?
+                    check_reg(src, c, b)?
+                }
+            }
+            .MovImmU32 { dst, .. } | .MovImmS32 { dst, .. } => check_reg(dst, .B32, b)?
+            .MovImmU64 { dst, .. } => check_reg(dst, .B64, b)?
+            .MovSymU64 { dst, sym } => {
+                check_reg(dst, .B64, b)?
+                if !str_vec_contains(shared_names, sym) {
+                    fail VerifyError.UndefinedSharedSym(sym.clone())
+                }
+            }
+            .LdParam { ty, dst, param } => {
+                check_reg(dst, class_for_type(ty), b)?
+                if !str_vec_contains(param_names, param) {
+                    fail VerifyError.UndefinedParam(param.clone())
+                }
+            }
+            .CvtaGlobal { dst, src } => {
+                check_reg(dst, .B64, b)?
+                check_reg(src, .B64, b)?
+            }
+            .LdGlobal { ty, dst, addr } | .LdGlobalOff { ty, dst, addr, .. } => {
+                check_reg(dst, class_for_type(ty), b)?
+                check_reg(addr, .B64, b)?
+            }
+            .StGlobal { ty, addr, src } => {
+                check_reg(addr, .B64, b)?
+                check_reg(src, class_for_type(ty), b)?
+            }
+            .LdShared { ty, dst, addr } | .LdSharedOff { ty, dst, addr, .. } => {
+                check_reg(dst, class_for_type(ty), b)?
+                check_reg(addr, .B64, b)?
+            }
+            .StShared { ty, addr, src } => {
+                check_reg(addr, .B64, b)?
+                check_reg(src, class_for_type(ty), b)?
+            }
+            .Add { ty, dst, a, b: rhs } | .MulLo { ty, dst, a, b: rhs } => {
+                let c = class_for_type(ty)
+                check_reg(dst, c, b)?
+                check_reg(a, c, b)?
+                check_reg(rhs, c, b)?
+            }
+            .AddImmU32 { dst, a, .. } | .SubImmU32 { dst, a, .. } | .MulLoImmU32 { dst, a, .. }
+            | .AndImmB32 { dst, a, .. } | .XorImmB32 { dst, a, .. } | .ShlImmB32 { dst, a, .. } | .ShrImmU32 { dst, a, .. }
+            | .MaxS32Imm { dst, a, .. } | .MinU32Imm { dst, a, .. } => {
+                check_reg(dst, .B32, b)?
+                check_reg(a, .B32, b)?
+            }
+            .AddImmU64 { dst, a, .. } => {
+                check_reg(dst, .B64, b)?
+                check_reg(a, .B64, b)?
+            }
+            .MulWideU32Imm { dst, a, .. } => {
+                check_reg(dst, .B64, b)?
+                check_reg(a, .B32, b)?
+            }
+            .MadLoU32 { dst, a, b: mb, c: mc } => {
+                check_reg(dst, .B32, b)?
+                check_reg(a, .B32, b)?
+                check_reg(mb, .B32, b)?
+                check_reg(mc, .B32, b)?
+            }
+            .OrB32 { dst, a, b: rhs } | .ShrRegU32 { dst, a, shift: rhs } => {
+                check_reg(dst, .B32, b)?
+                check_reg(a, .B32, b)?
+                check_reg(rhs, .B32, b)?
+            }
+            .Cvt { dst_ty, src_ty, dst, src } => {
+                check_reg(dst, class_for_type(dst_ty), b)?
+                check_reg(src, class_for_type(src_ty), b)?
+            }
+            .Setp { ty, dst, a, b: rhs, .. } => {
+                let c = class_for_type(ty)
+                check_reg(dst, .Pred, b)?
+                check_reg(a, c, b)?
+                check_reg(rhs, c, b)?
+            }
+            .SetpImmU32 { dst, a, .. } => {
+                check_reg(dst, .Pred, b)?
+                check_reg(a, .B32, b)?
+            }
+            .OrPred { dst, a, b: rhs } | .AndPred { dst, a, b: rhs } => {
+                check_reg(dst, .Pred, b)?
+                check_reg(a, .Pred, b)?
+                check_reg(rhs, .Pred, b)?
+            }
+            .SelpB32 { dst, a, b: rhs, pred } => {
+                check_reg(dst, .B32, b)?
+                check_reg(a, .B32, b)?
+                check_reg(rhs, .B32, b)?
+                check_reg(pred, .Pred, b)?
+            }
+            .Dp4aS32 { dst, a, b: rhs, c } => {
+                if sm_num < 61 || ver_code < 50 {
+                    fail VerifyError.TargetLacksDp4a
+                }
+                check_reg(dst, .B32, b)?
+                check_reg(a, .B32, b)?
+                check_reg(rhs, .B32, b)?
+                check_reg(c, .B32, b)?
+            }
+            .MmaSyncM16N8K32S8 { d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3 } => {
+                if sm_num < 80 || ver_code < 70 {
+                    fail VerifyError.TargetLacksMmaInt8
+                }
+                check_reg(d0, .B32, b)? ; check_reg(d1, .B32, b)? ; check_reg(d2, .B32, b)? ; check_reg(d3, .B32, b)?
+                check_reg(a0, .B32, b)? ; check_reg(a1, .B32, b)? ; check_reg(a2, .B32, b)? ; check_reg(a3, .B32, b)?
+                check_reg(b0, .B32, b)? ; check_reg(b1, .B32, b)?
+                check_reg(c0, .B32, b)? ; check_reg(c1, .B32, b)? ; check_reg(c2, .B32, b)? ; check_reg(c3, .B32, b)?
+            }
+            .PredLdGlobalU32 { pred, dst, addr } => {
+                check_reg(pred, .Pred, b)?
+                check_reg(dst, .B32, b)?
+                check_reg(addr, .B64, b)?
+            }
+            .PredStGlobalS32 { pred, addr, src } | .PredStGlobalU8 { pred, addr, src } => {
+                check_reg(pred, .Pred, b)?
+                check_reg(addr, .B64, b)?
+                check_reg(src, .B32, b)?
+            }
+            .Bra { target } | .BraUni { target } => {
+                if !str_vec_contains(labels, target) {
+                    fail VerifyError.UndefinedLabel(target.clone())
+                }
+            }
+            .BraPred { pred, target } | .BraNotPred { pred, target } => {
+                check_reg(pred, .Pred, b)?
+                if !str_vec_contains(labels, target) {
+                    fail VerifyError.UndefinedLabel(target.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Structurally verify an entire PTX module before emitting text.
+pub fn verify(m: Module) fails { VerifyError } {
+    if m.kernels.len() == 0 {
+        fail VerifyError.EmptyModule
+    }
+    let ver_code = ptx_version_code(m.version)
+    let sm_num = sm_target_num(m.target)
+    if ver_code < sm_min_ptx_code(m.target) {
+        fail VerifyError.VersionTooOldForTarget
+    }
+
+    let seen_kernels: Vec<str> = Vec.new()
+    for k in m.kernels {
+        if str_vec_contains(seen_kernels, k.name) {
+            fail VerifyError.DuplicateKernelName(k.name.clone())
+        }
+        seen_kernels.push(k.name.clone())
+        verify_kernel(k, ver_code, sm_num)?
+    }
+}

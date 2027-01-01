@@ -1,12 +1,16 @@
 // Signed INT8 dense graphs through NVIDIA's driver library, nvcuda.dll.
 // The graphics driver installs that library. It is found at run time, so the
 // build needs no NVIDIA header, import library or toolkit file.
+#ifndef RB_NVIDIA_STANDALONE
 #include <stdint.h>
+#endif
 #ifdef _WIN32
+#ifndef RB_NVIDIA_STANDALONE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <string.h>
 #include <stdlib.h>
+#endif
 
 #ifndef RB_NVIDIA_LIBRARY
 #define RB_NVIDIA_LIBRARY L"nvcuda.dll"
@@ -131,6 +135,9 @@ enum { COLS_PER_BLOCK = 32, ROWS_PER_BLOCK = 16 };
 typedef struct {
     uint64_t input, weights, bias, output;
     uint32_t words, cols, shift, last;
+#ifdef RB_NVIDIA_STANDALONE
+    int tensor;
+#endif
 } Layer;
 
 typedef struct {
@@ -152,16 +159,39 @@ static int ready_table, device, trim_when_idle;
 static void *context, *module, *dense, *queue;
 enum { COLD, QUEUED, READY, FAILED_PROBE };
 static int probe_state;
+#ifdef RB_NVIDIA_STANDALONE
+static int compute, tried_tensor;
+static void *tensor_module, *tensor_fn;
+
+// Called under gate with the primary context current. Older cards and
+// drivers that reject the generated PTX retain the signed dp4a kernel.
+static void load_tensor(void) {
+    if (compute < 80 || tried_tensor) return;
+    tried_tensor = 1;
+    void *loaded = NULL, *fn = NULL;
+    if (cu.load(&loaded, compute >= 89 ? sm89 : sm80)) return;
+    if (cu.function(&fn, loaded, "dense_mma128")) { cu.unload(loaded); return; }
+    tensor_module = loaded;
+    tensor_fn = fn;
+}
+#endif
 
 static void shut_device(void) {
     void *old;
     if (context && !cu.push(context)) {
         if (queue) cu.stream_free(queue);
+#ifdef RB_NVIDIA_STANDALONE
+        if (tensor_module) cu.unload(tensor_module);
+#endif
         if (module) cu.unload(module);
         cu.pop(&old);
     }
     if (context) cu.release(device);
     context = module = dense = queue = NULL;
+#ifdef RB_NVIDIA_STANDALONE
+    tensor_module = tensor_fn = NULL;
+    tried_tensor = 0;
+#endif
     probe_state = COLD;
     trim_when_idle = 0;
 }
@@ -187,6 +217,9 @@ static int open_device(void) {
     if (cu.init(0) || cu.device_get(&device, 0) ||
         cu.attribute(&major, COMPUTE_MAJOR, device) || cu.attribute(&minor, COMPUTE_MINOR, device) ||
         major * 10 + minor < 61) return 3;
+#ifdef RB_NVIDIA_STANDALONE
+    compute = major * 10 + minor;
+#endif
     // The primary context is shared with any other CUDA user in the process.
     // Leave its scheduling flags to the application.
     if (cu.retain(&context, device)) { context = NULL; return 5; }
@@ -210,22 +243,35 @@ static uint64_t aligned(uint64_t bytes) { return (bytes + 255) & ~(uint64_t)255;
 
 // The caller validated every size. Bound: 2^24 weights and 2^24 cells per layer.
 static int prepare(Plan *p, uint32_t m, const uint32_t *dims, uint32_t depth, const uint32_t *shifts,
-                   const int8_t *w, const int32_t *bias) {
-    uint64_t total = 0, at[8][3], largest = 0;
+                   const int8_t *w, const int32_t *bias, int allow_tensor) {
+#ifndef RB_NVIDIA_STANDALONE
+    (void)allow_tensor;
+#endif
+    uint64_t total = 0, at[8][2], largest = 0;
     p->m = m;
     p->k = dims[0];
     p->n = dims[depth];
     p->depth = depth;
     p->stride = (dims[0] + 3) & ~3u;
     p->input_bytes = (uint64_t)m * p->stride;
-    total = aligned(p->input_bytes);
+    // Kernels run in order on one stream. Layer j reads slot j % 2
+    // and writes the opposite slot, so input and output never overlap.
+    // Slot zero also holds the initial upload. Scores need four bytes.
+    uint64_t slots[2] = {aligned(p->input_bytes), 0};
     for (uint32_t j = 0; j < depth; ++j) {
-        const uint64_t n = dims[j+1], words = (dims[j] + 3) / 4;
-        const uint64_t sizes[3] = {
-            words * n * 4, n * 4, j + 1 == depth ? m * n * 4 : m * ((n + 3) & ~(uint64_t)3)
-        };
-        if (sizes[0] > largest) largest = sizes[0];
-        for (int i = 0; i < 3; ++i) { at[j][i] = total; total += aligned(sizes[i]); }
+        const uint64_t n = dims[j+1];
+        const uint64_t bytes = aligned(j + 1 == depth ? m * n * 4 : m * ((n + 3) & ~(uint64_t)3));
+        const unsigned dst = (j + 1) % 2;
+        if (bytes > slots[dst]) slots[dst] = bytes;
+    }
+    total = slots[0] + slots[1];
+    for (uint32_t j = 0; j < depth; ++j) {
+        const uint64_t n = dims[j+1], bytes = ((dims[j] + 3) / 4) * n * 4;
+        if (bytes > largest) largest = bytes;
+        at[j][0] = total;
+        total += aligned(bytes);
+        at[j][1] = total;
+        total += aligned(n * 4);
     }
     uint8_t *packed = (uint8_t *)malloc(largest);
     int status = !packed || cu.alloc(&p->memory, total) ||
@@ -241,11 +287,17 @@ static int prepare(Plan *p, uint32_t m, const uint32_t *dims, uint32_t depth, co
         layer->input = j ? p->layers[j-1].output : p->memory;
         layer->weights = p->memory + at[j][0];
         layer->bias = p->memory + at[j][1];
-        layer->output = p->memory + at[j][2];
+        layer->output = p->memory + (j % 2 ? 0 : slots[0]);
         layer->words = words;
         layer->cols = n;
         layer->last = j + 1 == depth;
         layer->shift = layer->last ? 0 : shifts[j];
+#ifdef RB_NVIDIA_STANDALONE
+        if (allow_tensor && m >= 32 && n >= 32 && (uint64_t)m * n * k >= (1u << 24)) {
+            load_tensor();
+            layer->tensor = tensor_fn != NULL;
+        }
+#endif
         if (cu.upload(layer->weights, packed, (size_t)words * n * 4) ||
             cu.upload(layer->bias, bias, (size_t)n * 4)) status = 5;
         w += (size_t)n * k;
@@ -261,13 +313,23 @@ static int execute(Plan *p, const int8_t *x, int32_t *y) {
     uint8_t *scores = p->host + aligned(p->input_bytes);
     const size_t bytes = (size_t)p->m * p->n * 4;
     if (p->stride == p->k) memcpy(p->host, x, p->input_bytes);
-    else for (uint32_t row = 0; row < p->m; ++row)
-        memcpy(p->host + (size_t)row * p->stride, x + (size_t)row * p->k, p->k);
+    else for (uint32_t row = 0; row < p->m; ++row) {
+        uint8_t *dst = p->host + (size_t)row * p->stride;
+        memcpy(dst, x + (size_t)row * p->k, p->k);
+        memset(dst + p->k, 0, p->stride - p->k);
+    }
     int failed = cu.upload_async(p->memory, p->host, p->input_bytes, queue);
     for (uint32_t j = 0; !failed && j < p->depth; ++j) {
         Layer *l = &p->layers[j];
         void *args[] = {&l->input, &l->weights, &l->bias, &l->output, &p->m,
                         &l->words, &l->cols, &l->shift, &l->last};
+#ifdef RB_NVIDIA_STANDALONE
+        if (l->tensor) {
+            failed = cu.launch(tensor_fn, (l->cols + 63) / 64, (p->m + 127) / 128, 1,
+                               256, 1, 1, 0, queue, args, NULL);
+            continue;
+        }
+#endif
         const uint32_t width = l->cols < COLS_PER_BLOCK ? l->cols : COLS_PER_BLOCK;
         failed = cu.launch(dense, (l->cols + width - 1) / width, (p->m + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, 1,
                            width, ROWS_PER_BLOCK, 1, 0, queue, args, NULL);
@@ -292,8 +354,11 @@ static DWORD WINAPI prime_device(void *owner) {
         Plan p = {0};
         int status = open_device();
         if (!status && !cu.push(context)) {
-            status = prepare(&p, 1, dims, 2, &shift, w, bias);
+            status = prepare(&p, 1, dims, 2, &shift, w, bias, 0);
             if (!status) status = execute(&p, &x, &y);
+#ifdef RB_NVIDIA_STANDALONE
+            if (!status) load_tensor();
+#endif
             release_plan(&p);
             cu.pop(&old);
         }
@@ -339,8 +404,16 @@ int32_t rb_nvidia_prime(void) {
 }
 
 // 1 shape, 2 limit, 3 unavailable, 4 kernel, 5 resource.
+#ifdef RB_NVIDIA_STANDALONE
+int32_t rb_cuda_open(uint32_t m, const uint32_t *dims, uint64_t nd, const uint32_t *shifts, uint64_t ns,
+                     const int8_t *w, uint64_t nw, const int32_t *bias, uint64_t nb, uint32_t allow_tensor, uint64_t *id) {
+#else
 int32_t rb_nvidia_open(uint32_t m, const uint32_t *dims, uint64_t nd, const uint32_t *shifts, uint64_t ns,
                        const int8_t *w, uint64_t nw, const int32_t *bias, uint64_t nb, uint64_t *id) {
+#ifdef _WIN32
+    const int allow_tensor = 0;
+#endif
+#endif
 #ifdef _WIN32
     uint64_t weights = 0, channels = 0, offset = 0;
     if (!dims || !w || !bias || !id || nd < 2 || nd > 9 || ns != nd - 2 || (ns && !shifts)) return 1;
@@ -368,7 +441,7 @@ int32_t rb_nvidia_open(uint32_t m, const uint32_t *dims, uint64_t nd, const uint
         for (unsigned i = 0; i < PLAN_COUNT && sequence < UINT64_MAX; ++i) {
             if (plans[i].id) continue;
             if (cu.push(context)) break;
-            status = prepare(&plans[i], m, dims, (uint32_t)nd - 1, shifts, w, bias);
+            status = prepare(&plans[i], m, dims, (uint32_t)nd - 1, shifts, w, bias, allow_tensor != 0);
             cu.pop(&old);
             if (!status) { *id = plans[i].id = ++sequence; ++live; }
             break;
@@ -382,6 +455,20 @@ int32_t rb_nvidia_open(uint32_t m, const uint32_t *dims, uint64_t nd, const uint
     return 3;
 #endif
 }
+
+#ifdef RB_NVIDIA_STANDALONE
+uint32_t rb_cuda_tensor_layers(uint64_t id) {
+    uint32_t count = 0;
+    AcquireSRWLockExclusive(&gate);
+    for (unsigned i = 0; id && i < PLAN_COUNT; ++i) {
+        if (plans[i].id != id) continue;
+        for (uint32_t j = 0; j < plans[i].depth; ++j) count += plans[i].layers[j].tensor;
+        break;
+    }
+    ReleaseSRWLockExclusive(&gate);
+    return count;
+}
+#endif
 
 // 1 shape, 5 unknown plan, 6 the device failed. Output changes only on 0.
 int32_t rb_nvidia_run(uint64_t id, const int8_t *x, uint64_t nx, int32_t *y, uint64_t ny) {

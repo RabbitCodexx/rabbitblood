@@ -116,6 +116,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ffv1` (early): reads and writes FFV1 lossless video frames
 - `flac` (early): reads and writes FLAC audio
 - `gpu`, `gpu.d3d11`, `gpu.d3d11.smoke`, `gpu.nvidia`, `gpu.nvidia.smoke`: GPU primitives, a simulator and Windows compute with hardware tests
+- `gpu.ptx`, `gpu.ptx.kit`: verified PTX generation and Tensor Core kernels for the standalone [CUDA package](../tools/windows-kit/cuda)
 - `image`, `image.cabi`: decodes, resizes and encodes images, also from C and WebAssembly
 - `materials`: twenty OpenPBR materials and procedural surfaces
 - `motion`: springs, easing curves and sequences

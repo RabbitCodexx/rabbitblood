@@ -1,0 +1,209 @@
+/// PTX versions, card targets, data types and registers.
+namespace gpu.ptx
+
+/// Supported PTX ISA versions.
+@derive(Copy, Eq, Show)
+pub enum Version {
+    V50 // 5.0 (dp4a.s32.s32 on sm_61+)
+    V60 // 6.0 (shfl.sync)
+    V70 // 7.0 (mma.sync.aligned.m16n8k32 INT8 on sm_80+)
+    V75 // 7.5
+    V80 // 8.0 (sm_89 Ada Lovelace)
+    V87 // 8.7 (sm_89/sm_90/sm_120 FP8 mma.sync)
+}
+
+pub fn ptx_version_code(v: Version) -> u32 {
+    match v {
+        .V50 => 50u32
+        .V60 => 60u32
+        .V70 => 70u32
+        .V75 => 75u32
+        .V80 => 80u32
+        .V87 => 87u32
+    }
+}
+
+pub fn ptx_version_str(v: Version) -> str {
+    match v {
+        .V50 => "5.0"
+        .V60 => "6.0"
+        .V70 => "7.0"
+        .V75 => "7.5"
+        .V80 => "8.0"
+        .V87 => "8.7"
+    }
+}
+
+/// Supported NVIDIA SM compute capability targets.
+@derive(Copy, Eq, Show)
+pub enum SmTarget {
+    Sm61  // First dp4a. GTX 1080 yes; Tesla P100 and Quadro GP100 are 6.0
+    Sm75  // Turing (RTX 20-series)
+    Sm80  // Ampere datacenter (first m16n8k32 INT8 Tensor Core)
+    Sm86  // Ampere consumer (RTX 30-series)
+    Sm89  // Ada Lovelace (RTX 40-series, incl. RTX 4070 SUPER)
+    Sm90  // Hopper
+    Sm120 // Blackwell consumer (RTX 50-series)
+}
+
+pub fn sm_target_num(t: SmTarget) -> u32 {
+    match t {
+        .Sm61 => 61u32
+        .Sm75 => 75u32
+        .Sm80 => 80u32
+        .Sm86 => 86u32
+        .Sm89 => 89u32
+        .Sm90 => 90u32
+        .Sm120 => 120u32
+    }
+}
+
+pub fn sm_target_str(t: SmTarget) -> str {
+    match t {
+        .Sm61 => "sm_61"
+        .Sm75 => "sm_75"
+        .Sm80 => "sm_80"
+        .Sm86 => "sm_86"
+        .Sm89 => "sm_89"
+        .Sm90 => "sm_90"
+        .Sm120 => "sm_120"
+    }
+}
+
+pub fn sm_min_ptx_code(t: SmTarget) -> u32 {
+    match t {
+        .Sm61 => 50u32
+        .Sm75 => 63u32
+        .Sm80 => 70u32
+        .Sm86 => 71u32
+        .Sm89 => 78u32
+        .Sm90 => 78u32
+        .Sm120 => 87u32
+    }
+}
+
+/// PTX scalar data types used in instructions and parameter declarations.
+@derive(Copy, Eq, Show)
+pub enum Type {
+    Pred
+    B16
+    B32
+    B64
+    U8
+    U16
+    U32
+    U64
+    S8
+    S32
+    S64
+    F16
+    F32
+}
+
+pub fn ptx_type_str(ty: Type) -> str {
+    match ty {
+        .Pred => "pred"
+        .B16 => "b16"
+        .B32 => "b32"
+        .B64 => "b64"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .S8 => "s8"
+        .S32 => "s32"
+        .S64 => "s64"
+        .F16 => "f16"
+        .F32 => "f32"
+    }
+}
+
+/// Register bank class in emitted PTX.
+@derive(Copy, Eq, Show)
+pub enum RegClass {
+    Pred // %p<N>
+    B32  // %r<N>
+    B64  // %rd<N>
+    F32  // %f<N>
+}
+
+/// A typed virtual register belonging to one of the four PTX register banks.
+@derive(Copy, Eq, Show)
+pub struct Reg {
+    pub class: RegClass,
+    pub id: u32,
+}
+
+pub fn reg_p(id: u32) -> Reg { Reg { class: .Pred, id } }
+pub fn reg_r(id: u32) -> Reg { Reg { class: .B32, id } }
+pub fn reg_rd(id: u32) -> Reg { Reg { class: .B64, id } }
+pub fn reg_f(id: u32) -> Reg { Reg { class: .F32, id } }
+
+/// Special PTX hardware register identifiers.
+@derive(Copy, Eq, Show)
+pub enum SpecialReg {
+    CtaIdX
+    CtaIdY
+    NtidX
+    NtidY
+    TidX
+    TidY
+    LaneId
+}
+
+pub fn sreg_str(s: SpecialReg) -> str {
+    match s {
+        .CtaIdX => "%ctaid.x"
+        .CtaIdY => "%ctaid.y"
+        .NtidX => "%ntid.x"
+        .NtidY => "%ntid.y"
+        .TidX => "%tid.x"
+        .TidY => "%tid.y"
+        .LaneId => "%laneid"
+    }
+}
+
+/// Comparison predicates for `setp`.
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fn cmp_op_str(op: CmpOp) -> str {
+    match op {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+    }
+}
+
+/// Kernel `.param` entry parameter.
+pub struct Param {
+    pub name: str,
+    pub ty: Type,
+}
+
+/// Kernel `.shared` static memory array declaration.
+pub struct SharedDecl {
+    pub name: str,
+    pub align: u32,
+    pub ty: Type,
+    pub count: u32,
+}
+
+/// Register bank sizes declared at the top of a kernel body.
+@derive(Copy, Eq, Show)
+pub struct RegBudget {
+    pub pred: u32,
+    pub b32: u32,
+    pub b64: u32,
+    pub f32: u32,
+}

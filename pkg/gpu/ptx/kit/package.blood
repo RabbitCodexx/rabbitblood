@@ -1,0 +1,7 @@
+Package {
+    name: "gpu.ptx.kit"
+    src: "."
+    caps: [.Fs, .Env, .Stdio]
+    entry: "gpu.ptx.kit.main"
+    deps: [Dep { name: "gpu.ptx" }]
+}
