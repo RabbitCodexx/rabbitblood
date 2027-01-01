@@ -1353,49 +1353,6 @@ test "own #4176: std.Storable discharges CopiedReadOnly-only result and escape r
     })
 }
 
-test "own: only Storable copies lose the storage loan of a borrowed projection" {
-    let src = """
-    struct Parcel<T> { value: T }
-    fn inspect<T>(p: Parcel<T>) -> view Parcel<T> { p }
-    fn lifted<T: std.Clone + std.Storable>(p: Parcel<T>) -> Parcel<T> {
-        Parcel { value: inspect(p).value.clone() }
-    }
-    fn choice<T: std.Copy + std.Storable>(v: std.Option<T>, alt: T) -> T { v ?? alt }
-    fn retained<T: std.Clone>(x: T) -> T { x.clone() }
-    fn project<T: std.Clone + std.Storable>(p: Parcel<T>) -> T { retained(inspect(p).value) }
-    """
-    let open = src.replace(" + std.Storable", "")
-    for name in [".lifted", ".project"] {
-        assert callback_loan_verdict(src, name)? == "accepted"
-    }
-    assert callback_loan_verdict(open, ".lifted")? == "moved_read_param"
-    assert callback_loan_verdict(open, ".project")? == "view_escapes"
-    // The default probe Option lacks Copy. Mirror std/option.blood here
-    // so the coalesce takes the same implicit copy as a real program.
-    let prelude = OWN_STD.replace("enum Option<T>", "@derive(Copy) enum Option<T>")
-    let head = "${STRICT_STD}${P0_STD}namespace p\n"
-    assert compile_probe_with_prelude(prelude, "${head}${src}", ".choice", .Closed, .Anonymous)?.verdict == "accepted"
-    assert compile_probe_with_prelude(prelude, "${head}${open}", ".choice", .Closed, .Anonymous)?.verdict == "view_escapes"
-}
-
-test "own: named views of nested generic fields require the same evidence as direct arguments" {
-    let src = """
-    struct Packet<T> { body: T }
-    struct Envelope<T> { packet: Packet<T> }
-    fn read<T>(e: Envelope<T>) -> view Envelope<T> { e }
-    fn retain<T: std.Clone>(x: T) -> T { x.clone() }
-    fn direct<T: std.Clone + std.Storable>(e: Envelope<T>) -> T { retain(read(e).packet.body) }
-    fn named<T: std.Clone + std.Storable>(e: Envelope<T>) -> T {
-        let v: view T = read(e).packet.body
-        retain(v)
-    }
-    """
-    for name in [".named", ".direct"] {
-        assert callback_loan_verdict(src, name)? == "accepted"
-        assert callback_loan_verdict(src.replace(" + std.Storable", ""), name)? == "view_escapes"
-    }
-}
-
 test "own: a cloned string view stays borrowed and an owned conversion can be retained" {
     let src = """
     struct Detail { label: str }

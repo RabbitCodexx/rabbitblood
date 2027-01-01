@@ -797,9 +797,10 @@ priv fn flow_arena_slot(env: blood.Sigs, needs: Vec<blood.SlotPath>) -> Option<u
 /// `[T]` slice lends no arena at all (Pain #146).
 priv fn flow_arena_call(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, op: blood.cfg.Op) -> bool {
     let blood.cfg.Op.Call { dst, callee } = op else { return false }
-    // An open parameter may become a slice. A Storable bound in this body
-    // rules that out, including inside a fully owned aggregate.
-    if !sg_ty_may_borrow(g, env, d, g.temp_ty(dst)) { return false }
+    // A type parameter (`Self`, `T`) may be a slice once instantiated: it holds a reference this
+    // body's own types cannot show, so it is judged as one here.
+    let own = d.type_own[blood.Ordinal.index(g.temp_ty(dst))]
+    if !(own.holds_ref || own.has_param) { return false }
     match callee {
         blood.Callee.Slot { .. } => false
         blood.Callee.SelfRef => flow_needs_arena(env, std.u32.MAX, g.header.needs)
