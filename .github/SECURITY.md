@@ -5,7 +5,9 @@
 
 ## Report a vulnerability
 
-Report it privately through [GitHub Security Advisories](https://github.com/anomalyco/blood/security/advisories/new). Please don't open a public issue. Include:
+**This is RabbitBlood, an independent fork of Blood.** If the problem is in code that only this fork has, such as `pkg/gpu/nvidia` or `pkg/gpu/d3d11`, or you're not sure where it belongs, report it privately [to RabbitBlood](https://github.com/RabbitCodexx/rabbitblood/security/advisories/new).
+
+The rest of this policy is Anomaly's, for Blood itself. If the problem also happens in Anomaly's Blood, report it to them privately through [GitHub Security Advisories](https://github.com/anomalyco/blood/security/advisories/new). Please don't open a public issue. Include:
 
 - The component and its version (`blood --version` or `<tool> --version`) or commit.
 - Your operating system and architecture.

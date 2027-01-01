@@ -1,6 +1,6 @@
 // Signed INT8 dense graphs through NVIDIA's driver library, nvcuda.dll.
-// The graphics driver installs that library. It is found at run time, so no
-// NVIDIA header, import library or toolkit is needed to build or to run.
+// The graphics driver installs that library. It is found at run time, so the
+// build needs no NVIDIA header, import library or toolkit file.
 #include <stdint.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
