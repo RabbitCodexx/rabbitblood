@@ -2,8 +2,8 @@
 
 `gpu.nvidia` runs signed INT8 dense networks on an NVIDIA card through
 `nvcuda.dll`, the library NVIDIA's graphics driver installs. It does not go
-through Direct3D. Building and running need no NVIDIA header, import library
-or separate GPU compiler. It does use NVIDIA's CUDA driver interface.
+through Direct3D. Building needs no NVIDIA header, import library or separate
+GPU compiler. It does use NVIDIA's CUDA driver interface.
 
 An automatic plan tries NVIDIA first, then [Direct3D 11](../d3d11), then
 stays on the CPU.
@@ -69,6 +69,8 @@ or waits for the last live plan to close.
   Older cards, other vendors and other systems report
   `Unavailable` and use the next path.
 * The card's normal graphics driver. The library is loaded from System32 only.
+* So far it has only been tested on one PC, and that PC has the CUDA Toolkit
+  installed. A PC that never had the toolkit is untested.
 * One device, the first the driver lists. `CUDA_VISIBLE_DEVICES` is honored.
 * Up to 16 live plans. Calls from several threads are safe and run one at a time.
 
@@ -93,19 +95,53 @@ scores of each test set matched the CPU and a separate 64-bit reference on
 every path. These figures describe this network on this card. They say nothing
 about language models or general speed.
 
-## Check the hardware
+With the driver's compile cache off, the first NVIDIA answer took 73 and 68 ms.
+The two GPU paths also run different kernels: this one uses the card's `dp4a`
+instruction, while the Direct3D 11 shader unpacks each byte first. The gap
+between them is not only the cost of the API.
+
+## Build it and check your card
+
+There is nothing to download yet, so build the compiler first. You need:
+
+* 64-bit Windows 10 or 11, Git and PowerShell 7.
+* LLVM with Clang 16 or later and `lld-link.exe`. We used 21.1.8.
+* Visual Studio Build Tools with the C++ desktop workload and a Windows SDK.
+
+Start from Anomaly's Blood 0.0.26 release. These commands put it in its own
+folder, leave your `PATH` alone and use it to build the RabbitBlood compiler.
+From a clean clone, that took about seven minutes on a Ryzen 7 7700:
 
 ```powershell
-blood build gpu.nvidia.smoke.main --release -o nvidia-check.exe
+git clone --depth 1 -b gpu/nvidia-direct -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/RabbitCodexx/rabbitblood.git
+cd rabbitblood
+pwsh -File tools\install\install.ps1 -Version 0.0.26 -InstallRoot "$HOME\blood-0.0.26" -NoPathUpdate
+
+$seed = "$HOME\blood-0.0.26\bin\blood.exe"
+& $seed load --stage-only .
+& $seed build blood.drive.main -o .\blood.exe
+.\blood.exe build --std-store .\std-store
+$env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
+```
+
+Then, in the same window, check the card:
+
+```powershell
+.\blood.exe build gpu.nvidia.smoke.main --release -o nvidia-check.exe
 .\nvidia-check.exe
 $LASTEXITCODE
 ```
 
 Exit 0 means 40 networks from one to eight layers matched a separate 64-bit
 implementation. A missing card is an error here. [`bench/gpu`](../../../bench/gpu)
-times every path on a real classifier.
+times every path on a real classifier. If the compiler can't find Clang, set
+`$env:BLOOD_CC` to the full path of `clang.exe`. The [Windows guide](../../../docs/windows-bootstrap.md)
+has more detail.
 
 ## Credits
+
+Blood is by [Anomaly](https://github.com/anomalyco/blood) and its contributors
+(MIT). RabbitBlood is an independent fork.
 
 [ksred/blood](https://github.com/ksred/blood/tree/feat/cuda-gpu-compute) (MIT)
 has a broader CUDA, NVRTC and cuBLAS binding for Blood. It was studied before
