@@ -112,9 +112,10 @@ jobs:
         run: |
           set -euo pipefail
           "$SEED" --version
+          # macOS has Bash 3.2, where an empty array counts as unset under `set -u`.
           args=()
           if [[ $RUNNER_OS == Windows && $RUNNER_ARCH == ARM64 ]]; then args=(--target windows-arm64); fi
-          "$SEED" --db "$RUNNER_TEMP/bootstrap-db" build blood.drive.main "${args[@]}" -o "$DRIVER"
+          "$SEED" --db "$RUNNER_TEMP/bootstrap-db" build blood.drive.main ${args[@]+"${args[@]}"} -o "$DRIVER"
           "$DRIVER" --db "$RUNNER_TEMP/test-db" build --std-store "$RUNNER_TEMP/pr-std"
           echo "BLOOD_DB=$RUNNER_TEMP/test-db" >> "$GITHUB_ENV"
           echo "BLOOD_STD_STORE=$RUNNER_TEMP/pr-std" >> "$GITHUB_ENV"
