@@ -16,7 +16,7 @@ RabbitBlood’s own changes use the same [MIT License](LICENSE). See [third-part
 
 ## Why RabbitBlood exists
 
-We want a Windows developer to open a Blood project, edit it, get accurate feedback and build a native application with one SDK. We also want to help Blood improve by sharing reproducible benchmarks, small test cases and focused fixes with the upstream community.
+Our longer-term goal is one general-purpose language for tools, games and AI workloads across CPUs and GPUs. We want a Windows developer to open a Blood project, edit it, get accurate feedback and build a native application with one SDK. We also want to help Blood improve by sharing reproducible benchmarks, small test cases and focused fixes with the upstream community.
 
 ## Choose a branch
 
@@ -36,7 +36,9 @@ We want a Windows developer to open a Blood project, edit it, get accurate feedb
 
 ## What we measured
 
-On an RTX 4070 SUPER, prelinking the same kernels for the local GPU reduced median time to the first 1,000-image batch from 117.74 ms to 72.07 ms on MNIST. The native and release runners matched all 200,000 integer scores across MNIST and Fashion-MNIST. These results cover two small dense classifiers. The [Windows benchmark record](tools/windows-kit/BENCHMARKS.md) separates compiler effects, driver startup, CPU performance and steady-state GPU throughput.
+On an RTX 4070 SUPER, prelinking the same kernels for the local GPU reduced median time to the first 1,000-image MNIST batch from 108.64 ms to 68.15 ms. The native and release runners matched all 200,000 integer reference scores across MNIST and Fashion-MNIST. With the same prelinked kernels, direct GPU inference was effectively tied with upstream Blood.
+
+For 400 batches of MNIST images, the automatic CPU-to-GPU path took 165.46 ms, compared with 323.38 ms on RabbitBlood CPU and 169.70 ms with the same automatic policy compiled by Blood 2027.1.1. These measurements cover two small dense classifiers on one PC. See the [Windows benchmark record](tools/windows-kit/BENCHMARKS.md) for compiler timings, variation, input hashes and limits.
 
 ### Earlier SDK measurements
 
