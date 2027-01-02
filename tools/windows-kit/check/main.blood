@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+/// Run a real native CUDA executable with benign binary fixtures. Compare
+/// every signed score and require the requested route on successful runs.
+namespace windows_kit.check
+
+priv struct Runner { priv exe: str, priv route: str }
+
+priv fn check(r: Runner, input: [u8], code: u8, scores: [u8]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(r.exe)
+    cmd.timeout_ns = 20000000000
+    let child = std.sys.spawn_stdin(cmd) ?? return false
+    std.sys.PipeChild.write_all(mut child, input) ?? { std.sys.PipeChild.abort(move child); return false }
+    std.sys.PipeChild.close_stdin(mut child)
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.PipeChild.read_some(mut child, mut raw) ?? { std.sys.PipeChild.abort(move child); return false }
+        if n == 0 { break }
+        if raw.len() > scores.len() { std.sys.PipeChild.abort(move child); return false }
+    }
+    let result = std.sys.PipeChild.close(move child) ?? return false
+    let .Code { code: actual } = result.status else { return false }
+    if actual != code || !std.bytes.eq(raw.view_of(), scores) || (code == 0 && !result.stderr.starts_with("cuda ${r.route}\n")) {
+        std.sys.Stdio.eprintln("exit $actual (expected $code), ${raw.len()} bytes (expected ${scores.len()}), ${result.stderr}")
+        return false
+    }
+    true
+}
+
+priv fn header(rows: u32, frames: u32, dims: [u32]) -> Vec<u8> {
+    let v = Vec.filled(80u64, 0u8)
+    v.put_u32_le(0, 0x314e4252)
+    v.put_u32_le(4, rows)
+    v.put_u32_le(8, frames)
+    v.put_u32_le(12, (dims.len() - 1).to_u32())
+    for i in 0..dims.len() { v.put_u32_le(16 + i * 4, dims[i]) }
+    v
+}
+
+priv fn repeated(r: Runner) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let v = header(2, 2, [3u32, 2, 1])
+    v.put_u32_le(52, 1)
+    v.push_bytes([1u8, 254, 3, 0, 252, 5, 6, 0])
+    v.push_u32_le(0)
+    v.push_u32_le(1)
+    v.push_bytes([255u8, 2, 0, 0])
+    v.push_u32_le(3)
+    let expected = Vec.new<u8>()
+    for _ in 0..2 {
+        v.push_bytes([128u8, 127, 255, 0, 127, 128, 1, 0])
+        expected.push_u32_le(257)
+        expected.push_u32_le((-124i32).to_u32())
+    }
+    check(r, v.view_of(), 0, expected.view_of())
+}
+
+/// Cross a row tile, column tile and K tile with a known dot product.
+/// The first and last input bytes are the only nonzero lanes.
+priv fn tiles(r: Runner) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let v = header(257, 1, [513u32, 129])
+    let scores = Vec.new<u8>()
+    for word in 0..129 {
+        for col in 0u64..129u64 {
+            let x = if word == 0 { 128u8 } else if word == 128 { (col.to_i32() - 64).to_u8() } else { 0u8 }
+            v.push_u32_le(x.to_u32())
+        }
+    }
+    for col in 0u32..129u32 { v.push_u32_le(col) }
+    for row in 0u64..257u64 {
+        let x = (row % 256).to_i32() - 128
+        v.push_u32_le(x.to_u8().to_u32())
+        for _ in 0..127 { v.push_u32_le(0) }
+        v.push_u32_le(127)
+        for col in 0i32..129i32 {
+            scores.push_u32_le((-128 * x + 127 * (col - 64) + col).to_u32())
+        }
+    }
+    check(r, v.view_of(), 0, scores.view_of())
+}
+
+priv fn bounds(r: Runner) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let v = header(1, 1, [3u32, 1])
+    v.push_u32_le(0)
+    v.push_u32_le(0)
+    v.push_u32_le(0)
+    for n in [0u64, 1, 4, 52, 79, 80, 83, 84, 87, 88, 91] {
+        let code = if n < 80 { 2u8 } else { 21u8 + ((n - 80) / 4).to_u8() }
+        if !check(r, v.view_of()[0..n], code, b"") { return false }
+    }
+    let changes = [(0u64, 0u32), (4, 0), (4, 1048561), (8, 0), (8, 1000001), (12, 0), (12, 9),
+        (16, 0), (16, 131072), (20, 0), (20, 1048561), (24, 1), (52, 1), (76, 1),
+        (80, 0x01000000), (84, 0x80000000), (84, 2147483647 - 3 * 16384 + 1), (88, 0x01000000)]
+    for (offset, value) in changes {
+        let bad = v.clone()
+        bad.put_u32_le(offset, value)
+        let code = if offset == 0 { 2u8 } else if offset >= 80 { 21u8 + ((offset - 80) / 4).to_u8() } else { 3u8 }
+        if !check(r, bad.view_of(), code, b"") { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.SystemFs } {
+        let args = std.os.args()
+        if (args.len() != 2 && args.len() != 3) || (args[1] != "local" && args[1] != "ptx") {
+            std.sys.Stdio.eprintln("usage: check-native EXE local|ptx [MODEL_DIR]")
+            return 2
+        }
+        let r = Runner { exe: args[0].clone(), route: args[1].clone() }
+        if args.len() == 3 { return if check_model(r, args[2]) { 0u8 } else { 6u8 } }
+        if !repeated(r) { return 3 }
+        if !tiles(r) { return 4 }
+        if !bounds(r) { return 5 }
+        std.sys.Stdio.eprintln("native CUDA checks passed on ${r.route}")
+        0
+    }
+}

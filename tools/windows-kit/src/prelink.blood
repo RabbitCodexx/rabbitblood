@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+/// Ahead-of-time device linking for the local kit. No toolkit, C compiler,
+/// temporary executable or driver headers on the native application path.
+namespace windows_kit
+
+priv extern service Linker {
+    fn library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn close(library: u64) -> i32 = "FreeLibrary"
+    fn proc(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    @indirect fn init(fp: u64, flags: u32) -> i32
+    @indirect fn unary(fp: u64, value: u64) -> i32
+    @indirect fn dev(fp: u64, mut n: i32, index: i32) -> i32
+    @indirect fn attr(fp: u64, mut n: i32, attr: i32, dev: i32) -> i32
+    @indirect fn retain(fp: u64, mut ctx: u64, device: i32) -> i32
+    @indirect fn release_device(fp: u64, device: i32) -> i32
+    @indirect fn pop(fp: u64, mut prior: u64) -> i32
+    @indirect fn create(fp: u64, count: u32, options: u64, values: u64, mut state: u64) -> i32
+    @indirect fn add(fp: u64, state: u64, kind: i32, data: [u8], @ptr name: [u8],
+        count: u32, options: u64, values: u64) -> i32
+    @indirect fn complete(fp: u64, state: u64, mut ptr: u64, mut size: u64) -> i32
+    @indirect fn load(fp: u64, mut code: u64, data: u64) -> i32
+    @indirect fn function(fp: u64, mut fn_ptr: u64, code: u64, @ptr name: [u8]) -> i32
+}
+
+/// Only consume driver-owned bytes while the link state is alive. Check
+/// both entry points in the loaded image before handing it to the builder.
+priv fn link_program(lib: u64, arch: i32, dp: [u8], mma: [u8]) -> Option<Vec<u8>>
+    needs { Linker, std.Unsafe }
+{
+    let create = Linker.proc(lib, b"cuLinkCreate_v2\0")
+    let add = Linker.proc(lib, b"cuLinkAddData_v2\0")
+    let complete = Linker.proc(lib, b"cuLinkComplete\0")
+    let destroy = Linker.proc(lib, b"cuLinkDestroy\0")
+    let load = Linker.proc(lib, b"cuModuleLoadData\0")
+    let symbol = Linker.proc(lib, b"cuModuleGetFunction\0")
+    let unload = Linker.proc(lib, b"cuModuleUnload\0")
+    if create == 0 || add == 0 || complete == 0 || destroy == 0 || load == 0 || symbol == 0 || unload == 0 { return .None }
+    let state = 0u64
+    if Linker.create(create, 0, 0, 0, mut state) != 0 || state == 0 { return .None }
+    defer { let _ = Linker.unary(destroy, state) }
+    // CU_JIT_INPUT_PTX = 1. The sizes include one trailing NUL.
+    if Linker.add(add, state, 1, dp, b"dense.ptx\0", 0, 0, 0) != 0
+        || (arch >= 80 && Linker.add(add, state, 1, mma, b"mma.ptx\0", 0, 0, 0) != 0) { return .None }
+    let ptr = 0u64
+    let size = 0u64
+    if Linker.complete(complete, state, mut ptr, mut size) != 0 || ptr == 0 || size < 64
+        || size > MAX_CUBIN || ptr > 0xffff_ffff_ffff_ffffu64 - size { return .None }
+    let code = 0u64
+    if Linker.load(load, mut code, ptr) != 0 { return .None }
+    defer { let _ = Linker.unary(unload, code) }
+    let fn_ptr = 0u64
+    if Linker.function(symbol, mut fn_ptr, code, b"dense_tiled\0") != 0
+        || (arch >= 80 && Linker.function(symbol, mut fn_ptr, code, b"dense_mma128\0") != 0) { return .None }
+    let image = Vec.new<u8>()
+    image.push_u32_le(0x31434252)
+    image.push_u32_le(arch.to_u32())
+    image.push_u32_le(size.to_u32())
+    image.push_u32_le(0)
+    let bytes = std.ffi.Ptr.from_raw<u8>(ptr)
+    for i in 0..size { image.push(bytes.read_at(i)) }
+    if !local_program(image.view_of()) { return .None }
+    .Some(image)
+}
+
+priv fn link_local(dp: [u8], ampere: [u8], ada: [u8]) -> Option<Vec<u8>> needs { Linker, std.Unsafe } {
+    // nvcuda.dll, LOAD_LIBRARY_SEARCH_SYSTEM32.
+    let lib = Linker.library([110u16, 118, 99, 117, 100, 97, 46, 100, 108, 108, 0], 0, 0x800)
+    if lib == 0 { return .None }
+    defer { let _ = Linker.close(lib) }
+    let init = Linker.proc(lib, b"cuInit\0")
+    let get = Linker.proc(lib, b"cuDeviceGet\0")
+    let attr = Linker.proc(lib, b"cuDeviceGetAttribute\0")
+    let retain = Linker.proc(lib, b"cuDevicePrimaryCtxRetain\0")
+    let release = Linker.proc(lib, b"cuDevicePrimaryCtxRelease_v2\0")
+    let push = Linker.proc(lib, b"cuCtxPushCurrent_v2\0")
+    let pop = Linker.proc(lib, b"cuCtxPopCurrent_v2\0")
+    if init == 0 || get == 0 || attr == 0 || retain == 0 || release == 0 || push == 0 || pop == 0 { return .None }
+    let device = 0i32
+    let major = 0i32
+    let minor = 0i32
+    if Linker.init(init, 0) != 0 || Linker.dev(get, mut device, 0) != 0
+        || Linker.attr(attr, mut major, 75, device) != 0 || Linker.attr(attr, mut minor, 76, device) != 0
+        || major < 6 || major > 99 || minor < 0 || minor > 9 { return .None }
+    let arch = major * 10 + minor
+    let ctx = 0u64
+    if arch < 61 || Linker.retain(retain, mut ctx, device) != 0 { return .None }
+    defer { let _ = Linker.release_device(release, device) }
+    if Linker.unary(push, ctx) != 0 { return .None }
+    defer { let prior = 0u64; let _ = Linker.pop(pop, mut prior) }
+    if arch >= 89 { link_program(lib, arch, dp, ada) } else { link_program(lib, arch, dp, ampere) }
+}

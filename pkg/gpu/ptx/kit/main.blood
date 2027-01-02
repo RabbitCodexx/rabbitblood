@@ -1,4 +1,4 @@
-/// Generate verified Tensor Core kernels for the standalone x64 driver archive.
+/// Generate the tiled and Tensor Core kernels for Windows x64.
 namespace gpu.ptx.kit
 
 pub fn main() -> u8 {
@@ -9,9 +9,11 @@ pub fn main() -> u8 {
             return 2
         }
         let root = args[0]
+        let tiled = gpu.ptx.emit(gpu.ptx.tiled_module()) ?? return 3
         let ampere = gpu.ptx.emit(gpu.ptx.tensor_module(.Sm80)) ?? return 3
         let ada = gpu.ptx.emit(gpu.ptx.tensor_module(.Sm89)) ?? return 3
         std.sys.Fs.make_dir_all(root) ?? return 4
+        std.sys.Fs.write("$root/sm61.ptx", tiled) ?? return 5
         std.sys.Fs.write("$root/sm80.ptx", ampere) ?? return 5
         std.sys.Fs.write("$root/sm89.ptx", ada) ?? return 5
         0

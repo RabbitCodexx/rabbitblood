@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+namespace gpu.cuda
+
+test "a small stream snapshots both alternating layers and never opens the GPU" {
+    provide { Driver, std.tasks.PoolTasks } {
+        let weights = [-3i8, 2, -1, 1, 2, -2]
+        let bias = [1i32, 0, 0, 0, 7]
+        let p = prepare_stream(2, [1u32, 2, 1, 1, 1], [0u32, 1, 0], weights, bias)?
+        defer { close_stream(move p) }
+        weights[0] = 0
+        bias[4] = 0
+        let out = [11i32, 12]
+        assert stream_stage(p) is .Small
+        assert (try predict_stream(mut p, [1i8], mut out)) is .Err(.Shape)
+        assert out[0] == 11 && out[1] == 12
+        assert predict_stream(mut p, [-3i8, 4], mut out)? is .Cpu
+        assert out[0] == 7 && out[1] == -9
+    }
+}
+
+test "stream tails retain input sign and reject lengths before touching output" {
+    provide { Driver, std.tasks.PoolTasks } {
+        let p = prepare_stream(2, [3u32, 1], [], [1i8, -1, -128], [5i32])?
+        defer { close_stream(move p) }
+        let out = [777i32, 888]
+        let input = [-128i8, 127, -128, 127, -128, 127]
+        assert (try predict_stream(mut p, input, mut out[0..1])) is .Err(.Shape)
+        assert out[0] == 777 && out[1] == 888
+        assert predict_stream(mut p, input, mut out)? is .Cpu
+        assert out[0] == 16134 && out[1] == -15996
+    }
+}
+
+test "promotion requires correct scores and sustained gains after the first trial" {
+    provide { Driver } {
+        let p = prepare_stream(1, [1u32, 1], [], [1i8], [0i32])?
+        defer { close_stream(move p) }
+        p.stage = .Checking
+        p.scratch = std.buf.filled<i32>(1, 42)
+        stream_trial(mut p, 0, 100, 400, [42i32])
+        stream_trial(mut p, 0, 100, 120, [42i32])
+        stream_trial(mut p, 0, 100, 199, [42i32])
+        assert p.stage is .Checking
+        stream_trial(mut p, 0, 100, 170, [42i32])
+        assert p.stage is .Accelerated
+        assert p.scratch.len() == 0
+    }
+}
+
+test "a one-point score error or an insufficient gain retains the host result" {
+    provide { Driver } {
+        for mismatch in [true, false] {
+            let p = prepare_stream(1, [1u32, 1], [], [1i8], [0i32])?
+            defer { close_stream(move p) }
+            p.stage = .Checking
+            p.scratch = std.buf.filled<i32>(1, 42)
+            for _ in 0..3 { stream_trial(mut p, 0, 100, 188, [42i32]) }
+            stream_trial(mut p, 0, 100, 112, [if mismatch { 41i32 } else { 42i32 }])
+            assert p.stage == (if mismatch { Stage.Mismatch } else { Stage.Slower })
+            assert p.id == 0 && p.scratch.len() == 0
+        }
+    }
+}
+
+test "stream validates shapes, total work, shift range and bias bounds before probing" {
+    assert (try checked_width(0, [1u32, 2], [], [], [])) is .Err(.Shape)
+    assert (try checked_width(std.u64.MAX, [1u32, 2], [], [], [])) is .Err(.Limit)
+    assert (try checked_width(1, [1u32; 10], [0u32; 8], [], [])) is .Err(.Shape)
+    assert (try checked_width(1, [1u32; 3], [31u32], [1i8, 2], [0i32, 0])) is .Err(.Limit)
+    assert (try checked_width(1, [1u32; 2], [], [0i8], [2147467264i32])) is .Err(.Limit)
+    assert (try checked_width(1, [1u32; 2], [], [0i8], [-2147467264i32])) is .Err(.Limit)
+    assert checked_width(1, [1u32; 2], [], [-128i8], [2147467263i32])? == 1
+}
+
+test "batch hints are optional, exact at the threshold and safe at u64 MAX" {
+    assert !short_stream(33554432, 0)
+    assert short_stream(33554432, 127)
+    assert !short_stream(33554432, 128)
+    assert !short_stream(536870912, std.u64.MAX)
+    assert short_stream(536870912, 4)
+}
+
+test "a short stream avoids driver startup and counts only valid batches" {
+    provide { Driver, std.tasks.PoolTasks } {
+        let w = std.buf.filled<i8>(65536, 1)
+        let b = [2i32; 256]
+        let p = prepare_stream(512, [256u32, 256], [], w.view_of(), b, 1)?
+        defer { close_stream(move p) }
+        assert stream_stage(p) is .Short
+        let x = std.buf.filled<i8>(131072, -1)
+        let out = std.buf.filled<i32>(131072, 0)
+        assert (try predict_stream(mut p, [], mut out.view_of_mut())) is .Err(.Shape)
+        assert p.remaining == 1
+        assert predict_stream(mut p, x.view_of(), mut out.view_of_mut())? is .Cpu
+        assert p.remaining == 0 && p.id == 0 && stream_stage(p) is .Short
+        let (count, local) = stream_kernels(p)
+        assert count == 0 && !local
+        for score in out.view_of() { assert score == -254 }
+    }
+}
+
+test "a host stream validates and reuses the same model without device setup" {
+    provide { Driver, std.tasks.PoolTasks } {
+        let p = prepare_host(2, [2u32, 1], [], [3i8, -2], [7i32])?
+        defer { close_stream(move p) }
+        let out = [0i32; 2]
+        for _ in 0..7 {
+            assert predict_stream(mut p, [4i8, 1, -128, 127], mut out)? is .Cpu
+            assert out[0] == 17 && out[1] == -631 && stream_stage(p) is .Host
+        }
+    }
+}

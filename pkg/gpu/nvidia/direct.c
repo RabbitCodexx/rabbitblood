@@ -160,8 +160,31 @@ static void *context, *module, *dense, *queue;
 enum { COLD, QUEUED, READY, FAILED_PROBE };
 static int probe_state;
 #ifdef RB_NVIDIA_STANDALONE
-static int compute, tried_tensor;
+static int compute, tried_tensor, prelinked;
 static void *tensor_module, *tensor_fn;
+
+#ifdef RB_CUDA_LOCAL
+static int load_local(void) {
+    uint32_t header[4];
+    void *loaded = NULL, *dp = NULL, *mma = NULL;
+    if (sizeof(local_image) < sizeof(header) + 64) return 0;
+    memcpy(header, local_image, sizeof(header));
+    if (header[0] != 0x31434252u || header[1] != (uint32_t)compute ||
+        header[2] != sizeof(local_image) - sizeof(header) || header[3]) return 0;
+    if (cu.load(&loaded, local_image + sizeof(header))) return 0;
+    if (cu.function(&dp, loaded, "dense_tiled") ||
+        (compute >= 80 && cu.function(&mma, loaded, "dense_mma128"))) {
+        cu.unload(loaded);
+        return 0;
+    }
+    // Both functions belong to the same module. Unload it exactly once.
+    module = loaded;
+    dense = dp;
+    tensor_fn = mma;
+    tried_tensor = prelinked = 1;
+    return 1;
+}
+#endif
 
 // Called under gate with the primary context current. Older cards and
 // drivers that reject the generated PTX retain the signed dp4a kernel.
@@ -190,7 +213,7 @@ static void shut_device(void) {
     context = module = dense = queue = NULL;
 #ifdef RB_NVIDIA_STANDALONE
     tensor_module = tensor_fn = NULL;
-    tried_tensor = 0;
+    tried_tensor = prelinked = 0;
 #endif
     probe_state = COLD;
     trim_when_idle = 0;
@@ -224,8 +247,12 @@ static int open_device(void) {
     // Leave its scheduling flags to the application.
     if (cu.retain(&context, device)) { context = NULL; return 5; }
     if (!cu.push(context)) {
-        status = cu.load(&module, kernel) || cu.function(&dense, module, "dense") ? 4 :
-            (cu.stream(&queue, 0) ? 5 : 0);
+        int loaded = 0;
+#if defined(RB_NVIDIA_STANDALONE) && defined(RB_CUDA_LOCAL)
+        loaded = load_local();
+#endif
+        if (!loaded) loaded = !cu.load(&module, kernel) && !cu.function(&dense, module, "dense");
+        status = !loaded ? 4 : (cu.stream(&queue, 0) ? 5 : 0);
         cu.pop(&old);
     }
     if (status) { int state = probe_state; shut_device(); probe_state = state; }
@@ -327,6 +354,11 @@ static int execute(Plan *p, const int8_t *x, int32_t *y) {
         if (l->tensor) {
             failed = cu.launch(tensor_fn, (l->cols + 63) / 64, (p->m + 127) / 128, 1,
                                256, 1, 1, 0, queue, args, NULL);
+            continue;
+        }
+        if (prelinked) {
+            failed = cu.launch(dense, (l->cols + 31) / 32, (p->m + 31) / 32, 1,
+                               32, 8, 1, 0, queue, args, NULL);
             continue;
         }
 #endif
@@ -433,7 +465,14 @@ int32_t rb_nvidia_open(uint32_t m, const uint32_t *dims, uint64_t nd, const uint
             if (v < -limit || v > limit) return 2;
         }
     }
-    AcquireSRWLockExclusive(&gate);
+#ifdef RB_NVIDIA_STANDALONE
+    if (allow_tensor > 2) return 1;
+    if (allow_tensor == 2) {
+        if (!TryAcquireSRWLockExclusive(&gate)) return 7;
+        if (probe_state != READY) { ReleaseSRWLockExclusive(&gate); return 7; }
+    } else
+#endif
+    { AcquireSRWLockExclusive(&gate); }
     void *old;
     int status = open_device();
     if (!status) {
@@ -457,6 +496,15 @@ int32_t rb_nvidia_open(uint32_t m, const uint32_t *dims, uint64_t nd, const uint
 }
 
 #ifdef RB_NVIDIA_STANDALONE
+uint32_t rb_cuda_prelinked(uint64_t id) {
+    uint32_t active = 0;
+    AcquireSRWLockExclusive(&gate);
+    for (unsigned i = 0; id && i < PLAN_COUNT; ++i)
+        if (plans[i].id == id) { active = (uint32_t)prelinked; break; }
+    ReleaseSRWLockExclusive(&gate);
+    return active;
+}
+
 uint32_t rb_cuda_tensor_layers(uint64_t id) {
     uint32_t count = 0;
     AcquireSRWLockExclusive(&gate);

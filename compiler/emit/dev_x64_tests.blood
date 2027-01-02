@@ -120,12 +120,17 @@ test "selected x64: one fixed-width record, a new slot, and a torn receipt" {
 
 test "selected arm64: Mach-O symbol, space and executable generation are inseparable" {
     provide { std.os.Libc, std.sys.Host } {
-        let root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-arm64-hot")?
+        // Mach-O records a POSIX rpath. On Windows keep the fixture on
+        // the current drive so /dir names the same directory on both sides.
+        let parent = if std.os.windows() { blood.drive_core.call_cwd() ?? return assert false }
+            else { provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp" }
+        let root = std.os.temp_dir(parent, "blood-arm64-hot")?
         defer { std.sys.Fs.remove_tree(root) ?? () }
         let s = dx_stream(root)
         let tool = dx_write_tool(root, [1u8])?
         std.sys.Fs.write("$root/${blood.dev_arm64.DEV_DYLIB}", [2u8])?
-        let provider = blood.dev_arm64.Provisioned { dir: root.clone(), exports: ["blood_dev_run"] }
+        let dir = if std.os.windows() { root.replace("\\", "/")[2..].clone() } else { root.clone() }
+        let provider = blood.dev_arm64.Provisioned { dir, exports: ["blood_dev_run"] }
         let sym = compiler.ObjSymDef { name: "_f", kind: .Global, section: .Text, at: 0 }
         let obj = compiler.ObjImage { target: .Aarch64, text: [0xc0, 0x03, 0x5f, 0xd6], rodata: [], symbols: [sym], relocs: [] }
         let image = blood.dev_arm64.publish_objects([obj], provider, s.path)?

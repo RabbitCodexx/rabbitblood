@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+/// Native PE host calls. Blood uses its private x64 convention internally.
+/// Only the fixed integer and pointer signatures below cross into Win64.
+namespace compiler
+
+pub const PE_SYSTEM: [str; 12] = [
+    "ExitProcess", "GetStdHandle", "WriteFile", "ReadFile",
+    "GetProcessHeap", "HeapAlloc", "HeapFree", "QueryPerformanceCounter", "QueryPerformanceFrequency",
+    "LoadLibraryExW", "GetProcAddress", "FreeLibrary",
+]
+
+pub fn pe_api(name: str) -> Option<u64> {
+    for i in 0..PE_SYSTEM.len() { if PE_SYSTEM[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn win_arity(name: str) -> u64 {
+    match name {
+        "GetProcessHeap" => 0
+        "ExitProcess" | "GetStdHandle" | "QueryPerformanceCounter" | "QueryPerformanceFrequency" | "FreeLibrary" => 1
+        "GetProcAddress" => 2
+        "HeapAlloc" | "HeapFree" | "LoadLibraryExW" => 3
+        "WriteFile" | "ReadFile" => 5
+        _ => 7 // unreachable for a validated import
+    }
+}
+
+fn NativeCode.win_api(mut c: NativeCode, name: str) {
+    c.win_invoke(win_arity(name), name)
+}
+
+/// Integer-only FFI calls can carry up to 16 physical words. Preserve
+/// the original argument area until all stack words have been copied.
+/// On indirect calls R11 already holds the checked target.
+fn NativeCode.win_invoke(mut c: NativeCode, count: u64, name: str) {
+    let space = if count > 4 { (count + 1) / 2 * 16 } else { 32u64 }
+    c.reserve(space)
+    if count > 6 {
+        for i in 6..count {
+            c.ld(.Tmp, .Sp, (space + (i - 6) * 8).to_i32())
+            c.st(.Sp, (i * 8).to_i32(), .Tmp)
+        }
+    }
+    if count > 5 { c.st(.Sp, 40, .A5) }
+    if count > 4 { c.st(.Sp, 32, .A4) }
+    if count > 3 { c.mov(.A5, .A3) }
+    if count > 2 { c.mov(.A4, .A2) }
+    if count > 1 { c.mov(.A2, .A1) }
+    if count > 0 { c.mov(.A3, .A0) }
+    if name == "" { call_r(mut c.x, .R11) } else { c.call_sym("$X64_C_IMPORT$name") }
+    c.release(space)
+}
+
+/// Copy unsigned bytes from RSI to RDI. The Win64 and private ABIs
+/// require a clear direction flag at every call boundary.
+fn NativeCode.win_copy(mut c: NativeCode) {
+    c.x.bytes.push_bytes(b"\xf3\xa4") // rep movsb
+}
+
+fn NativeCode.win_compare(mut c: NativeCode) {
+    let done = c.label()
+    c.imm(.Acc, 0)
+    c.zero_flags(.A2)
+    c.branch(.Eq, done)
+    c.mov(.A3, .A2)
+    c.x.bytes.push_bytes(b"\xf3\xa6") // repe cmpsb
+    c.branch(.Eq, done)
+    c.read(.Acc, .A0, -1, 1)
+    c.read(.Tmp, .A1, -1, 1)
+    c.sub(.Acc, .Tmp)
+    c.bind(done)
+}
+
+/// Destination header in A0, source data in A1, byte count in A2. The
+/// descriptor always owns the result. An empty string has three zero words.
+fn NativeCode.win_string_copy(mut c: NativeCode) {
+    let large = c.label()
+    let done = c.label()
+    let failed = c.edge(.Kind(.HostMemoryLimit))
+    c.imm(.Tmp, SSO_MAX_LEN)
+    c.cmp(.A2, .Tmp)
+    c.branch(.Hi, large)
+    c.zero(.A0, 0, 24)
+    c.zero_flags(.A2)
+    c.branch(.Eq, done)
+    c.mov(.Tmp, .A2)
+    c.addr(.Tmp, .Tmp, SSO_TAG_BASE.to_i32())
+    c.write(.A0, SSO_MAX_LEN.to_i32(), .Tmp, 1)
+    c.mov(.A3, .A2)
+    c.win_copy()
+    c.jump(done)
+    c.bind(large)
+    c.imm(.Tmp, 0x7fff_ffff_ffff_fff7u64)
+    c.cmp(.A2, .Tmp)
+    c.branch(.Hi, failed)
+    c.reserve(32)
+    c.st(.Sp, 0, .A0)
+    c.st(.Sp, 8, .A1)
+    c.st(.Sp, 16, .A2)
+    c.win_api("GetProcessHeap")
+    c.mov(.A0, .Acc)
+    c.imm(.A1, 8) // HEAP_ZERO_MEMORY, including an eight-byte guard
+    c.ld(.A2, .Sp, 16)
+    c.addr(.A2, .A2, 8)
+    c.win_api("HeapAlloc")
+    c.ld(.Ptr, .Sp, 0)
+    c.ld(.A1, .Sp, 8)
+    c.ld(.A3, .Sp, 16)
+    c.release(32)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, failed)
+    c.st(.Ptr, 0, .Acc)
+    c.st(.Ptr, 8, .A3)
+    c.st(.Ptr, 16, .A3)
+    c.mov(.A0, .Acc)
+    c.win_copy()
+    c.bind(done)
+}
+
+/// Match Blood's 24-byte string representation. Static literals are
+/// immortal. Inline copies rehome to the lender, heap and borrowed copies
+/// clone their bytes, and only strictly positive capacities own a block.
+fn NativeCode.win_string(mut c: NativeCode, verb: str) {
+    let done = c.label()
+    if verb == "rehome" {
+        c.ld(.Tmp, .A1, 16)
+        c.zero_flags(.Tmp)
+        c.branch(.Eq, done)
+        c.mov(.Ptr, .A1)
+        c.parts(true)
+        c.borrowed(.A0, 0)
+    } else if verb == "retain" {
+        let deep = c.label()
+        c.ld(.Tmp, .A0, 16)
+        c.zero_flags(.Tmp)
+        c.branch(.Gt, deep)
+        c.imm(.Acc, std.rt.STR_CAP_BORROWED)
+        c.cmp(.Tmp, .Acc)
+        c.branch(.Ne, done)
+        c.bind(deep)
+        c.ld(.A1, .A0, 0)
+        c.ld(.A2, .A0, 8)
+        c.win_string_copy()
+    } else {
+        win_free(mut c)
+    }
+    c.bind(done)
+}

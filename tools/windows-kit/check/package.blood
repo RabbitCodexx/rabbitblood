@@ -1,0 +1,6 @@
+Package {
+    name: "windows_kit.check"
+    src: "."
+    entry: "windows_kit.check.main"
+    caps: [.Env, .Process, .Stdio, .Fs]
+}

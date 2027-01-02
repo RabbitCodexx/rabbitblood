@@ -1,4 +1,6 @@
-/// Usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT [--cuda PTX_DIR]
+/// Usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT [--cuda|--cuda-local PTX_DIR]
+///        windows-kit --native-cuda|--native-cuda-local PTX_DIR OUT
+///        windows-kit --notices REPO_ROOT OUT
 ///
 /// Writes OUT/rabbit-toolchain: `lld-link.exe`, `LLVM-C.dll` and `lib/` with
 /// import libraries, startup code and interface numbers. Copy the folder beside
@@ -78,6 +80,30 @@ pub fn old_name_aliases(runtime: [str]) -> Vec<str> {
 /// Where a build reads its tools and sources, and where it writes.
 priv struct Paths { pub bin: str, pub src: str, pub tmp: str, pub lib: str }
 
+/// Keep the upstream and fork notices together, including the terms for
+/// content inherited through the sealed standard library. Copy verbatim.
+priv fn notices(root: str, dir: str) -> Option<()> needs { std.sys.Fs, std.sys.Stdio } {
+    let names = [("LICENSE", "MIT License"), ("THIRD-PARTY-NOTICES.md", "# Third-Party Notices"), ("UNICODE-LICENSE.txt", "UNICODE LICENSE V3")]
+    let texts = Vec.new<std.bytes.Bytes>()
+    for (name, prefix) in names {
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$root/$name", 1048576) ?? {
+            std.sys.Stdio.eprintln("windows-kit: cannot read $root/$name")
+            return .None
+        }
+        if !std.bytes.starts_with(data.view_of(), prefix) {
+            std.sys.Stdio.eprintln("windows-kit: unexpected notice in $root/$name")
+            return .None
+        }
+        texts.push(move data)
+    }
+    std.sys.Fs.make_dir_all(dir) ?? return .None
+    for i in 0..names.len() {
+        let (name, _) = names[i]
+        std.sys.Fs.write_atomic("$dir/$name", texts[i].view_of()) ?? return .None
+    }
+    .Some(())
+}
+
 /// Run one LLVM tool and return its output. Print the tool's own message when it fails.
 priv fn run(bin: str, tool: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
     let cmd = std.sys.command("$bin/$tool.exe")
@@ -122,21 +148,15 @@ priv fn import_library(at: Paths, name: str, text: str) -> Option<()>
     .Some(())
 }
 
-priv fn build(at: Paths, kit: str, ptx: str) -> Option<()>
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+priv fn build(at: Paths, kit: str, ptx: str, local: bool) -> Option<()>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, Linker, std.Unsafe }
 {
     let root = std.sys.Env.var("SystemRoot") ?? return .None
+    notices("${at.src}/../../..", kit)?
     std.sys.Fs.make_dir_all(at.lib) ?? return .None
     std.sys.Fs.make_dir_all(at.tmp) ?? return .None
     startup(at)?
     let cuda = ptx != ""
-    if cuda {
-        run(at.bin, "clang", [
-            "--target=x86_64-pc-windows-msvc", "-nostdinc", "-ffreestanding", "-O2", "-Wall", "-Wextra",
-            "-Werror", "-std=c23", "--embed-dir=$ptx", "-c", "${at.src}/nvidia.c", "-o", "${at.tmp}/nvidia.obj",
-        ])?
-        run(at.bin, "llvm-lib", ["-nologo", "-out:${at.lib}/rabbit_nvidia.lib", "${at.tmp}/nvidia.obj"])?
-    }
     for item in imports() {
         // The compute-only kit never links a Direct3D fallback.
         if cuda && (item.lib == "d3d11" || item.lib == "d3d12" || item.lib == "d3dcompiler" || item.lib == "dxgi") {
@@ -150,8 +170,14 @@ priv fn build(at: Paths, kit: str, ptx: str) -> Option<()>
             import_library(at, "oldnames", definition(item.dll, old_name_aliases(names)))?
         }
     }
+    if cuda { cuda_archive(at, ptx, local)? }
     let waits: Vec<str> = ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"]
     import_library(at, "synchronization", definition("api-ms-win-core-synch-l1-2-0.dll", waits))?
+    if (try std.sys.Fs.read_regular_bounded_nofollow("${at.bin}/../LICENSE.TXT", 1048576)) is .Ok(terms) && terms.len() != 0 {
+        std.sys.Fs.write_atomic("$kit/LLVM-LICENSE.txt", terms.view_of()) ?? return .None
+    } else {
+        std.sys.Stdio.eprintln("windows-kit: LLVM license file absent. Add matching LLVM release notices before distributing this local kit.")
+    }
     for tool in ["lld-link.exe", "LLVM-C.dll"] {
         std.sys.Fs.copy_file("${at.bin}/$tool", "$kit/$tool") ?? return .None
     }
@@ -159,17 +185,26 @@ priv fn build(at: Paths, kit: str, ptx: str) -> Option<()>
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, Linker, std.Unsafe } {
         let args = std.os.args()
-        let cuda = args.len() == 5 && args[3] == "--cuda" && args[4] != ""
-        if args.len() != 3 && !cuda {
-            std.sys.Stdio.eprintln("usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT [--cuda PTX_DIR]")
+        if args.len() == 3 && args[0] == "--notices" {
+            if args[1] == "" || args[2] == "" || notices(args[1], args[2]) is .None { return 1 }
+            return 0
+        }
+        if args.len() == 3 && (args[0] == "--native-cuda" || args[0] == "--native-cuda-local") {
+            if args[1] == "" || args[2] == "" || native_kernels(args[2], args[1], args[0] == "--native-cuda-local") is .None { return 1 }
+            return 0
+        }
+        let local = args.len() == 5 && args[3] == "--cuda-local"
+        let cuda = args.len() == 5 && (args[3] == "--cuda" || local) && args[4] != ""
+        if (args.len() != 3 && !cuda) || args[0] == "" || args[1] == "" || args[2] == "" || args[0].starts_with("--") {
+            std.sys.Stdio.eprintln("usage: windows-kit LLVM_BIN STARTUP_SOURCES OUT [--cuda|--cuda-local PTX_DIR]\n       windows-kit --native-cuda|--native-cuda-local PTX_DIR OUT\n       windows-kit --notices REPO_ROOT OUT")
             return 2
         }
         let kit = "${args[2]}/rabbit-toolchain"
         let at = Paths { bin: args[0].clone(), src: args[1].clone(), tmp: "${args[2]}/work", lib: "$kit/lib" }
         let ptx = if cuda { args[4].clone() } else { "" }
-        if build(at, kit, ptx) is .None { return 1 }
+        if build(at, kit, ptx, local) is .None { return 1 }
         std.sys.Stdio.eprintln("wrote $kit")
         0
     }

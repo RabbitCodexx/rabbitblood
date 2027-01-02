@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+/// Exercise the same signed 784 → 256 → 128 → 10 models as the release
+/// benchmark. A controller reads one result frame before sending the next
+/// so neither side can fill its output pipe while waiting for input.
+namespace windows_kit.check
+
+priv const WEIGHTS: u64 = 784 * 256 + 256 * 128 + 128 * 10
+
+priv fn pack_model(raw: [u8]) -> Vec<u8> {
+    let v = header(1000, 10, [784u32, 256, 128, 10])
+    v.put_u32_le(52, 11)
+    v.put_u32_le(56, 8)
+    let w = 0u64
+    let b = WEIGHTS
+    for (k, n) in [(784u64, 256u64), (256, 128), (128, 10)] {
+        for word in 0..(k / 4) {
+            for j in 0..n {
+                let pos = w + j * k + word * 4
+                v.push_bytes(raw[pos..(pos + 4)])
+            }
+        }
+        v.push_bytes(raw[b..(b + n * 4)])
+        b += n * 4
+        w += k * n
+    }
+    v
+}
+
+priv fn exchange(mut child: std.sys.PipeChild, weights: [u8], pixels: [u8], expected: [u8]) -> bool needs { std.sys.Process } {
+    let packet = pack_model(weights)
+    std.sys.PipeChild.write_all(mut child, packet.view_of()) ?? return false
+    let scores = std.bytes.Bytes.new()
+    for i in 0u64..10u64 {
+        std.sys.PipeChild.write_all(mut child, pixels[(i * 784000)..((i + 1) * 784000)]) ?? return false
+        let end = (i + 1) * 40000
+        while scores.len() < end {
+            let n = std.sys.PipeChild.read_some(mut child, mut scores) ?? return false
+            if n == 0 || scores.len() > end { return false }
+        }
+        let start = i * 40000
+        if !std.bytes.eq(scores.view_of()[start..end], expected[start..end]) { return false }
+    }
+    std.sys.PipeChild.close_stdin(mut child)
+    let n = std.sys.PipeChild.read_some(mut child, mut scores) ?? return false
+    n == 0
+}
+
+priv fn check_model(r: Runner, path: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$path/weights.bin", WEIGHTS + 394 * 4) ?? return false
+    let pixels = std.sys.Fs.read_regular_bounded_nofollow("$path/pixels.bin", 7840000) ?? return false
+    let expected = std.sys.Fs.read_regular_bounded_nofollow("$path/expect.bin", 400000) ?? return false
+    let labels = std.sys.Fs.read_regular_bounded_nofollow("$path/labels.bin", 10000) ?? return false
+    if raw.len() != WEIGHTS + 394 * 4 || pixels.len() != 7840000 || expected.len() != 400000 || labels.len() != 10000 { return false }
+    let cmd = std.sys.command(r.exe)
+    cmd.timeout_ns = 20000000000
+    let child = std.sys.spawn_stdin(cmd) ?? return false
+    if !exchange(mut child, raw.view_of(), pixels.view_of(), expected.view_of()) {
+        std.sys.PipeChild.abort(move child)
+        std.sys.Stdio.eprintln("incomplete stream or mismatched scores")
+        return false
+    }
+    let result = std.sys.PipeChild.close(move child) ?? return false
+    if !(result.status is .Code { code: 0 }) || !result.stderr.starts_with("cuda ${r.route}\n") { return false }
+    let correct = 0u64
+    for i in 0u64..10000u64 {
+        if labels.byte(i) > 9 { return false }
+        let best = 0u64
+        let high = std.bytes.load_u32_le(expected.view_of(), i * 40).to_i32()
+        for j in 1u64..10u64 {
+            let score = std.bytes.load_u32_le(expected.view_of(), i * 40 + j * 4).to_i32()
+            if score > high { high = score; best = j }
+        }
+        if best == labels.byte(i).to_u64() { correct += 1 }
+    }
+    std.sys.Stdio.eprintln("${r.route}: 100000 exact scores, $correct/10000 correct")
+    true
+}

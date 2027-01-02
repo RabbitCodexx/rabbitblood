@@ -624,6 +624,22 @@ priv fn selection_try_standalone(
     }
     match move attempt {
         .Ready { projection, dir: sdir } => {
+            if compiler.target_from_triple(selection.contract.target) is .Some(.X86_64Windows) {
+                try {
+                    let DevProjection { objects, consts, request, .. } = move projection
+                    let entries = Map.new<str, blood.dev.Entry>()
+                    x64_entries(mut entries, sdir.bodies)?
+                    let exports = Set.new<str>()
+                    let units = x64_units(move objects, mut entries, mut exports)?
+                    let slot = x64_entry_slot(prep.roots, entries)?
+                    let digest = blood.dev_x64.publish_pe(units, consts, slot, env.path, OUTPUT_FILE_DOMAIN)?
+                    let image = blood.dev_x64.Image { root: request.cache, provider: blood.dev_x64.standalone_provider(), roots: x64_roots(prep.roots, entries) }
+                    dev_stats("backend=x64 format=pe32+ route=standalone functions=${units.len()} total_ns=${std.rt.monotonic_ns() - env.start}")
+                    return .Some(DevPublished { image: .X64(image), primary_digest: .Some(digest) })
+                } catch {
+                    blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Transient, reason }
+                }
+            }
             let built: Result<(DevSnapshot, blood.dev_x64.Ack, blood.Hash, u64, str), blood.dev.Fallback> = try {
                 let DevProjection { objects, consts, request, timings, .. } = move projection
                 let lowered = objects.len()
@@ -1120,7 +1136,7 @@ priv fn selection_cold(
     let prepared: Option<SelectionPrepared> = .None
     let reused: Option<(DirectWorkerCtx, DirectEmitInput, DevUnits, u64, u64)> = .None
     let scc = x64_standalone_cc(c.target)
-    if c.backend is .X64 && c.selection is .Single && c.purpose is .Dev && path != "" && x64_standalone_requested() {
+    if c.backend is .X64 && c.selection is .Single && c.purpose is .Dev && path != "" && (x64_standalone_requested() || compiler.target_from_triple(c.target) is .Some(.X86_64Windows)) {
         if selection_try_standalone(
             mut cs, mut selection,
             SelectionStandaloneEnv { stream, path, scc, host_cache, host_cache_access, start, strict },
@@ -1128,6 +1144,9 @@ priv fn selection_cold(
         )? is .Some(published) {
             return published
         }
+    }
+    if compiler.target_from_triple(c.target) is .Some(.X86_64Windows) {
+        fail DevColdDecline { kind: .Transient, reason: "Windows x64 requires a closed standalone program" }
     }
     let layer1_eligible = c.backend is .X64 && c.selection is .Single && c.purpose is .Dev && package.args.len() == 0u64 && package.dependencies.len() == 0u64
     // Direct dynamic PIE fast path against a verified Layer 1 runtime (zero clang/lld/worker).

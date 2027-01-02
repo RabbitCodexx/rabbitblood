@@ -39,12 +39,16 @@ priv fn NativeCode.init_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32
     match thunk {
         .Adapter(name) => c.address(.Acc, move name)
         .Tail(name) => {
-            if c.x86() { fail NativeGap.Call(.MissingClosureAdapter) }
-            let done = c.label()
-            require_arm64_fit(adr_offset(mut c.a, .X9, 8))
-            c.jump(done)
-            jump_sym(mut c.a, move name)
-            c.bind(done)
+            if c.on is .X86_64Windows {
+                win_init_fn(mut c, b, dst, code, move name)?
+            } else {
+                if c.x86() { fail NativeGap.Call(.MissingClosureAdapter) }
+                let done = c.label()
+                require_arm64_fit(adr_offset(mut c.a, .X9, 8))
+                c.jump(done)
+                jump_sym(mut c.a, move name)
+                c.bind(done)
+            }
         }
     }
     c.st(.Fp, b.reg(dst), .Acc)

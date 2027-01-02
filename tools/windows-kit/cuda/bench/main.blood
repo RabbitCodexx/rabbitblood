@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+/// Same program and inputs for the host and automatic routes. No model
+/// weights or test images are distributed with this benchmark.
+namespace gpu.cuda.bench
+
+@overflow(wrap)
+pub fn main() -> u8 {
+    provide { gpu.cuda.Driver, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if (args.len() != 4 && args.len() != 5) || (args[0] != "cpu" && args[0] != "auto")
+            || (args[3] != "verify" && args[3] != "time") || (args.len() == 5 && args[0] != "auto") {
+            std.sys.Stdio.eprintln("usage: bench cpu|auto MODEL_DIR BATCHES verify|time [EXPECTED_BATCHES]")
+            return 2
+        }
+        let host = args[0] == "cpu"
+        let path = args[1]
+        let reps = std.num.parse_u64(args[2]) ?? return 2
+        let hint = if args.len() == 5 { std.num.parse_u64(args[4]) ?? return 2 } else { reps }
+        let verify = args[3] == "verify"
+        if reps == 0 || reps > 10000 { return 2 }
+        let start = std.perf.now_ns()
+        let dims = [784u32, 256, 128, 10]
+        let shifts = [11u32, 8]
+        let m = 1000u64
+        let wn = 784u64 * 256 + 256 * 128 + 128 * 10
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$path/weights.bin", wn + 394 * 4) ?? return 4
+        let pixels = std.sys.Fs.read_regular_bounded_nofollow("$path/pixels.bin", 7840000) ?? return 4
+        let expect = std.sys.Fs.read_regular_bounded_nofollow("$path/expect.bin", 400000) ?? return 4
+        let labels = std.sys.Fs.read_regular_bounded_nofollow("$path/labels.bin", 10000) ?? return 4
+        if raw.len() != wn + 394 * 4 || pixels.len() != 7840000 || labels.len() != 10000 || expect.len() != 400000 { return 5 }
+        let w = std.buf.filled<i8>(wn, 0)
+        let bias = std.buf.filled<i32>(394, 0)
+        let images = std.buf.filled<i8>(pixels.len(), 0)
+        for i in 0..pixels.len() { images.set(i, pixels.byte(i).to_i8()) }
+        for i in 0..wn { w.set(i, raw.byte(i).to_i8()) }
+        for i in 0u64..394u64 { bias.set(i, std.bytes.load_u32_le(raw.view_of(), wn + i * 4).to_i32()) }
+        let y = std.buf.filled<i32>(m * 10, 0)
+        let t = std.perf.now_ns()
+        let p = if host {
+            gpu.cuda.prepare_host(m, dims, shifts, w.view_of(), bias.view_of()) ?? return 6
+        } else {
+            gpu.cuda.prepare_stream(m, dims, shifts, w.view_of(), bias.view_of(), hint) ?? return 6
+        }
+        defer { gpu.cuda.close_stream(move p) }
+        let setup = std.perf.now_ns() - t
+        let first = 0u64
+        let worst = 0u64
+        let ns = 0u64
+        let warm = 0u64
+        let alloc = 0u64
+        let bytes = 0u64
+        let correct = 0u64
+        let checksum = 17u64
+        let first_gpu = 0u64
+        let on_gpu = 0u64
+        let switch_time = 0u64
+        let frames = images.view_of()
+        let skip = if reps >= 300 { 250u64 } else { 0u64 }
+        for i in 0..reps {
+            let pos = (i % 10) * m
+            let x = frames[(pos * 784)..((pos + m) * 784)]
+            if i == skip { alloc = std.perf.heap_allocs(); bytes = std.perf.heap_bytes() }
+            let before = std.perf.now_ns()
+            let route = gpu.cuda.predict_stream(mut p, x, mut y.view_of_mut()) ?? return 7
+            let after = std.perf.now_ns()
+            let dt = after - before
+            if i == 0 { first = after - start }
+            if route is .Cuda {
+                on_gpu += 1
+                if first_gpu == 0 { first_gpu = i + 1; switch_time = after - start }
+            }
+            worst = std.num.max(worst, dt)
+            ns += dt
+            if i >= skip { warm += dt }
+            let scores = y.view_of()
+            for row in 0..m {
+                let best = 0u64
+                for col in 0..10 {
+                    let value = scores[row * 10 + col]
+                    if value > scores[row * 10 + best] { best = col }
+                    checksum = checksum * 65599 + value.to_i64().to_u64()
+                    let j = (pos + row) * 10 + col
+                    if verify && value != std.bytes.load_u32_le(expect.view_of(), j * 4).to_i32() { return 21 }
+                }
+                if best == labels.byte(pos + row).to_u64() { correct += 1 }
+            }
+        }
+        let count = std.perf.heap_allocs() - alloc
+        let size = std.perf.heap_bytes() - bytes
+        if host && first_gpu != 0 { return 50 }
+        if !host && reps >= 300 && (!(gpu.cuda.stream_stage(p) is .Accelerated) || on_gpu == 0) { return 51 }
+        let (tensor, local) = gpu.cuda.stream_kernels(p)
+        let linked = if local { 1u32 } else { 0u32 }
+        std.sys.Stdio.write_out("$checksum $correct $setup $first $worst $ns $warm $first_gpu $switch_time $count $size $on_gpu $tensor $linked\n") ?? return 18
+        0
+    }
+}

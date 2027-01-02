@@ -1,0 +1,310 @@
+/// Standalone Windows x64 console images. Every system boundary in this file
+/// uses Win64. Only closed, compiler-verified functions share the private ABI.
+/// SPDX-License-Identifier: MIT
+namespace blood.dev_x64;
+
+priv const PE_TRAP_BYTES: u64 = 64
+priv const PE_FILE_ALIGN: u64 = 512
+priv const PE_HEADER_SIZE: u64 = 1024
+priv const PE_IMPORTS: u64 = 40 // one descriptor and its null terminator
+priv const PE_TLS_INDEX_OFFSET: u64 = 40
+priv const PE_RDATA: u32 = 0x40000040
+priv const PE_RX: u32 = 0x60000020
+
+priv fn pe_import_rva(l: StandaloneLayout) -> u64 {
+    elf_align_up(l.text_off + l.text_seg_size, STANDALONE_PAGE_SIZE)
+}
+
+priv fn pe_tls_rva(l: StandaloneLayout) -> u64 { pe_import_rva(l) + STANDALONE_PAGE_SIZE }
+
+priv fn pe_iat(l: StandaloneLayout) -> u64 { PE_IMPORTS + 8 * (l.imports.len() + 1) }
+
+priv fn pe_slot(l: StandaloneLayout, name: str) -> u64 fails { blood.dev.Fallback } {
+    for i in 0..l.imports.len() {
+        if l.imports[i] == name { return STANDALONE_BASE_VADDR + pe_import_rva(l) + pe_iat(l) + 8 * i }
+    }
+    fail decline("PE: undeclared Win64 import")
+}
+
+priv fn pe_bindings(mut l: StandaloneLayout, units: Vec<blood.dev.DevUnit>) {
+    let used = Set.new<str>()
+    let _ = used.insert("ExitProcess")
+    if l.trap_msgs.len() > 0 {
+        let _ = used.insert("GetStdHandle")
+        let _ = used.insert("WriteFile")
+    }
+    for u in units {
+        for r in u.relocs {
+            if r.target is .Import { provider, name } {
+                if provider is .System { let _ = used.insert_str_view(name) }
+                else if name == compiler.PE_TLS_INDEX { l.tls = true }
+            }
+        }
+    }
+    for name in compiler.PE_SYSTEM { if used.contains(name) { l.imports.push(name.clone()) } }
+}
+
+/// Static TLS directory, loader-owned index and null callback array.
+/// The compiler and standard runtime agree on the zeroed template size.
+priv fn pe_tls(l: StandaloneLayout) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let base = STANDALONE_BASE_VADDR + pe_tls_rva(l)
+    out.push_u64_le(base + 64)
+    out.push_u64_le(base + 64 + std.rt.TLS_BYTES)
+    out.push_u64_le(base + PE_TLS_INDEX_OFFSET)
+    out.push_u64_le(base + 48)
+    out.push_u32_le(0)
+    out.push_u32_le(0x00500000) // 16-byte alignment
+    binfmt.push_zeros(mut out, 64 + std.rt.TLS_BYTES - out.len())
+    out
+}
+
+priv fn pe_call(mut code: std.bytes.Bytes, l: StandaloneLayout, index: u64) fails { blood.dev.Fallback } {
+    code.push_bytes(b"\xff\x15")
+    let address = pe_slot(l, compiler.PE_SYSTEM[index])?
+    code.push_u32_le(rel32(address, l.text_vaddr + code.len() + 4)?)
+}
+
+priv fn pe_start(mut code: std.bytes.Bytes, l: StandaloneLayout, entry: u64) fails { blood.dev.Fallback } {
+    // The loader enters with RSP % 16 == 8. Reserve shadow space and align.
+    code.push_bytes(b"\x48\x83\xec\x28\xe8")
+    code.push_u32_le(rel32(entry, l.text_vaddr + code.len() + 4)?)
+    code.push_bytes(b"\x0f\xb6\xc8") // movzx ecx, al
+    pe_call(mut code, l, 0)?
+    code.push_bytes(b"\x0f\x0b")
+}
+
+priv fn pe_trap(mut code: std.bytes.Bytes, l: StandaloneLayout, t: u64) fails { blood.dev.Fallback } {
+    let start = code.len()
+    code.push_bytes(b"\x48\x83\xec\x38\xb9\xf4\xff\xff\xff") // GetStdHandle(-12)
+    pe_call(mut code, l, 1)?
+    code.push_bytes(b"\x48\x89\xc1\x48\x8d\x15") // handle, RIP-relative message
+    code.push_u32_le(rel32(l.trap_msg_vaddrs[t], l.text_vaddr + code.len() + 4)?)
+    code.push_bytes(b"\x41\xb8")
+    code.push_u32_le(l.trap_msgs[t].len.to_u32())
+    code.push_bytes(b"\x4c\x8d\x4c\x24\x28\x31\xc0\x48\x89\x44\x24\x20") // &written, NULL
+    pe_call(mut code, l, 2)?
+    code.push_bytes(b"\xb9\x65\x00\x00\x00")
+    pe_call(mut code, l, 0)?
+    code.push_bytes(b"\x0f\x0b")
+    if code.len() - start > PE_TRAP_BYTES { fail decline("PE: trap stub overflow") }
+}
+
+priv fn pe_imports(l: StandaloneLayout) -> Vec<u8> {
+    let rva = pe_import_rva(l)
+    let iat = pe_iat(l)
+    let dll = iat + (l.imports.len() + 1) * 8
+    let out = Vec.new<u8>()
+    binfmt.push_zeros(mut out, dll)
+    out.put_u32_le(0, (rva + PE_IMPORTS).to_u32())
+    out.put_u32_le(12, (rva + dll).to_u32())
+    out.put_u32_le(16, (rva + iat).to_u32())
+    out.push_bytes(b"KERNEL32.dll\0\0")
+    for i in 0..l.imports.len() {
+        let hint = rva + out.len()
+        out.put_u64_le(PE_IMPORTS + i * 8, hint)
+        out.put_u64_le(iat + i * 8, hint)
+        out.push_u16_le(0)
+        out.push_bytes(std.bytes.of_str(l.imports[i]))
+        out.push(0)
+        if out.len() % 2 != 0 { out.push(0) }
+    }
+    out
+}
+
+priv fn pe_function(mut out: Vec<u8>, start: u64, size: u64, unwind: u64) {
+    out.push_u32_le(start.to_u32())
+    out.push_u32_le((start + size).to_u32())
+    out.push_u32_le(unwind.to_u32())
+}
+
+/// Shared UNWIND_INFO for both Win64 stub sizes and the private frame.
+/// The dynamic stack probe runs after the frame pointer is established.
+priv fn pe_unwind(mut blob: Vec<u8>, l: StandaloneLayout, units: Vec<blood.dev.DevUnit>, text: [u8]) -> Vec<u8> fails { blood.dev.Fallback } {
+    binfmt.push_zeros(mut blob, elf_align_up(blob.len(), 4) - blob.len())
+    let info = pe_import_rva(l) + blob.len()
+    blob.push_bytes(b"\x01\x04\x01\x00\x04\x42\x00\x00") // alloc 40
+    blob.push_bytes(b"\x01\x04\x01\x00\x04\x62\x00\x00") // alloc 56
+    blob.push_bytes(b"\x01\x04\x02\x05\x04\x03\x01\x50") // push rbp, set frame
+    let out = Vec.new<u8>()
+    pe_function(mut out, l.text_off, STANDALONE_START_BYTES, info)
+    for i in 0..units.len() {
+        let at = l.code_offs[i]
+        if units[i].code.len() < 4 || !std.bytes.starts_with(text[at..], b"\x55\x48\x89\xe5") {
+            fail decline("PE: unrecognized native frame")
+        }
+        // Every local code address names an appended closure adapter.
+        // Leaf adapters have no unwind entry. Adapters with spills own
+        // separate frames, including their first four prologue bytes.
+        let starts = Vec.new<u64>()
+        for r in units[i].relocs {
+            if r.target is .Local { segment: .Code, offset } {
+                if !(r.kind is .Rel32) || !(r.segment is .Code) || r.addend != -4 || offset < 4 || offset >= units[i].code.len() {
+                    fail decline("PE: invalid local adapter address")
+                }
+                starts.push(offset)
+            }
+        }
+        starts.sort()
+        starts.push(units[i].code.len())
+        let start = 0u64
+        for end in starts {
+            if end == start { continue }
+            let prefix = text[(at + start)..(at + end)]
+            if std.bytes.starts_with(prefix, b"\x55\x48\x89\xe5") {
+                pe_function(mut out, l.text_off + at + start, end - start, info + 16)
+            } else if !std.bytes.starts_with(prefix, b"\xf3\x0f\x1e\xfa") {
+                fail decline("PE: invalid local adapter frame")
+            }
+            start = end
+        }
+    }
+    for off in l.trap_code_offs {
+        pe_function(mut out, l.text_off + off, PE_TRAP_BYTES, info + 8)
+    }
+    out
+}
+
+/// Record precisely the absolute fields patched by standalone_fill_sections.
+/// PC-relative references need no adjustment at load time.
+priv fn pe_relocs(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, l: StandaloneLayout) -> Vec<u8> {
+    let sites: Vec<u64> = []
+    for i in 0..units.len() {
+        for r in units[i].relocs {
+            if r.kind is .Abs64 {
+                let base = if r.segment is .Code { l.text_off + l.code_offs[i] } else { l.ro_start + l.ro_offs[i] }
+                sites.push(base + r.at)
+            }
+        }
+    }
+    for ci in 0..plan.ordered.len() {
+        for r in consts[plan.ordered[ci]].relocs { sites.push(l.ro_start + l.const_offs[ci] + r.at) }
+    }
+    for i in 0..plan.got_targets.len() { sites.push(l.ro_start + l.got_rel + 8 * i) }
+    if l.tls {
+        for j in 0u64..4u64 { sites.push(pe_tls_rva(l) + j * 8) }
+    }
+    sites.sort()
+    let out = Vec.new<u8>()
+    let i = 0u64
+    if sites.len() == 0 {
+        // An empty, valid block also lets the loader rebase a pure PIC image.
+        out.push_u32_le(l.text_off.to_u32())
+        out.push_u32_le(12)
+        out.push_u32_le(0)
+    }
+    while i < sites.len() {
+        let page = sites[i] / STANDALONE_PAGE_SIZE * STANDALONE_PAGE_SIZE
+        let start = out.len()
+        out.push_u32_le(page.to_u32())
+        out.push_u32_le(0)
+        while i < sites.len() && sites[i] < page + STANDALONE_PAGE_SIZE {
+            out.push_u16_le(0xa000u16 | (sites[i] - page).to_u16())
+            i += 1
+        }
+        if out.len() % 4 != 0 { out.push_u16_le(0) }
+        out.put_u32_le(start + 4, (out.len() - start).to_u32())
+    }
+    out
+}
+
+priv fn pe_dir(mut out: Vec<u8>, index: u64, rva: u64, size: u64) {
+    let at = 0x98u64 + 112 + index * 8
+    out.put_u32_le(at, rva.to_u32())
+    out.put_u32_le(at + 4, size.to_u32())
+}
+
+priv fn pe_section(mut out: Vec<u8>, index: u64, name: [u8], rva: u64, flags: u32, content: [u8]) {
+    let at = 0x98u64 + 240 + index * 40
+    let raw = elf_align_up(content.len(), PE_FILE_ALIGN)
+    for i in 0..name.len() { out[at + i] = name[i] }
+    out.put_u32_le(at + 8, content.len().to_u32())
+    out.put_u32_le(at + 12, rva.to_u32())
+    out.put_u32_le(at + 16, raw.to_u32())
+    out.put_u32_le(at + 20, out.len().to_u32())
+    out.put_u32_le(at + 36, flags)
+    out.push_bytes(content)
+    binfmt.push_zeros(mut out, raw - content.len())
+}
+
+/// The timestamp and all unused directory, section and padding bytes are zero.
+/// Headers are file-aligned, and section RVAs are independently page-aligned.
+priv fn pe_image(l: StandaloneLayout, ro: [u8], code: [u8], imports: [u8], reloc: [u8], funcs: [u8]) -> Vec<u8> fails { blood.dev.Fallback } {
+    let idata = pe_import_rva(l)
+    if imports.len() > STANDALONE_PAGE_SIZE || std.rt.TLS_BYTES > STANDALONE_PAGE_SIZE - 64 {
+        fail decline("PE: metadata exceeds reserved page")
+    }
+    let pdata = idata + STANDALONE_PAGE_SIZE * (if l.tls { 2u64 } else { 1u64 })
+    let fixups = elf_align_up(pdata + funcs.len(), STANDALONE_PAGE_SIZE)
+    let image_size = elf_align_up(fixups + reloc.len(), STANDALONE_PAGE_SIZE)
+    if image_size > STANDALONE_MAX_BYTES { fail decline("PE: image too large") }
+    let out = Vec.new<u8>()
+    binfmt.push_zeros(mut out, PE_HEADER_SIZE)
+    out.put_u16_le(0, 0x5a4d)
+    out.put_u32_le(0x3c, 0x80)
+    out.put_u32_le(0x80, 0x4550)
+    out.put_u16_le(0x84, 0x8664)
+    out.put_u16_le(0x86, if l.tls { 6u16 } else { 5u16 })
+    out.put_u16_le(0x94, 240)
+    out.put_u16_le(0x96, 0x22)
+    let opt = 0x98u64
+    out.put_u16_le(opt, 0x20b)
+    let raw_code = elf_align_up(code.len(), PE_FILE_ALIGN)
+    out.put_u32_le(opt + 4, raw_code.to_u32())
+    out.put_u32_le(opt + 16, l.text_off.to_u32())
+    out.put_u32_le(opt + 20, l.text_off.to_u32())
+    out.put_u64_le(opt + 24, STANDALONE_BASE_VADDR)
+    out.put_u32_le(opt + 32, STANDALONE_PAGE_SIZE.to_u32())
+    out.put_u32_le(opt + 36, PE_FILE_ALIGN.to_u32())
+    out.put_u16_le(opt + 40, 6)
+    out.put_u16_le(opt + 48, 6)
+    out.put_u32_le(opt + 56, image_size.to_u32())
+    out.put_u32_le(opt + 60, PE_HEADER_SIZE.to_u32())
+    out.put_u16_le(opt + 68, 3) // console
+    out.put_u16_le(opt + 70, 0x8160) // high entropy, ASLR, NX, terminal-server aware
+    out.put_u64_le(opt + 72, 8 * 1024 * 1024)
+    out.put_u64_le(opt + 80, 4096)
+    out.put_u64_le(opt + 88, 1024 * 1024)
+    out.put_u64_le(opt + 96, 4096)
+    out.put_u32_le(opt + 108, 16)
+    let iat = pe_iat(l)
+    pe_dir(mut out, 1, idata, PE_IMPORTS)
+    pe_dir(mut out, 3, pdata, funcs.len())
+    pe_dir(mut out, 5, fixups, reloc.len())
+    if l.tls { pe_dir(mut out, 9, pe_tls_rva(l), 40) }
+    pe_dir(mut out, 12, idata + iat, iat - PE_IMPORTS)
+    pe_section(mut out, 0, b".rdata", l.ro_start, PE_RDATA, ro)
+    pe_section(mut out, 1, b".text", l.text_off, PE_RX, code)
+    pe_section(mut out, 2, b".idata", idata, PE_RDATA, imports)
+    let pos = 3u64
+    if l.tls {
+        let tls = pe_tls(l)
+        pe_section(mut out, pos, b".tls", pe_tls_rva(l), 0xc0000040, tls.view_of())
+        pos += 1
+    }
+    pe_section(mut out, pos, b".pdata", pdata, PE_RDATA, funcs)
+    pe_section(mut out, pos + 1, b".reloc", fixups, PE_RDATA | 0x02000000, reloc)
+    out.put_u32_le(opt + 8, (out.len() - PE_HEADER_SIZE - raw_code).to_u32())
+    out
+}
+
+priv fn standalone_pe_with_consts(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32) -> Vec<u8> fails { blood.dev.Fallback } {
+    let plan = standalone_plan(units, consts, entry_slot, true)?
+    let l = standalone_layout(units, consts, plan, true)?
+    pe_bindings(mut l, units)
+    let (ro, code) = standalone_fill_sections(units, consts, plan, l, entry_slot, true)?
+    if ro.len() == 0 { ro.push_byte(0) }
+    let imports = pe_imports(l)
+    let exception = pe_unwind(mut imports, l, units, code.view_of())?
+    let reloc = pe_relocs(units, consts, plan, l)
+    pe_image(l, ro.view_of(), code.view_of(), imports.view_of(), reloc.view_of(), exception.view_of())?
+}
+
+pub fn publish_pe(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32, path: str, domain: str) -> blood.Hash needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.windows() || path == "" { fail decline("PE: requires a Windows output path") }
+    // cache-key: order-independent: relocation sites are grouped by page, and the digest covers the final PE bytes.
+    let bytes = standalone_pe_with_consts(units, consts, entry_slot)?
+    let digest = blood.digest(domain, bytes.view_of())
+    write_executable(path, bytes.view_of())?
+    digest
+}

@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT
+/// Serve requests while the NVIDIA driver starts. A stream owns a CPU
+/// snapshot, so classification can continue if the device disappears.
+namespace gpu.cuda
+
+@derive(Copy, Eq)
+pub enum Route { Cpu, Cuda }
+
+@derive(Copy, Eq)
+pub enum Stage { Small, Short, Warming, Checking, Accelerated, Slower, Unavailable, Mismatch, DeviceError, Host }
+
+pub linear struct Stream {
+    priv batch: u64
+    priv dims: buf<u32>
+    priv shifts: buf<u32>
+    priv weights: buf<i8>
+    priv bias: buf<i32>
+    priv a: buf<i8>
+    priv b: buf<i8>
+    priv scratch: buf<i32>
+    priv stage: Stage
+    priv id: u64 = 0
+    priv trials: u32 = 0
+    priv wins: u32 = 0
+    priv remaining: u64 = 0
+}
+
+priv fn validate_shape(m: u64, n: u64, k: u64) fails { Error } {
+    if m == 0 || n == 0 || k == 0 { fail Error.Shape }
+    if m > 65535 * 16 || n > 65535 * 16 || k > 16777216 { fail Error.Limit }
+    if m * k > 16777216 || k * n > 16777216 || m * n > 16777216
+        || m * n > 536870912 / k { fail Error.Limit }
+}
+
+priv fn checked_width(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32],
+) -> u64 fails { Error } {
+    if dims.len() < 2 || dims.len() > 9 || shifts.len() != dims.len() - 2 { fail Error.Shape }
+    let total = 0u64
+    let channels = 0u64
+    let width = 0u64
+    for j in 0..(dims.len() - 1) {
+        let k = dims[j].to_u64()
+        let n = dims[j + 1].to_u64()
+        validate_shape(m, n, k)?
+        if k > 131071 || (j < shifts.len() && shifts[j] > 30) { fail Error.Limit }
+        total += n * k
+        channels += n
+        if total > 16777216 || m * total > 536870912 || channels > 1048560 { fail Error.Limit }
+        width = std.num.max(width, n)
+    }
+    if total != weights.len() || channels != bias.len() { fail Error.Shape }
+    // Every partial sum, including the final bias addition, must fit i32.
+    let at = 0u64
+    for j in 0..(dims.len() - 1) {
+        let limit = 2147483647i32 - dims[j].to_i32() * 16384
+        for i in 0..dims[j + 1].to_u64() {
+            let value = bias[at + i]
+            if value < -limit || value > limit { fail Error.Limit }
+        }
+        at += dims[j + 1].to_u64()
+    }
+    width
+}
+
+priv fn prime_stage() -> Stage needs { Driver } {
+    let status = Driver.prime()
+    if status == 0 || status == 7 { .Warming } else { .Unavailable }
+}
+
+/// Four trials must finish before a device can deliver its first result.
+/// Delay driver startup for known bursts below 2^32 multiply-adds. The
+/// validated per-batch count is positive. Division keeps large hints safe.
+priv fn short_stream(work: u64, batches: u64) -> bool requires work > 0 {
+    batches != 0 && (batches <= 4 || batches <= 4294967295u64 / work)
+}
+
+/// Start a background probe only for substantial graphs. Pass the expected
+/// batch count when known. Zero means unknown. A short stream that outlives
+/// its estimate can still switch to CUDA after the usual four score checks.
+pub fn prepare_stream(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32],
+    expected_batches: u64 = 0,
+) -> Stream needs { Driver } fails { Error } {
+    let width = checked_width(m, dims, shifts, weights, bias)?
+    let work = m * weights.len()
+    let stage: Stage = .Small
+    if m * width >= 4096 && work >= 33554432 {
+        stage = if short_stream(work, expected_batches) { .Short } else { prime_stage() }
+    }
+    let stream = own_stream(m, dims, shifts, weights, bias, stage)
+    if stage is .Short { stream.remaining = expected_batches }
+    stream
+}
+
+/// A host baseline with the same validation, snapshot and reuse as an
+/// automatic stream. It never primes the driver or uploads the model.
+pub fn prepare_host(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32],
+) -> Stream fails { Error } {
+    let _ = checked_width(m, dims, shifts, weights, bias)?
+    own_stream(m, dims, shifts, weights, bias, .Host)
+}
+
+priv fn own_stream(
+    m: u64, dims: [u32], shifts: [u32], weights: [i8], bias: [i32], stage: Stage,
+) -> Stream {
+    let shape = std.buf.filled<u32>(dims.len(), 0)
+    shape.copy_from_slice(0, dims, 0, dims.len())
+    let scales = std.buf.filled<u32>(shifts.len(), 0)
+    scales.copy_from_slice(0, shifts, 0, shifts.len())
+    let w = std.buf.filled<i8>(weights.len(), 0)
+    let offsets = std.buf.filled<i32>(bias.len(), 0)
+    w.copy_from_slice(0, weights, 0, weights.len())
+    offsets.copy_from_slice(0, bias, 0, bias.len())
+    let even = 0u64
+    let odd = 0u64
+    for j in 0..shifts.len() {
+        let count = m * dims[j + 1].to_u64()
+        if j % 2 == 0 { even = std.num.max(even, count) } else { odd = std.num.max(odd, count) }
+    }
+    Stream {
+        batch: m, dims: shape, shifts: scales, weights: w, bias: offsets, stage,
+        a: std.buf.filled<i8>(even, 0), b: std.buf.filled<i8>(odd, 0), scratch: std.buf.new<i32>(),
+    }
+}
+
+pub fn stream_stage(p: Stream) -> Stage { p.stage }
+
+/// Active Tensor Core layer count and whether the device loaded the local image.
+/// Polling a CPU stream does not touch the driver.
+pub fn stream_kernels(p: Stream) -> (u32, bool) needs { Driver } {
+    if !(p.stage is .Accelerated) { return (0u32, false) }
+    (Driver.count(p.id), Driver.local_image(p.id) == 1)
+}
+
+priv fn stream_retire(mut p: Stream, stage: Stage) needs { Driver } {
+    if p.id != 0 { Driver.release(p.id) }
+    p.id = 0
+    p.stage = stage
+    p.scratch = std.buf.new<i32>()
+}
+
+priv fn stream_poll(mut p: Stream, count: u64) needs { Driver } {
+    let status = Driver.prime()
+    if status == 7 { return }
+    if status != 0 { p.stage = .Unavailable; return }
+    // Mode 2 tries the device lock. A busy driver leaves this request on CPU.
+    let code = Driver.open(p.batch.to_u32(), p.dims.view_of(), p.shifts.view_of(), p.weights.view_of(), p.bias.view_of(), 2, mut p.id)
+    if code == 7 { return }
+    if code != 0 { p.stage = .DeviceError; return }
+    p.scratch = std.buf.filled<i32>(count, 0)
+    p.stage = .Checking
+}
+
+priv fn same_scores(cpu: [i32], gpu: [i32]) -> bool {
+    if cpu.len() != gpu.len() { return false }
+    for i in 0..cpu.len() { if cpu[i] != gpu[i] { return false } }
+    true
+}
+
+/// Check the entire first four batches. Ignore the first kernel time and
+/// require two of the following three to save more than 1/8 of the CPU time.
+priv fn stream_trial(mut p: Stream, start: u64, middle: u64, stop: u64, scores: [i32]) needs { Driver } {
+    if !same_scores(scores, p.scratch.view_of()) { stream_retire(mut p, .Mismatch); return }
+    if p.trials != 0 && middle > start && stop > middle {
+        let cpu = middle - start
+        if stop - middle < cpu - cpu / 8 { p.wins += 1 }
+    }
+    p.trials += 1
+    if p.trials == 4 {
+        if p.wins >= 2 { p.stage = .Accelerated; p.scratch = std.buf.new<i32>() }
+        else { stream_retire(mut p, .Slower) }
+    }
+}
+
+/// Returns the source of the scores actually delivered, including during
+/// the four comparison batches. A failed GPU request is recomputed on CPU.
+pub fn predict_stream(mut p: Stream, x: [i8], mut out: [i32]) -> Route needs { Driver, std.tasks.Tasks } fails { Error } {
+    let dims = p.dims.view_of()
+    if x.len() != p.batch * dims[0].to_u64() || out.len() != p.batch * dims[dims.len() - 1].to_u64() {
+        fail Error.Shape
+    }
+    if p.stage is .Accelerated {
+        if Driver.run(p.id, x, mut out) == 0 { return .Cuda }
+        stream_retire(mut p, .DeviceError)
+    }
+    if p.stage is .Short {
+        if p.remaining != 0 { p.remaining -= 1 } else { p.stage = prime_stage() }
+    }
+    if p.stage is .Warming { stream_poll(mut p, out.len()) }
+    let start = std.perf.now_ns()
+    dense_cpu(p.batch, p.dims.view_of(), p.shifts.view_of(), p.weights.view_of(), p.bias.view_of(), x,
+        mut p.a.view_of_mut(), mut p.b.view_of_mut(), mut out)
+    if p.stage is .Checking {
+        let middle = std.perf.now_ns()
+        if Driver.run(p.id, x, mut p.scratch.view_of_mut()) == 0 {
+            stream_trial(mut p, start, middle, std.perf.now_ns(), out)
+        } else { stream_retire(mut p, .DeviceError) }
+    }
+    .Cpu
+}
+
+pub fn close_stream(move plan: Stream) needs { Driver } {
+    let Stream { id, .. } = move plan
+    if id != 0 { Driver.release(id) }
+}

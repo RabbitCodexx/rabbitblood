@@ -809,9 +809,9 @@ pub fn dev_type_glue(input: UnitInput, m: BirModule, mut tags_by_ty: Map<u32, st
         let strings = static_strings()
         scan_unit_ops(m, mut memo, input.function, ops, mut strings, mut cl)?
         for (code, env) in cl.closures {
-            if target is .Aarch64MacOs {
+            if target is .Aarch64MacOs | .X86_64Windows {
                 let body = m.functions[fn_row_or_gap(memo.abi.functions, code)?].function
-                if env.caps.len() == 0 && !checks_requires(body) {
+                if (env.caps.len() == 0 || (target is .X86_64Windows && !env.forwards_fails)) && !checks_requires(body) {
                     thunks.insert(code, .Tail("${prefix}${sym_ident(memo_fn_symbol(m, memo, code)?)}"))
                     continue
                 }

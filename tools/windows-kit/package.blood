@@ -4,4 +4,5 @@ Package {
     name: "windows-kit"
     src: "src"
     entry: "windows_kit.main"
+    ffi: Ffi { symbols: ["LoadLibraryExW", "GetProcAddress", "FreeLibrary", "@indirect"] }
 }

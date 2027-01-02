@@ -1,0 +1,7 @@
+Package {
+    name: "gpu.cuda.bench"
+    src: "."
+    caps: [.Scheduler, .Fs, .Stdio, .Env]
+    entry: "gpu.cuda.bench.main"
+    deps: [Dep { name: "gpu.cuda", allow_ffi: true }]
+}

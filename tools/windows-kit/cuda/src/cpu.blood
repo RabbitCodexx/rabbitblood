@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+/// RabbitBlood's signed host reference, shared by the automatic path and the
+/// paired CPU benchmarks. No graphics API or vendor math library is involved.
+namespace gpu.cuda
+
+// The caller limits K to 131071. The largest possible absolute sum
+// is 131071 * 16384, so every partial sum fits i32.
+@inline(never)
+@overflow(wrap)
+priv fn signed_dot(x: [i8], w: [i8]) -> i32 {
+    let acc = 0i32
+    for j in 0..std.num.min(x.len(), w.len()) {
+        acc += x[j].to_i32() * w[j].to_i32()
+    }
+    acc
+}
+
+priv fn cpu_rows(n: u64, k: u64, x: [i8], w: [i8], mut out: [i32]) {
+    for row in 0..(out.len() / n) {
+        let input = x[(row * k)..((row + 1) * k)]
+        for col in 0..n {
+            out[row * n + col] = signed_dot(input, w[(col * k)..((col + 1) * k)])
+        }
+    }
+}
+
+priv fn projection_rows(m: u64, n: u64, k: u64) -> u64 needs { std.tasks.Tasks } {
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1 || m < 2 || m * n <= 131072 / k { return m }
+    (m - 1) / workers / 4 + 1
+}
+
+priv fn cpu_projection(m: u64, n: u64, k: u64, x: [i8], w: [i8], mut out: [i32]) needs { std.tasks.Tasks } {
+    let rows = projection_rows(m, n, k)
+    if rows == m {
+        cpu_rows(n, k, x, w, mut out)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, rows * n, |idx: u64, mut chunk: [i32]| -> () {
+        let first = idx * rows
+        let count = chunk.len() / n
+        cpu_rows(n, k, x[(first * k)..((first + count) * k)], w, mut chunk)
+    })
+}
+
+priv fn activate(sum: i32, shift: u32) -> i8 {
+    let scaled = std.num.max(0i32, sum) >> shift.to_i32()
+    std.num.min(127i32, scaled).to_i8()
+}
+
+// Validation reserves space for the bias in every signed dot product.
+priv fn hidden_rows(n: u64, k: u64, x: [i8], w: [i8], bias: [i32], shift: u32, mut out: [i8]) {
+    for row in 0..(out.len() / n) {
+        let input = x[(row * k)..((row + 1) * k)]
+        for col in 0..n {
+            let sum = signed_dot(input, w[(col * k)..((col + 1) * k)])
+            sum += bias[col]
+            out[row * n + col] = activate(sum, shift)
+        }
+    }
+}
+
+priv fn hidden_layer(
+    m: u64, k: u64, x: [i8], w: [i8], bias: [i32], shift: u32, mut out: [i8],
+) needs { std.tasks.Tasks } {
+    let n = out.len() / m
+    let rows = projection_rows(m, n, k)
+    if rows == m {
+        hidden_rows(n, k, x, w, bias, shift, mut out)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, rows * n, |idx: u64, mut chunk: [i8]| -> () {
+        let first = idx * rows
+        let count = chunk.len() / n
+        hidden_rows(n, k, x[(first * k)..((first + count) * k)], w, bias, shift, mut chunk)
+    })
+}
+
+priv fn dense_cpu(
+    m: u64, dims: [u32], shifts: [u32], w: [i8], bias: [i32], x: [i8],
+    mut a: [i8], mut b: [i8], mut out: [i32],
+) needs { std.tasks.Tasks } {
+    let start = 0u64
+    let channel = 0u64
+    for j in 0..shifts.len() {
+        let k = dims[j].to_u64()
+        let n = dims[j + 1].to_u64()
+        let end = start + k * n
+        let offsets = bias[channel..(channel + n)]
+        if j == 0 {
+            hidden_layer(m, k, x, w[start..end], offsets, shifts[j], mut a[0..(m * n)])
+        } else if j % 2 == 1 {
+            hidden_layer(m, k, a[0..(m * k)], w[start..end], offsets, shifts[j], mut b[0..(m * n)])
+        } else {
+            hidden_layer(m, k, b[0..(m * k)], w[start..end], offsets, shifts[j], mut a[0..(m * n)])
+        }
+        start = end
+        channel += n
+    }
+    let last = shifts.len()
+    let k = dims[last].to_u64()
+    let n = dims[last + 1].to_u64()
+    if last == 0 {
+        cpu_projection(m, n, k, x, w, mut out)
+    } else if last % 2 == 1 {
+        cpu_projection(m, n, k, a[0..(m * k)], w[start..w.len()], mut out)
+    } else {
+        cpu_projection(m, n, k, b[0..(m * k)], w[start..w.len()], mut out)
+    }
+    for row in 0..m {
+        for col in 0..n { out[row * n + col] += bias[channel + col] }
+    }
+}

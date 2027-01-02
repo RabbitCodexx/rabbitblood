@@ -52,7 +52,11 @@ struct NativeSig {
     caller: Option<(NativeLoc, NativeLoc)> = .None
     overflow: bool = false
 }
-priv fn NativeSig.gprs(p: NativeSig) -> u64 { if p.on is .X86_64Linux { 6 } else { 8 } }
+// Closed x64 images use the same private calling convention between Blood
+// functions. Windows system calls go through explicit Win64 adapters only.
+priv fn native_x64(on: LlvmTarget) -> bool { on is .X86_64Linux || on is .X86_64Windows }
+
+priv fn NativeSig.gprs(p: NativeSig) -> u64 { if native_x64(p.on) { 6 } else { 8 } }
 fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
     let .Some(at) = align_up(p.stack, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
     let .Some(sz) = align_up(size, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
@@ -63,7 +67,7 @@ fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
 fn NativeSig.lane(mut p: NativeSig, fp: bool, size: u64) -> NativeLoc {
     if fp && p.fp < 8 { p.fp += 1; return .Fp(p.fp - 1) }
     if !fp && p.gp < p.gprs() { p.gp += 1; return .Gp(p.gp - 1) }
-    let width = if p.on is .Aarch64MacOs || (p.on is .X86_64Linux && size > 8) { size } else { 8u64 }
+    let width = if p.on is .Aarch64MacOs || (native_x64(p.on) && size > 8) { size } else { 8u64 }
     .Stack(p.spill(width, width))
 }
 
@@ -147,7 +151,7 @@ fn NativeSig.place(mut p: NativeSig, mut arg: NativeArg, whole: bool) {
     let width = if n == 1 && s.size < 8 && !s.is_words { s.size } else { 8u64 }
     for k in 0..n {
         // On x86-64 fastcc LLVM widens `<2 x float>` to `v4f32` (16-byte, 16-aligned stack slot on spill).
-        let slot = if p.on is .X86_64Linux && (s.fp_pair & (1u64 << k.to_u32())) != 0 { 16u64 } else { width }
+        let slot = if native_x64(p.on) && (s.fp_pair & (1u64 << k.to_u32())) != 0 { 16u64 } else { width }
         arg.lanes.push(p.lane(s.floating(k), slot))
     }
 }
@@ -579,7 +583,7 @@ fn NativeCode.epilogue(mut c: NativeCode, b: NativeBody, ret: NativeShape, value
     } else if ret.n > 0 { c.result_lanes(b, r, ret, false) }
     else if c.x86() { xor_rr(mut c.x, .Rax, .Rax) }
     c.callee_saved(b, false)
-    if c.x86() { epilogue_sysv(mut c.x) }
+    if c.x86() { epilogue_sysv(mut c.x, c.on is .X86_64Windows) }
     else {
         mov_reg(mut c.a, .Sp, .X29)
         ldp_post(mut c.a, .X29, .X30, .Sp, 16)
@@ -619,7 +623,7 @@ fn NativeCode.epilogue_interrupt(mut c: NativeCode, b: NativeBody, ret: NativeSh
         }
     } else if c.x86() { xor_rr(mut c.x, .Rax, .Rax) }
     c.callee_saved(b, false)
-    if c.x86() { epilogue_sysv(mut c.x) }
+    if c.x86() { epilogue_sysv(mut c.x, c.on is .X86_64Windows) }
     else {
         mov_reg(mut c.a, .Sp, .X29)
         ldp_post(mut c.a, .X29, .X30, .Sp, 16)
@@ -670,11 +674,11 @@ priv fn NativeCode.argument(mut c: NativeCode, b: NativeBody, p: NativeSig, arg:
     let ty = native_arg_cell_ty(b.m, b.f, arg)
     let tmp = p.area().to_i32() + dest.scratch
     c.arg_addr(b, arg)?
-    if arg is .ByValue { reg, convention: .Move } && b.sites.glue.get_view(ty) is .Some(tag) && !c.transfers(b, reg) {
+    if arg is .ByValue { reg, convention: .Move } && b.sites.glue.contains(ty) && !c.transfers(b, reg) {
         let l = b.layout(mut c.memo, ty)?
         c.home(.A0, .Sp, tmp, l.align)
         c.copy_bytes(.A0, 0, .Ptr, 0, l.size)
-        c.call_sym("__blood_retain_$tag")
+        c.glue(b, ty, "retain")
         c.home(.Ptr, .Sp, tmp, l.align)
     }
     ty = c.peel(b.m, ty, dest.goal)?

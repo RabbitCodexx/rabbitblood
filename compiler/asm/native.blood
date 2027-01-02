@@ -286,7 +286,9 @@ priv fn NativeCode.terminator(mut c: NativeCode, b: NativeBody, ret: NativeShape
         .Return { value, .. } => c.epilogue(b, ret, value)?
         .Interrupt { .. } => { c.interrupt_set(b)?; c.epilogue_interrupt(b, ret) }
         .Trap { kind, .. } => {
-            c.blame(b, kind)?
+            // PE reports the contract trap through its noreturn stub.
+            // __blood_blame is a diagnostic hook of the resident runtime.
+            if !(c.on is .X86_64Windows) { c.blame(b, kind)? }
             let target = c.failure(b, .Kind(kind))
             c.jump(target)
         }
@@ -473,6 +475,7 @@ priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: Llv
         symbols.push(ObjSymDef { name, kind: .Global, section: .Text, at })
     }
     if c.x86() {
+        if !c.win_adapters.is_empty() { win_emit_adapters(mut c) }
         x64_seal_rodata(mut c.x)
         native_check_finish(x64_finish_status(mut c.x))?
         symbols.append_move(std.mem.take(mut c.pool_entries))
@@ -632,7 +635,8 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
             c.text_arg(b, lhs, .A1, 0)?
             c.text_arg(b, rhs, .A2, 24)?
             c.reg_addr(b, .A0, dst)
-            c.helper(b.sites, .A3, "str_join")
+            if c.on is .X86_64Windows { win_join(mut c, false) }
+            else { c.helper(b.sites, .A3, "str_join") }
         }
         .StrPush { place, src } => {
             if !b.dev { fail NativeGap.Op(.StrPush) }
@@ -641,7 +645,8 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
             c.mov(.A1, .Ptr)
             c.seq_reg(b, src)?
             c.mov(.A2, .Acc)
-            c.helper(b.sites, .A4, "str_push_bytes")
+            if c.on is .X86_64Windows { win_join(mut c, true) }
+            else { c.helper(b.sites, .A4, "str_push_bytes") }
         }
         .StrFromChar { dst, src } => {
             if !b.dev { fail NativeGap.Op(.StrFromChar) }

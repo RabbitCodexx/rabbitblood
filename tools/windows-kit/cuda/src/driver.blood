@@ -11,6 +11,7 @@ pub enum Policy { Latency, Throughput }
 pub extern service Driver {
     priv fn prime() -> i32 = "rb_cuda_prime"
     priv fn count(id: u64) -> u32 = "rb_cuda_tensor_layers"
+    priv fn local_image(id: u64) -> u32 = "rb_cuda_prelinked"
     priv fn open(
         m: u32, dims: [u32], shifts: [u32], w: [i8], bias: [i32], tensor: u32, mut id: u64,
     ) -> i32 = "rb_cuda_open"
@@ -62,6 +63,9 @@ pub fn predict(plan: Dense, x: [i8], mut scores: [i32]) needs { Driver } fails {
 
 /// Number of layers assigned to the Tensor Core kernel on this device.
 pub fn tensor_layers(plan: Dense) -> u32 needs { Driver } { Driver.count(plan.id) }
+
+/// True only when this plan actually uses the local, prelinked GPU program.
+pub fn prelinked(plan: Dense) -> bool needs { Driver } { Driver.local_image(plan.id) == 1 }
 
 pub fn close_dense(move plan: Dense) needs { Driver } {
     let Dense { id } = move plan

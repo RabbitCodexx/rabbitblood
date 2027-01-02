@@ -107,7 +107,7 @@ pub fn lower_dev_x64(move m: BirModule, def: u32, move syms: Vec<AsmSymbol>, mov
 }
 
 priv fn x64_lower(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, move program: Option<NativeProgram>, on: LlvmTarget) -> ObjImage fails { NativeGap } {
-    if !(on is .X86_64Linux) { fail NativeGap.Target(.LinuxX64Only) }
+    if !(on is .X86_64Linux || (on is .X86_64Windows && program is .Some)) { fail NativeGap.Target(.LinuxX64Only) }
     native_image(m, defs, syms, on, program)?
 }
 

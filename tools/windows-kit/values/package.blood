@@ -1,0 +1,6 @@
+Package {
+    name: "windows_kit.values"
+    src: "."
+    entry: "windows_kit.values.main"
+    ffi: Ffi { symbols: ["GetStdHandle", "WriteFile"] }
+}

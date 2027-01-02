@@ -221,7 +221,8 @@ priv fn save_executable(path: str, bytes: [u8]) needs { std.sys.Fs, std.os.Libc 
     let temp = sibling(path)
     let fd = std.sys.Fs.open(temp, .CreateNew) ?? fail io_fault("create $temp")
     let wrote = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
-    let chmod_ok = try { std.os.fchmod(fd.borrow().raw_fd(), 493u32)?; true } catch { std.os.Errno { .. } => false }
+    // A Windows host can produce and inspect a foreign image without POSIX mode bits.
+    let chmod_ok = std.os.windows() || (try { std.os.fchmod(fd.borrow().raw_fd(), 493u32)?; true } catch { std.os.Errno { .. } => false })
     let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
     if !wrote || !chmod_ok || !closed {
         std.sys.Fs.remove(temp) ?? ()

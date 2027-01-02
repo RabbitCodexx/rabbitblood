@@ -57,6 +57,16 @@ fn NativeCode.init_owners(mut c: NativeCode, b: NativeBody, own: FnOwnership) fa
     }
 }
 fn NativeCode.glue(mut c: NativeCode, b: NativeBody, ty: u32, verb: str) {
+    if c.on is .X86_64Windows && b.m.types[ty.to_u64()] is .Str && (verb == "rehome" || verb == "retain" || verb == "drop") {
+        c.win_string(verb)
+        return
+    }
+    if c.on is .X86_64Windows && (verb == "retain" || verb == "drop" || verb == "buf_cow")
+        && b.sites.glue.contains(ty) && unwrap_buf_elem_in(b.m, c.memo, ty) is .Some(elem) {
+        let size = win_element(b.m, elem)
+        if size > 0 { win_buffer(mut c, size, verb); return }
+    }
+    if c.on is .X86_64Windows && b.sites.glue.contains(ty) && win_compound(mut c, b.m, ty, verb) { return }
     if b.sites.glue.get_view(ty) is .Some(tag) { c.call_sym("__blood_${verb}_$tag") }
 }
 fn NativeCode.reg_glue(mut c: NativeCode, b: NativeBody, r: u32, verb: str) {

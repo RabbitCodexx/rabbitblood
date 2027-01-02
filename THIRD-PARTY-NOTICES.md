@@ -4,6 +4,21 @@ Blood is released under the MIT License (see [LICENSE](LICENSE)). It also incorp
 from the following third-party works. Each entry lists the files involved, the upstream
 copyright notice, and the license that applies.
 
+## RabbitBlood additions
+
+RabbitBlood's changes use the [MIT License](LICENSE). The typed design of
+the [PTX generator](pkg/gpu/ptx) draws on [BML](https://github.com/mozayed007/BML),
+Copyright (c) 2026 Mohamed Zayed, under the [MIT License](https://github.com/mozayed007/BML/blob/main/LICENSE).
+The same permission and warranty terms appear in [LICENSE](LICENSE).
+Neon wrote the Blood generator and kernels for RabbitBlood.
+
+This source distribution includes no NVIDIA driver, CUDA toolkit, model
+weights or evaluation datasets. The driver is a separate system requirement
+for CUDA execution. Windows system DLLs, the optional LLVM toolchain and
+externally supplied models and data remain subject to their own terms.
+The Windows kit builder can copy LLVM binaries into a local installation.
+Include the corresponding license and notices if distributing such a kit.
+
 ## Unicode License V3
 
 Unicode character data and property tables used by `std/unicode.blood`, `std/unicode_tests.blood`,

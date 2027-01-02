@@ -6,6 +6,10 @@ library, NVRTC, cuBLAS or Python dependency. The driver must supply
 `nvcuda.dll` in System32. Windows system APIs and the OS C runtime are still
 used. The compiler kit uses LLVM. The result is a native Windows program.
 
+For a standalone host compiled without LLVM or a C bridge, use the
+[native CUDA runner](../native-cuda/README.md). This page describes the
+release package, which additionally offers a CPU implementation.
+
 ## Use a prepared kit
 
 With this folder as the working directory and the prepared `blood.exe` on PATH,
@@ -50,6 +54,30 @@ pub fn main() -> u8 {
 
 The driver must support compute capability 6.1 or higher for dp4a. Only the
 first device is used. Model loading and quantization are the caller's job.
+
+## Automatic CPU and GPU selection
+
+Call `gpu.cuda.prepare_stream(m, dims, shifts, weights, bias, expected_batches)`
+inside a scope providing `gpu.cuda.Driver` and a task scheduler. The optional
+last argument defaults to zero for an unknown stream length. Call
+`gpu.cuda.predict_stream(mut stream, frame, mut scores)` once per frame and
+always close the stream with `gpu.cuda.close_stream(move stream)`.
+The returned `Route` identifies the source of the delivered scores.
+
+Small graphs stay on CPU. Known bursts of at most four batches or fewer
+than 2³² total multiply-adds defer startup. If a short stream exceeds its
+estimate, it becomes eligible on the next valid batch. Larger workloads
+prime the driver while serving CPU results. The first four device results
+must match every CPU score. At least two of the last three timed comparisons
+must save more than one eighth of CPU time. The stream keeps its host
+snapshot and recomputes a failed GPU request on CPU.
+
+`stream_stage` reports the decision. `stream_kernels` returns the active
+Tensor Core layer count and whether the local image was used.
+`prepare_host` uses the same validation and reusable buffers without probing
+the driver. See [the benchmark program](bench/main.blood) and
+[the measurements](../BENCHMARKS.md) for an end-to-end example. Selection
+applies to this API. It does not transform arbitrary Blood loops into GPU kernels.
 
 ## Data contract
 

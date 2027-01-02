@@ -29,7 +29,7 @@ fn qv2_native(cmd: Command, target: str) -> bool needs { std.os.Libc } {
     let .Build { dev: true, strip_blame: false, emit_ir: false, kind: .Executable, state_type, emit_header, sanitizer: compiler.Sanitizer.None, opt, .. } = cmd else { return false }
     if state_type is .Some(_) || emit_header is .Some(_) { return false }
     if opt is .Some(lvl) && blood.drive_core.opt_level_is_optimized(lvl) { return false }
-    let opts = blood.emit.ConductBuildOptions { symbols: cmd is .Build { symbols: true, .. } }
+    let opts = blood.emit.ConductBuildOptions { symbols: cmd is .Build { symbols: true, .. }, strict: cmd is .Build { no_fallback: true, .. } }
     blood.emit.dev_x64_candidate(.Dev, target, opts) || blood.emit.dev_arm64_candidate(.Dev, target, opts)
 }
 
@@ -203,9 +203,10 @@ fn qv2_image_with_pre_proof(
     sources: Map<blood.link.UnitId, compiler.UnitSource>,
     strict: bool = false,
 ) -> (Option<blood.emit.DevPublished>, Option<DevNativePreProof>) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
-    let is_x64 = compiler.target_from_triple(triple) is .Some(.X86_64Linux)
+    let arch = compiler.target_from_triple(triple)
+    let is_x64 = arch is .Some(.X86_64Linux) || arch is .Some(.X86_64Windows)
     let (skip_sa, skip_l1) = blood.emit.dev_x64_no_cc_modes(true, is_x64, .Dev, out, std_dev_runtime is .Some(_))
-    if want_receipt && disk.is_system() && (skip_sa || skip_l1) {
+    if want_receipt && disk.is_system() && (skip_sa || skip_l1 || arch is .Some(.X86_64Windows)) {
         let probe_slot = std.sync.Shared.new_mutex<DevProbeSlot>(DevProbeSlot {})
         defer std.sync.Shared.release_mutex<DevProbeSlot>(move probe_slot)
         let layer_slot = probe_slot.share()

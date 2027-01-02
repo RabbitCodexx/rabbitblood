@@ -1,0 +1,8 @@
+Package {
+    name: "rabbit.infer"
+    src: "src"
+    entry: "rabbit.infer.main"
+    ffi: Ffi {
+        symbols: ["LoadLibraryExW", "GetProcAddress", "FreeLibrary", "@indirect", "GetStdHandle", "ReadFile", "WriteFile"]
+    }
+}

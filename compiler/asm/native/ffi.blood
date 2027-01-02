@@ -3,6 +3,11 @@
 namespace compiler
 
 fn NativeCode.call_c(mut c: NativeCode, b: NativeBody, name: str) {
+    if c.on is .X86_64Windows {
+        if pe_api(name) is .Some { c.win_api(name); return }
+        if name == "memcmp" { c.win_compare(); return }
+        if name == "memmove" { win_move_bytes(mut c); return }
+    }
     if c.x86() {
         if b.dev { c.call_sym("$X64_C_IMPORT$name") } else { call_sym(mut c.x, name.clone()) }
     } else { c.call_sym(name.clone()) }
@@ -329,11 +334,13 @@ priv fn NativeCode.c_invoke(mut c: NativeCode, b: NativeBody, dst: u32, p: Nativ
     }
     if sig.kind is .Indirect {
         c.ld(.Ptr, .Sp, p.area().to_i32())
-        if c.x86() { call_r(mut c.x, .R11) } else { blr(mut c.a, .X11) }
+        if c.on is .X86_64Windows { c.win_invoke(p.gp + p.stack / 8, "") }
+        else if c.x86() { call_r(mut c.x, .R11) } else { blr(mut c.a, .X11) }
     } else if !c.x86() && b.dev { bl_sym(mut c.a, "${ARM64_C_IMPORT}_${sig.symbol}") }
     else { c.call_c(b, sig.symbol) }
 }
 fn NativeCode.ccall(mut c: NativeCode, b: NativeBody, dst: u32, errno: Option<u32>, sig: CSignature, args: Vec<BirCallArg>) fails { NativeGap } {
+    if c.on is .X86_64Windows && sig.kind is .Address { fail NativeGap.Call(.UnavailableCTargetOrCallback) }
     if sig.callbacks.len() != 0 || sig.ctx_params.len() != 0 || (sig.target_mask & (1u8 << target_profile(c.on).os_tag())) == 0 { fail NativeGap.Call(.UnavailableCTargetOrCallback) }
     if errno is .Some && (!c_ret_supports_errno(sig.ret) || sig.kind is .Address) { fail NativeGap.Call(.NonIntegerCErrno) }
     if sig.kind is .Address {
@@ -349,6 +356,16 @@ fn NativeCode.ccall(mut c: NativeCode, b: NativeBody, dst: u32, errno: Option<u3
     let fixed = match sig.variadic_from { .Some(n) => n.to_u64(), .None => args.len() }
     if fixed > args.len() || sig.params.len() != args.len() { fail NativeGap.Call(.CArgCount) }
     let p = c.c_plan(b, b.ty(dst), sig, args, fixed)?
+    if c.on is .X86_64Windows {
+        let arity = if sig.symbol == "memcmp" { 3u64 } else { win_arity(sig.symbol) }
+        if (!(sig.kind is .Indirect) && (arity > 5 || p.gp != arity || p.stack != 0)) ||
+            p.stack > 80 || p.stack % 8 != 0 || p.fp != 0 || p.ret.sret || p.ret.fp != 0 ||
+            sig.variadic_from is .Some || errno is .Some || sig.ret is .StructVal {
+            fail NativeGap.Call(.UnavailableCTargetOrCallback)
+        }
+        for a in p.args { if a.memory is .Some || a.shape.vector { fail NativeGap.Call(.UnavailableCTargetOrCallback) } }
+        for cp in sig.params { if cp is .StructVal { fail NativeGap.Call(.UnavailableCTargetOrCallback) } }
+    }
     if sig.kind is .Indirect {
         if args.len() == 0 || !(sig.params[0] is .Int { scalar: .U64 }) { fail NativeGap.Call(.InvalidIndirectTarget) }
     } else if !(sig.kind is .Plain) { fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone())) }

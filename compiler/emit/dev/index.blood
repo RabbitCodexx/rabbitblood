@@ -204,6 +204,8 @@ priv fn dev_stream_for<R: bind.Pack, S: bind.Pack>(roots: R, purpose: blood.driv
     // Mutable package inputs require the native planner. Keep these builds
     // eligible for direct emission but never skip its input validation.
     if opts.objs_dir == "" || dev_has_native(opts) { return .None }
+    // PE builds publish directly from memory, without a Linux staging directory.
+    if compiler.target_from_triple(opts.target) is .Some(.X86_64Windows) { return .None }
     let x64 = compiler.target_from_triple(opts.target) is .Some(.X86_64Linux)
     let arch_leaf = if x64 { DEV_X64_LEAF } else { DEV_ARM64_LEAF }
     let dir = dev_ensure_stream_root(opts.objs_dir, arch_leaf) ?? return .None

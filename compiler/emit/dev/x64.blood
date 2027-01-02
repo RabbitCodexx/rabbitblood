@@ -1,11 +1,16 @@
-/// Linux publication from one verified cut, or just the replacement inputs.
+/// Native x64 publication from one verified cut, or just the replacement inputs.
 /// The supervisor sees only content addresses and DevUnits.
 namespace blood.emit;
 
 pub fn dev_x64_candidate(purpose: blood.drive_core.EmitPurpose, target: str, opts: ConductBuildOptions) -> bool needs { std.os.Libc } {
     // Line tables need the LLVM object path, even with BLOOD_DEV_BACKEND=x64.
-    !opts.symbols && dev_backend_for(opts) is .X64 && (purpose is .Dev || purpose is .Test)
-        && compiler.target_from_triple(target) is .Some(.X86_64Linux) && blood.dev_x64.supported()
+    !opts.symbols && (purpose is .Dev || purpose is .Test)
+        && match compiler.target_from_triple(target) {
+            .Some(.X86_64Linux) => dev_backend_for(opts) is .X64 && blood.dev_x64.supported()
+            .Some(.X86_64Windows) => purpose is .Dev && std.os.windows()
+                && (dev_backend_for(opts) is .X64 || (opts.strict && opts.dev_backend is .None && blood.drive_core.env_text("BLOOD_DEV_BACKEND") == ""))
+            _ => false
+        }
         && opts.locate is .Off && opts.kind is .Executable && opts.state_abi is .None && opts.emit_header is .None
 }
 
@@ -19,7 +24,7 @@ pub fn X64Route.tag(route: X64Route) -> str {
     match route { .Cold => "cold", .Leaf => "leaf", .Extend => "extend", .Graph => "graph", .Query => "query", .Standalone => "standalone", .Dynamic => "dynamic" }
 }
 
-/// Strictly opt-in standalone static ELF64 output for `BLOOD_DEV_BACKEND=x64` executable builds.
+/// Opt-in standalone ELF64 or PE32+ output for `BLOOD_DEV_BACKEND=x64` executable builds.
 pub fn x64_standalone_requested() -> bool needs { std.os.Libc } {
     blood.drive_core.env_is_one("BLOOD_DEV_STANDALONE")
 }
@@ -69,7 +74,7 @@ priv fn x64_const_unit_blobs(row: ConstShardRow) -> Result<Vec<blood.dev_x64.Sta
     let .Some(target) = compiler.target_from_triple(input.target) else {
         return .Err("unknown const target ${input.target}")
     }
-    if !(target is .X86_64Linux) { return .Err("non-x64 const target ${input.target}") }
+    if !(target is .X86_64Linux || target is .X86_64Windows) { return .Err("non-x64 const target ${input.target}") }
     let names = Map.new<str, str>()
     if input.strings.len() > 0u64 || input.side.len() > 0u64 {
         let scope = compiler.derive_hex64("blood.x64.const.private.v1", row.name)
@@ -113,10 +118,14 @@ priv fn x64_const_unit_blobs(row: ConstShardRow) -> Result<Vec<blood.dev_x64.Sta
     .Ok(out)
 }
 
-/// Verify `units` can be published as a self-contained static ELF64 without the
-/// LLVM/Clang provider, returning the deterministically ordered `StandaloneConst`
-/// blobs transitively referenced by `units.objects`.
-priv fn x64_scan_unit_relocs(units: DevUnits, has_exposures: bool, exposures: Set<str>) -> Result<(Set<str>, Set<str>, Set<str>), str> {
+@derive(Copy)
+priv enum X64Provider { Elf, Pe, Layer1 }
+
+/// Identify native definitions and unresolved references. Only the layered
+/// provider can resolve arbitrary C imports or expose runtime symbols.
+priv fn x64_scan_unit_relocs(units: DevUnits, provider: X64Provider, exposures: Set<str>) -> Result<(Set<str>, Set<str>, Set<str>), str> {
+    let pe = provider is .Pe
+    let has_exposures = provider is .Layer1
     let native = Set.with_capacity<str>(units.objects.len())
     for img in units.objects {
         if !(img.target is .X86_64) || img.symbols.len() == 0u64 { return .Err("missing x64 object symbol") }
@@ -131,9 +140,11 @@ priv fn x64_scan_unit_relocs(units: DevUnits, has_exposures: bool, exposures: Se
         for r in img.relocs {
             let sym = r.symbol
             if locals.contains(sym) || native.contains(sym) { continue }
+            if pe && sym == compiler.PE_TLS_INDEX { continue }
             if sym.starts_with(compiler.X64_C_IMPORT) {
-                if !has_exposures { return .Err("requires C import $sym") }
                 let raw = sym[compiler.X64_C_IMPORT.len..sym.len].clone()
+                if pe && compiler.pe_api(raw) is .Some { continue }
+                if !has_exposures { return .Err("requires C import $sym") }
                 if x64_runtime_c(raw) && !exposures.contains(raw) { return .Err("requires runtime C import $raw") }
                 continue
             }
@@ -145,17 +156,57 @@ priv fn x64_scan_unit_relocs(units: DevUnits, has_exposures: bool, exposures: Se
     .Ok((native, needed, called))
 }
 
+/// The compiler's closed bundle also contains standard runtime roots for
+/// external linkers. A Windows console image has just one root. Follow every
+/// relocation (including address-taken functions) before assigning dense
+/// slots. Unresolved edges still have to pass the closed-image symbol check.
+priv fn pe_reachable(prog: blood.query.ClosedBundle, mut units: DevUnits) {
+    let .Main { entry_unit, .. } = prog.entry else { return }
+    if entry_unit >= prog.units.len() { return }
+    let main = units.direct.get_cloned(prog.units[entry_unit].content) ?? return
+    let positions = Map.new<str, u64>()
+    for i in 0..units.objects.len() {
+        // Leave malformed inputs intact for the symbol check below.
+        if units.objects[i].symbols.len() == 0 { return }
+        positions.insert(units.objects[i].symbols[0].name.clone(), i)
+    }
+    let keep = Set.new<str>()
+    let work: Vec<str> = [main.0.clone()]
+    while work.len() != 0 {
+        let name = work.pop() ?? break
+        if !keep.insert_str_view(name) { continue }
+        let i = positions.lookup(name) ?? continue
+        for r in units.objects[i].relocs {
+            if positions.contains(r.symbol) && !keep.contains(r.symbol) { work.push(r.symbol.clone()) }
+        }
+    }
+    for id in units.direct.keys() {
+        let member = units.direct.get_cloned(id) ?? continue
+        if !keep.contains(member.0) { let _ = units.direct.remove(id) }
+    }
+    let all = std.mem.take(mut units.objects)
+    for image in move all {
+        if keep.contains(image.symbols[0].name) { units.objects.push(image) }
+    }
+}
+
+
 priv fn x64_standalone_check(prog: blood.query.ClosedBundle, inp: DirectEmitInput, units: DevUnits, simple_main: bool) -> Result<Vec<blood.dev_x64.StandaloneConst>, str> {
     let .Main { entry_unit, .. } = prog.entry else { return .Err("not a program entry") }
     if entry_unit >= prog.units.len() { return .Err("unknown entry unit") }
     if !simple_main { return .Err("main signature must be `fn main()` or `fn main() -> u8`") }
     if prog.const_trap is .Trapped { return .Err("trapping const requires runtime prelude") }
-    if units.companion_units != 0u64 { return .Err("has ${units.companion_units} LLVM companion unit(s)") }
+    let pe = compiler.target_from_triple(prog.target) is .Some(.X86_64Windows)
+    if !pe && units.companion_units != 0u64 { return .Err("has ${units.companion_units} LLVM companion unit(s)") }
     if units.objects.len() == 0u64 { return .Err("no direct x64 functions") }
-    if units.pool.defs.len() != 0u64 { return .Err("requires LLVM-generated type glue") }
+    // Windows links only referenced symbols. An unused glue definition is
+    // harmless. A real reference must still resolve in the closed image.
+    if !pe && units.pool.defs.len() != 0u64 {
+        return .Err("requires LLVM-generated type glue")
+    }
     let entry_id = prog.units[entry_unit].content
     if !units.direct.contains(entry_id) { return .Err("entry function was not lowered directly") }
-    let (native, needed, called) = match x64_scan_unit_relocs(units, false, Set.new<str>()) {
+    let (native, needed, called) = match x64_scan_unit_relocs(units, if pe { .Pe } else { .Elf }, Set.new<str>()) {
         .Ok(triple) => triple
         .Err(why) => return .Err(why)
     }
@@ -277,7 +328,7 @@ priv fn x64_layer1_check(
             return .Err("requires glue ${g.sym} not in layer 1")
         }
     }
-    let (native, needed, called) = match x64_scan_unit_relocs(units, true, l1_idx.exposures) {
+    let (native, needed, called) = match x64_scan_unit_relocs(units, .Layer1, l1_idx.exposures) {
         .Ok(triple) => triple
         .Err(why) => return .Err(why)
     }

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+/// Inline ownership for records and result values whose owning fields
+/// are strings or supported buffers. Validate the entire layout before
+/// emitting instructions. Unknown or recursive fields stay on the full runtime.
+namespace compiler
+
+@derive(Copy)
+priv struct WinField { priv offset: i32, priv stride: u64 }
+
+priv fn win_fields(m: BirModule, mut memo: AbiMemo, ty: u32, variant: Option<u32>, fields: [u32]) -> Option<Vec<WinField>> {
+    let out = Vec.new<WinField>()
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if !owns_buf_or_unknown(m, field, mut memo) { continue }
+        let stride = if m.types[field.to_u64()] is .Str { 0u64 } else {
+            let elem = unwrap_buf_elem_in(m, memo, field)?
+            let size = win_element(m, elem)
+            if size == 0 { return .None }
+            size
+        }
+        let off = if variant is .Some(vi) { variant_field_offset(m, mut memo, ty, vi, i)? }
+            else { field_offset(m, mut memo, ty, i)? }
+        if off > 0x7fff_ffff { return .None }
+        out.push(WinField { offset: off.to_i32(), stride })
+    }
+    .Some(out)
+}
+
+/// Both parents must survive each operation, including a heap call.
+priv fn win_visit(mut c: NativeCode, fields: [WinField], verb: str) {
+    if fields.len() == 0 { return }
+    c.reserve(16)
+    c.st(.Sp, 0, .A0)
+    if verb == "rehome" { c.st(.Sp, 8, .A1) }
+    for f in fields {
+        if verb == "rehome" && f.stride != 0 { continue }
+        c.ld(.A0, .Sp, 0)
+        c.addr(.A0, .A0, f.offset)
+        if verb == "rehome" {
+            c.ld(.A1, .Sp, 8)
+            c.addr(.A1, .A1, f.offset)
+        }
+        if f.stride == 0 { c.win_string(verb) }
+        else { win_buffer(mut c, f.stride, verb) }
+    }
+    c.release(16)
+}
+
+priv fn win_variant(mut c: NativeCode, m: BirModule, ty: u32, def: u32, verb: str) -> bool {
+    let layout = enum_layout(m, mut c.memo, def) ?? return false
+    let row = memo_enum_row(c.memo, def) ?? return false
+    let e = m.enums[row.to_u64()]
+    if !(layout.encoding is .Tagged | .Niche) || niche_offset(layout) > 0x7fff_ffff { return false }
+    let variants = Vec.new<Vec<WinField>>()
+    for i in 0..e.variants.len() {
+        if is_cell(e, m, i.to_u32()) { return false }
+        let fields = [f.ty for f in e.variants[i].fields]
+        let plan = win_fields(m, mut c.memo, ty, .Some(i.to_u32()), fields.view_of()) ?? return false
+        variants.push(plan)
+    }
+    // Decode the same raw discriminant as NativeCode.tag. An inactive
+    // payload may overlap a niche marker and must never be dropped.
+    let end = c.label()
+    c.read(.Acc, .A0, niche_offset(layout).to_i32(), layout.tag_size)
+    if layout.encoding is .Niche { niche } {
+        native_niche_tag(mut c, layout, niche.dataful_variant, variants.len())
+    } else { c.mov(.A3, .Acc) }
+    for i in 0..variants.len() {
+        if variants[i].len() == 0 { continue }
+        let skip = c.label()
+        c.imm(.Tmp, i)
+        c.cmp(.A3, .Tmp)
+        c.branch(.Ne, skip)
+        win_visit(mut c, variants[i].view_of(), verb)
+        c.jump(end)
+        c.bind(skip)
+    }
+    c.bind(end)
+    true
+}
+
+priv fn win_compound(mut c: NativeCode, m: BirModule, ty: u32, verb: str) -> bool {
+    if verb != "retain" && verb != "drop" && verb != "rehome" { return false }
+    let fields = match m.types[ty.to_u64()] {
+        .Enum { def } => return win_variant(mut c, m, ty, def, verb)
+        .Struct { def } => {
+            let row = memo_struct_row(c.memo, def) ?? return false
+            let s = m.structs[row.to_u64()]
+            if !(s.repr is .Default | .C | .Transparent) { return false }
+            [f.ty for f in s.fields]
+        }
+        .Tuple { items } => items.clone()
+        _ => return false
+    }
+    let plan = win_fields(m, mut c.memo, ty, .None, fields.view_of()) ?? return false
+    win_visit(mut c, plan.view_of(), verb)
+    true
+}

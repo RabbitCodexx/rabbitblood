@@ -1,5 +1,9 @@
 # Windows link files
 
+For standalone x64 programs, start with the [native compiler](NATIVE.md).
+For a native executable that calls NVIDIA directly, see the [CUDA runner](native-cuda/README.md).
+The instructions here cover the separate LLVM release kit.
+
 Builds the `rabbit-toolchain` folder that lets `blood.exe` link Windows x64
 programs with no Microsoft file: no Visual Studio, no Windows SDK and no
 `vcruntime140.dll`. Everything in `lib/` is written or generated here.
@@ -20,7 +24,17 @@ blood build windows_kit.main --release -o windows-kit.exe
 .\windows-kit.exe C:\path\to\llvm\bin startup out
 ```
 
-Clang is needed to build this folder, not to use it.
+Clang is needed to build this folder. The completed release kit runs without Clang.
+Pass the `startup` directory in this checkout so the builder can read and
+copy `LICENSE`, `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt` from the
+repository root. The same three files can be copied into a native-only
+folder with `windows-kit --notices REPO_ROOT OUT`.
+
+RabbitBlood source changes use the [MIT License](../../LICENSE).
+The optional LLVM binaries retain [LLVM's terms](https://llvm.org/docs/DeveloperPolicy.html#license).
+The kit builder copies a `LICENSE.TXT` found one level above LLVM's `bin`
+and warns if it is missing. Before redistributing any release kit, include
+the license and third-party notices for the exact tools you ship.
 
 ## Build the CUDA-only compute kit
 
@@ -42,6 +56,11 @@ Use LLVM 21 with C23 embed support. Copy the new `rabbit-toolchain` beside
 the matching compiler and its std-store. This mode adds `rabbit_nvidia.lib`
 and omits Direct3D and DXGI import libraries. Do not overlay a graphics kit.
 See [gpu.cuda](cuda/README.md) for application builds and hardware checks.
+
+Use `--cuda-local` in place of `--cuda` to link for the local NVIDIA card
+at build time. Build the PTX with the emitter from this branch. The local
+kit retains the portable path for different cards or driver rejection.
+Keep generated device programs in a trusted build directory.
 
 ## Check it
 

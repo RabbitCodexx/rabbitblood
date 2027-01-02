@@ -107,6 +107,7 @@ struct NativeCode {
     x: X64Asm = x64_new()
     a: Arm64Asm = a64_new()
     pool_entries: Vec<ObjSymDef> = []
+    win_adapters: Vec<WinAdapter> = []
     origin: Option<u32> = .None
     priv site_idx: u32 = 0
     cold: Vec<NativeCold> = []
@@ -150,7 +151,7 @@ priv fn native_ensure_consts(mut c: NativeCode, m: BirModule) -> bool {
     true
 }
 
-fn NativeCode.x86(c: NativeCode) -> bool { c.on is .X86_64Linux }
+fn NativeCode.x86(c: NativeCode) -> bool { native_x64(c.on) }
 fn NativeCode.result(c: NativeCode) -> G { if c.x86() { .Acc } else { .A0 } }
 fn NativeCode.label(mut c: NativeCode) -> Label { if c.x86() { x64_label(mut c.x) } else { a64_label(mut c.a) } }
 fn NativeCode.bind(mut c: NativeCode, l: Label) {
@@ -433,9 +434,13 @@ fn NativeCode.fill(mut c: NativeCode, b: NativeBody, spec: SliceFillSpec) {
         c.st(.Fp, dst + 16, .A0)
         c.jump(done)
         c.bind(alloc)
-        c.imm(.A1, size)
-        c.imm(.A2, align)
-        c.helper(b.sites, .A3, "buf_alloc_exact_buf_aligned")
+        if c.on is .X86_64Windows && size > 0 && win_element(b.m, ty) == size {
+            win_allocate(mut c, size, false)
+        } else {
+            c.imm(.A1, size)
+            c.imm(.A2, align)
+            c.helper(b.sites, .A3, "buf_alloc_exact_buf_aligned")
+        }
     }
     c.st(.Fp, dst, ret)
     c.ld(.Tmp, .Fp, count)
@@ -449,7 +454,10 @@ fn NativeCode.fill(mut c: NativeCode, b: NativeBody, spec: SliceFillSpec) {
         c.st(.Fp, saved + 8, .Tmp)
         c.home(.A1, .Fp, init, align)
         c.copy_bytes(.A0, 0, .A1, 0, size)
-        if tag is .Some(t) { c.call_sym("__blood_retain_$t") }
+        if tag is .Some(t) {
+            if c.on is .X86_64Windows && !arena && b.m.types[ty.to_u64()] is .Str { c.win_string("retain") }
+            else { c.call_sym("__blood_retain_$t") }
+        }
         c.ld(.A0, .Fp, saved)
         c.addr(.A0, .A0, size.to_i32())
         c.ld(.Tmp, .Fp, saved + 8)

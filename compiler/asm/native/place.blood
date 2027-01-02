@@ -201,6 +201,35 @@ fn NativeCode.fields(mut c: NativeCode, b: NativeBody, dst: u32, vi: Option<u32>
         c.copy_to(b, .Ptr, off, fields[i])?
     }
 }
+/// A long, arbitrary byte literal can lower to one Const per distinct
+/// byte and a record of register numbers. Pool the bytes and copy them
+/// once into the usual writable home. Never assume a register is SSA.
+/// Every source must be defined by the immediately preceding run of u8
+/// constants in this same block. The last definition wins.
+priv fn NativeCode.byte_array(mut c: NativeCode, b: NativeBody, dst: u32, fields: Vec<u32>) -> bool fails { NativeGap } {
+    if !(c.on is .X86_64Windows) || fields.len() < 64 { return false }
+    let .Array { elem, .. } = b.m.types[b.ty(dst).to_u64()] else { return false }
+    if !(b.m.types[elem.to_u64()] is .Scalar { scalar: .U8 }) || c.bytes(b, dst)? != fields.len() { return false }
+    let block = b.f.blocks[c.bi]
+    let at = c.ii
+    let values = Map.new<u32, u8>()
+    while at > 0 {
+        at -= 1
+        let .Const { dst: r, value: .Scalar { scalar: .U8, bits } } = block.insts[at].op else { break }
+        if !values.contains(r) { values.insert(r, (bits & 255).to_u8()) }
+    }
+    let data = Vec.new<u8>()
+    for reg in fields {
+        let byte = values.get(reg) ?? return false
+        data.push(byte)
+    }
+    c.reg_addr(b, .Ptr, dst)
+    c.pool(.A1, c.x.consts.len())
+    c.x.consts.push_bytes(data.view_of())
+    c.copy_bytes(.Ptr, 0, .A1, 0, fields.len())
+    true
+}
+
 fn NativeCode.record(mut c: NativeCode, b: NativeBody, dst: u32, fields: Vec<u32>) fails { NativeGap } {
     let ty = b.ty(dst)
     let count = match b.m.types[ty.to_u64()] {
@@ -225,6 +254,7 @@ fn NativeCode.record(mut c: NativeCode, b: NativeBody, dst: u32, fields: Vec<u32
         _ => fail NativeGap.Layout(ty)
     }
     if count != fields.len() { fail NativeGap.Layout(ty) }
+    if c.byte_array(b, dst, fields)? { return }
     c.clear_reg(b, dst)
     c.fields(b, dst, .None, fields)?
 }
@@ -270,6 +300,21 @@ fn NativeCode.make_enum(mut c: NativeCode, b: NativeBody, dst: u32, def: u32, vi
     // A shared niche can carry a field even in the sentinel variant.
     c.fields(b, dst, .Some(vi), fields)?
 }
+priv fn native_niche_tag(mut c: NativeCode, l: EnumLayout, dataful: u32, n: u64) {
+    // Read and compare *unsigned* raw bits, including narrow signed tags. Each unit value is
+    // matched exactly (`.Eq`), so a niche at 0, in a gap or wrapping past the top never takes
+    // a payload word for a unit.
+    c.imm(.A3, dataful.to_u64())
+    for i in 0..n {
+        if encoded_unit(l, i.to_u32()) is .Some(raw) {
+            c.imm(.Tmp, raw)
+            c.imm(.A2, i)
+            c.cmp(.Acc, .Tmp)
+            c.take_if(.Eq, .A3, .A2)
+        }
+    }
+}
+
 fn NativeCode.tag(mut c: NativeCode, b: NativeBody, dst: u32, def: u32) fails { NativeGap } {
     let l = enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(b.ty(dst))
     if l.encoding is .Uninhabited { fail NativeGap.Place(.UninhabitedEnum) }
@@ -277,18 +322,7 @@ fn NativeCode.tag(mut c: NativeCode, b: NativeBody, dst: u32, def: u32) fails { 
     if l.encoding is .Niche { niche } {
         let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(b.ty(dst))
         let n = b.m.enums[row.to_u64()].variants.len()
-        // Read and compare *unsigned* raw bits, including narrow signed tags. Each unit value is
-        // matched exactly (`.Eq`), so a niche at 0, in a gap or wrapping past the top never takes
-        // a payload word for a unit.
-        c.imm(.A3, niche.dataful_variant.to_u64())
-        for i in 0..n {
-            if encoded_unit(l, i.to_u32()) is .Some(raw) {
-                c.imm(.Tmp, raw)
-                c.imm(.A2, i)
-                c.cmp(.Acc, .Tmp)
-                c.take_if(.Eq, .A3, .A2)
-            }
-        }
+        native_niche_tag(mut c, l, niche.dataful_variant, n)
         c.put(b, dst, .A3)?
     } else { c.canon(.Acc, l.tag); c.put(b, dst, .Acc)? }
 }

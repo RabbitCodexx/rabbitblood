@@ -93,7 +93,7 @@ pub const VERB_SPECS: [VerbSpec; 18] = [
     VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace TEST|TOKEN] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N] [--offline]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes= --offline", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Bench, verb: "bench", args_help: "[-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--compare REF] [--save PATH|NAME] [--sums TSV] [--twin NAME] [FILE|DIR|NAME...]", flags: "-k= --samples= --warmup-ms= --min-ms= --hw --save= --compare= --sums= --twin=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] [--all] | --expanded] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
-    VerbSpec { kind: .Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir | --export-rt] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE] [--wasm-stack-size BYTES] [--offline]", flags: "--dev --release --emit= --export-rt --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target= --wasm-stack-size= --offline", hidden_flags: "--strip-blame --no-fallback --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: .SyncWorkspace, stage: .Emit, identity: true },
+    VerbSpec { kind: .Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release | --native] [--emit exe|dylib|cdylib|staticlib|ir | --export-rt] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE] [--wasm-stack-size BYTES] [--offline]", flags: "--dev --release --native --emit= --export-rt --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target= --wasm-stack-size= --offline", hidden_flags: "--strip-blame --no-fallback --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: .SyncWorkspace, stage: .Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--rabbitdm] [--symbols] [--target TRIPLE] [--offline] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --rabbitdm --symbols --target= --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
@@ -608,13 +608,20 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                     let target = parse_target_triple(verb, split)?
                     // `build [ENTRY] [-o OUT]` is a release build; `--release` names that default
                     // explicitly, and a request that says both modes at once is refused.
-                    let dev_mode = split.switches.contains("--dev")
+                    let native_mode = split.switches.contains("--native")
+                    if native_mode && (!std.os.windows() || !(compiler.target_from_triple(if target == "" { blood.drive_core.host_target_triple() } else { target }) is .Some(.X86_64Windows))) {
+                        fail CliError.BadOperand { verb: verb.clone(), arg: "--native", want: "a Windows x64 host and target", refusal: true }
+                    }
+                    if native_mode && (split.switches.contains("--dev") || split.switches.contains("--release")) {
+                        fail CliError.BadOperand { verb: verb.clone(), arg: "--native", want: "pick one of --native, --dev or --release", refusal: true }
+                    }
+                    let dev_mode = native_mode || split.switches.contains("--dev")
                     if dev_mode && split.switches.contains("--release") {
                         fail CliError.BadOperand { verb: verb.clone(), arg: "--release", want: "--dev and --release are exclusive: pick one build mode", refusal: true }
                     }
                     let symbols = split.switches.contains("--symbols")
                     let strip_blame = split.switches.contains("--strip-blame")
-                    let no_fallback = split.switches.contains("--no-fallback")
+                    let no_fallback = native_mode || split.switches.contains("--no-fallback")
                     if no_fallback && !dev_mode {
                         fail CliError.BadOperand { verb: verb.clone(), arg: "--no-fallback", want: "--no-fallback requires a dev build (--dev)", refusal: true }
                     }
@@ -1435,8 +1442,7 @@ pub fn cli_usage() -> str {
     out.push("\n")
     out.push("flags: --db DIR · --store-branch NAME · --json · --color WHEN · --no-color · --frozen · --self-profile · -V\n")
     out.push("more:  blood <verb> -h · blood --help-all ($HELP_MORE_VERBS)\n")
-    out.push("New to Blood? Run `blood guide` (language/CLI), `blood guide std` (stdlib), or `blood guide list` (topics).\n")
-    out.push("Windows SDK diagnostics: `blood guide errors` or `blood guide type_mismatch` for one code.\n")
+    out.push("New to Blood? Run `blood guide`, `blood guide std`, `blood guide list` or `blood guide errors`.\n")
     out.push("Upgrading? Run `blood rewrite --to VERSION` (Linux/macOS) or `blood guide upgrading`.\n")
     out
 }

@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+/// Windows loader and exact CUDA Driver signatures used by the native example.
+/// Raw entry points remain private to this package.
+namespace rabbit.infer
+
+priv extern service Driver {
+    fn load(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn free(library: u64) -> i32 = "FreeLibrary"
+    fn proc(library: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    @indirect fn init(fp: u64, flags: u32) -> i32
+    @indirect fn alloc(fp: u64, mut value: u64, n: u64) -> i32
+    @indirect fn unary(fp: u64, value: u64) -> i32
+    @indirect fn dev(fp: u64, mut n: i32, index: i32) -> i32
+    @indirect fn attr(fp: u64, mut n: i32, attr: i32, dev: i32) -> i32
+    @indirect fn retain(fp: u64, mut ctx: u64, device: i32) -> i32
+    @indirect fn release_device(fp: u64, device: i32) -> i32
+    @indirect fn pop(fp: u64, mut prior: u64) -> i32
+    @indirect fn load_program(fp: u64, mut code: u64, @ptr bytes: [u8]) -> i32
+    @indirect fn function(fp: u64, mut fn_ptr: u64, code: u64, @ptr name: [u8]) -> i32
+    @indirect fn upload(fp: u64, dst: u64, input: [u8]) -> i32
+    @indirect fn download(fp: u64, @ptr mut scores: [u8], src: u64, size: u64) -> i32
+    @indirect fn launch(fp: u64, kernel: u64, gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32, shared: u32, stream: u64, @ptr args: [u64], extra: u64) -> i32
+    fn handle(kind: u32) -> u64 = "GetStdHandle"
+    fn output(h: u64, data: [u8], mut written: u32, ov: u64) -> i32 = "WriteFile"
+    fn input(h: u64, mut data: [u8], mut received: u32, ov: u64) -> i32 = "ReadFile"
+}
+
+priv fn open_driver() -> u64 needs { Driver } {
+    // nvcuda.dll in System32 only.
+    Driver.load([110u16, 118, 99, 117, 100, 97, 46, 100, 108, 108, 0], 0, 0x800)
+}
+
+priv struct Ops {
+    priv alloc: u64
+    priv free: u64
+    priv upload: u64
+    priv download: u64
+    priv launch: u64
+    priv dense: u64
+    priv mma: u64
+    priv args: u64
+}
+
+priv fn on_device(lib: u64, device: i32, input: u64, model: Model) -> u8 needs { std.Unsafe, Driver } {
+    let attr = Driver.proc(lib, b"cuDeviceGetAttribute\0")
+    let major = 0i32
+    let minor = 0i32
+    if attr == 0 || Driver.attr(attr, mut major, 75, device) != 0 || Driver.attr(attr, mut minor, 76, device) != 0 { return 14 }
+    if major < 6 || major > 99 || minor < 0 || minor > 9 { return 15 }
+    let arch = major * 10 + minor
+    if arch < 61 { return 15 }
+    let load = Driver.proc(lib, b"cuModuleLoadData\0")
+    let symbol = Driver.proc(lib, b"cuModuleGetFunction\0")
+    let unload = Driver.proc(lib, b"cuModuleUnload\0")
+    let host_alloc = Driver.proc(lib, b"cuMemAllocHost_v2\0")
+    let host_free = Driver.proc(lib, b"cuMemFreeHost\0")
+    let alloc = Driver.proc(lib, b"cuMemAlloc_v2\0")
+    let free = Driver.proc(lib, b"cuMemFree_v2\0")
+    let upload = Driver.proc(lib, b"cuMemcpyHtoD_v2\0")
+    let download = Driver.proc(lib, b"cuMemcpyDtoH_v2\0")
+    let launch = Driver.proc(lib, b"cuLaunchKernel\0")
+    if load == 0 || symbol == 0 || unload == 0 || host_alloc == 0 || host_free == 0
+        || alloc == 0 || free == 0 || upload == 0 || download == 0 || launch == 0 { return 16 }
+    let code = 0u64
+    let dense = 0u64
+    let mma = 0u64
+    // A prelinked module contains both functions. Portable PTX works on
+    // other architectures and when this driver rejects the local image.
+    let tensor = arch >= 80 && wants_tensor(model)
+    let local = local_kernel(load, arch, mut code) == 0
+    if local {
+        if Driver.function(symbol, mut dense, code, b"dense_tiled\0") != 0
+            || (tensor && Driver.function(symbol, mut mma, code, b"dense_mma128\0") != 0) {
+            let _ = Driver.unary(unload, code)
+            local = false
+            mma = 0
+        }
+    }
+    if !local && portable_kernel(load, mut code) != 0 { return 17 }
+    defer { let _ = Driver.unary(unload, code) }
+    if !local && Driver.function(symbol, mut dense, code, b"dense_tiled\0") != 0 { return 18 }
+    let separate = 0u64
+    let candidate = 0u64
+    if !local && tensor && tensor_kernel(load, mut candidate) == 0 {
+        separate = candidate
+        let found = 0u64
+        if Driver.function(symbol, mut found, separate, b"dense_mma128\0") == 0 { mma = found }
+    }
+    defer { if separate != 0 { let _ = Driver.unary(unload, separate) } }
+    let diag = Driver.handle(4294967284)
+    if local { let _ = write_all(diag, b"cuda local\n") }
+    else { let _ = write_all(diag, b"cuda ptx\n") }
+    if mma != 0 { let _ = write_all(diag, b"tensor\n") }
+    let args = 0u64
+    if Driver.alloc(host_alloc, mut args, 72) != 0 || args == 0 { return 19 }
+    defer { let _ = Driver.unary(host_free, args) }
+    let api = Ops { alloc, free, upload, download, launch, dense, mma, args }
+    infer(api, input, model)
+}
+
+priv fn run(input: u64, model: Model) -> u8 needs { std.Unsafe, Driver } {
+    let lib = open_driver()
+    if lib == 0 { return 10 }
+    defer { let _ = Driver.free(lib) }
+    let init = Driver.proc(lib, b"cuInit\0")
+    let get = Driver.proc(lib, b"cuDeviceGet\0")
+    let retain = Driver.proc(lib, b"cuDevicePrimaryCtxRetain\0")
+    let release = Driver.proc(lib, b"cuDevicePrimaryCtxRelease_v2\0")
+    let push = Driver.proc(lib, b"cuCtxPushCurrent_v2\0")
+    let pop = Driver.proc(lib, b"cuCtxPopCurrent_v2\0")
+    if init == 0 || get == 0 || retain == 0 || release == 0 || push == 0 || pop == 0 { return 11 }
+    let device = 0i32
+    if Driver.init(init, 0) != 0 || Driver.dev(get, mut device, 0) != 0 { return 12 }
+    let ctx = 0u64
+    if Driver.retain(retain, mut ctx, device) != 0 { return 13 }
+    defer { let _ = Driver.release_device(release, device) }
+    if Driver.unary(push, ctx) != 0 { return 13 }
+    defer { let prior = 0u64; let _ = Driver.pop(pop, mut prior) }
+    on_device(lib, device, input, model)
+}

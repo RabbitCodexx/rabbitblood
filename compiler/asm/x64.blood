@@ -638,9 +638,10 @@ priv fn x64_reserve(mut a: X64Asm, padded: u64) {
 /// SysV64 needs no shadow space.
 priv fn prologue_sysv(mut a: X64Asm, frame: u64) { x64_prologue(mut a, frame, .SysVFrame) }
 
-/// The matching SysV64 epilogue.
-priv fn epilogue_sysv(mut a: X64Asm) {
-    mov_rr(mut a, Reg64.Rsp, Reg64.Rbp)
+/// Win64's unwinder recognizes the frame-pointer LEA form in an epilogue.
+priv fn epilogue_sysv(mut a: X64Asm, win: bool = false) {
+    if win { lea(mut a, Reg64.Rsp, mem_operand(Reg64.Rbp, 0)) }
+    else { mov_rr(mut a, Reg64.Rsp, Reg64.Rbp) }
     pop(mut a, Reg64.Rbp)
     ret(mut a, )
 }

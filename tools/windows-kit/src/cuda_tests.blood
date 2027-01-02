@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT
+namespace windows_kit
+
+test "prelinked kernel envelope rejects inconsistent inputs" {
+    let blob = Vec.new<u8>()
+    blob.push_u32_le(0x31434252)
+    blob.push_u32_le(89)
+    blob.push_u32_le(64)
+    blob.push_u32_le(0)
+    blob.push_bytes(b"\x7fELF\x02\x01\x01")
+    for _ in 0..57 { blob.push(0) }
+    assert local_program(blob.view_of())
+    for i in 0u64..80u64 { assert !local_program(blob.view_of()[0..i]) }
+    for at in [0u64, 4, 8, 12, 16, 20, 21, 22] {
+        let old = blob[at]
+        blob[at] = if at == 12 { 1u8 } else { 0u8 }
+        assert !local_program(blob.view_of())
+        blob[at] = old
+    }
+    blob.push(0)
+    assert !local_program(blob.view_of())
+}
+
+test "binary kernel bytes cannot escape the generated literal" {
+    let text = Vec.new<u8>()
+    literal(mut text, b"\x00\"\n\\\x80\xff")
+    assert std.bytes.eq(text.view_of(), b"b\"\\x00\\x22\\x0a\\x5c\\x80\\xff\"")
+}

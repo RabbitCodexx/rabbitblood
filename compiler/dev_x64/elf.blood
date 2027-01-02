@@ -460,7 +460,7 @@ priv fn validate_const(
     clen
 }
 
-priv fn standalone_plan(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32) -> StandalonePlan fails { blood.dev.Fallback } {
+priv fn standalone_plan(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, entry_slot: u32, pe: bool = false) -> StandalonePlan fails { blood.dev.Fallback } {
     let n = units.len()
     if n == 0 || entry_slot.to_u64() >= n { fail decline("standalone x64: invalid entry slot") }
 
@@ -516,6 +516,8 @@ priv fn standalone_plan(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneCon
                     }
                 }
                 .Import { provider, name } => {
+                    if pe && provider is .System && r.kind is .Slot32 && compiler.pe_api(name) is .Some { continue }
+                    if pe && provider is .Runtime && r.kind is .Slot32 && name == compiler.PE_TLS_INDEX { continue }
                     if !(provider is .Runtime) { fail decline("standalone x64: unsupported import $name") }
                     if const_index.lookup(name) is .Some(cid) {
                         if r.kind is .Call32 {
@@ -574,6 +576,8 @@ priv fn standalone_plan(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneCon
 
 /// Exact read-only and text layout for one standalone ELF image.
 priv struct StandaloneLayout {
+    priv imports: Vec<str> = []
+    priv tls: bool = false
     priv ro_start: u64
     priv max_ro_align: u64
     priv ro_offs: Vec<u64>
@@ -597,12 +601,12 @@ priv struct StandaloneLayout {
     priv text_seg_size: u64
 }
 
-priv fn standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan) -> StandaloneLayout fails { blood.dev.Fallback } {
+priv fn standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, pe: bool = false) -> StandaloneLayout fails { blood.dev.Fallback } {
     let n = units.len()
     let max_ro_align = plan.max_ro_align
     // Pass 2: lay out read-only segment (headers + .rodata + consts + trap strings + .got) and .text.
     // Align ro_start to max_ro_align (<= 4096) so every aligned const has an aligned vaddr and file offset.
-    let hdr_bytes = binfmt.ELF64_EHDR_LEN + STANDALONE_PHDR_COUNT * ELF64_PHDR_BYTES
+    let hdr_bytes = if pe { STANDALONE_PAGE_SIZE } else { binfmt.ELF64_EHDR_LEN + STANDALONE_PHDR_COUNT * ELF64_PHDR_BYTES }
     let ro_start = elf_align_up(hdr_bytes, max_ro_align)
     let ro_cursor: u64 = 0u64
     let ro_offs: Vec<u64> = Vec.with_capacity(n)
@@ -634,7 +638,8 @@ priv fn standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneC
     let trap_msg_offs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
     let trap_msg_vaddrs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
     for t in 0..plan.trap_names.len() {
-        let msg = "blood trap: ${plan.trap_names[t]}\n"
+        let name = if pe && plan.trap_names[t] == "bounds" { "bounds_check" } else { plan.trap_names[t] }
+        let msg = "blood trap: $name\n"
         if msg.len > STANDALONE_MAX_BYTES - ro_cursor { fail decline("standalone x64: rodata too large") }
         trap_msg_offs.push(ro_cursor)
         trap_msg_vaddrs.push(STANDALONE_BASE_VADDR + ro_start + ro_cursor)
@@ -656,7 +661,8 @@ priv fn standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneC
     }
     let ro_seg_size = ro_start + ro_buf_len
 
-    let text_off = elf_align_up(ro_seg_size, STANDALONE_PAGE_SIZE)
+    // Even an empty PE read-only section needs a distinct page.
+    let text_off = elf_align_up(if pe && ro_buf_len == 0 { ro_start + 1 } else { ro_seg_size }, STANDALONE_PAGE_SIZE)
     let text_vaddr = STANDALONE_BASE_VADDR + text_off
     let text_cursor = STANDALONE_START_BYTES
     let code_offs: Vec<u64> = Vec.with_capacity(n)
@@ -673,14 +679,15 @@ priv fn standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneC
     }
     let trap_code_offs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
     let trap_code_vaddrs: Vec<u64> = Vec.with_capacity(plan.trap_names.len())
+    let trap_bytes = if pe { PE_TRAP_BYTES } else { STANDALONE_TRAP_BYTES }
     for _ in 0..plan.trap_names.len() {
         text_cursor = elf_align_up(text_cursor, 16u64)
-        if text_cursor > STANDALONE_MAX_BYTES || STANDALONE_TRAP_BYTES > STANDALONE_MAX_BYTES - text_cursor {
+        if text_cursor > STANDALONE_MAX_BYTES || trap_bytes > STANDALONE_MAX_BYTES - text_cursor {
             fail decline("standalone x64: text too large")
         }
         trap_code_offs.push(text_cursor)
         trap_code_vaddrs.push(text_vaddr + text_cursor)
-        text_cursor += STANDALONE_TRAP_BYTES
+        text_cursor += trap_bytes
     }
     let text_seg_size = text_cursor
     StandaloneLayout {
@@ -708,7 +715,7 @@ priv fn standalone_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneC
     }
 }
 
-priv fn standalone_fill_sections(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, layout: StandaloneLayout, entry_slot: u32) -> (std.bytes.Bytes, std.bytes.Bytes) fails { blood.dev.Fallback } {
+priv fn standalone_fill_sections(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: StandalonePlan, layout: StandaloneLayout, entry_slot: u32, pe: bool = false) -> (std.bytes.Bytes, std.bytes.Bytes) fails { blood.dev.Fallback } {
     let n = units.len()
     // Pass 3: populate section buffers, GOT slots, and apply relocations.
     let ro_buf = std.bytes.Bytes.with_capacity(layout.ro_buf_len)
@@ -743,15 +750,20 @@ priv fn standalone_fill_sections(units: Vec<blood.dev.DevUnit>, consts: Vec<Stan
     }
 
     let text_buf = std.bytes.Bytes.with_capacity(layout.text_seg_size)
-    push_start_stub(mut text_buf, layout.text_vaddr, layout.code_vaddrs[entry_slot.to_u64()])?
+    let entry = layout.code_vaddrs[entry_slot.to_u64()]
+    if pe { pe_start(mut text_buf, layout, entry)? }
+    else { push_start_stub(mut text_buf, layout.text_vaddr, entry)? }
     for i in 0..n {
         pad_bytes(mut text_buf, layout.code_offs[i] - text_buf.len(), 0xccu8)
         text_buf.push_bytes(units[i].code.view_of())
     }
     for t in 0..plan.trap_names.len() {
         pad_bytes(mut text_buf, layout.trap_code_offs[t] - text_buf.len(), 0xccu8)
-        push_trap_stub(mut text_buf, layout.trap_msg_vaddrs[t], layout.trap_msgs[t].len.to_u32())
+        if pe { pe_trap(mut text_buf, layout, t)? }
+        else { push_trap_stub(mut text_buf, layout.trap_msg_vaddrs[t], layout.trap_msgs[t].len.to_u32()) }
     }
+    if text_buf.len() > layout.text_seg_size { fail decline("standalone x64: invalid text size") }
+    pad_bytes(mut text_buf, layout.text_seg_size - text_buf.len(), 0xccu8)
 
     let occupied = Set.new<u64>()
     for i in 0..n {
@@ -767,7 +779,11 @@ priv fn standalone_fill_sections(units: Vec<blood.dev.DevUnit>, consts: Vec<Stan
                     fail decline("standalone x64: overlapping relocations")
                 }
             }
-            let target_vaddr: u64 = if r.kind is .Slot32 {
+            let target_vaddr: u64 = if pe && r.target is .Import { provider: .System, name } {
+                pe_slot(layout, name)?
+            } else if pe && layout.tls && r.target is .Import { provider: .Runtime, name } && name == compiler.PE_TLS_INDEX {
+                STANDALONE_BASE_VADDR + pe_tls_rva(layout) + PE_TLS_INDEX_OFFSET
+            } else if r.kind is .Slot32 {
                 let gidx = plan.got_index.lookup(got_key_for(r.target)?) ?? fail decline("standalone x64: missing GOT slot")
                 STANDALONE_BASE_VADDR + layout.ro_start + layout.got_rel + gidx * 8u64
             } else {

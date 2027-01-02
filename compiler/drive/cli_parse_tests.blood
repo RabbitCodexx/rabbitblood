@@ -822,6 +822,19 @@ test "cli_parse: blood <verb> -h prints that verb's synopsis, never the everyday
     assert cli_usage().split("\n").len() <= 19
 }
 
+test "cli_parse: native builds require Windows x64 and refuse fallback" {
+    assert has_flag_token(verb_help("build"), "--native")
+    if std.os.windows() && compiler.target_from_triple(blood.drive_core.host_target_triple()) is .Some(.X86_64Windows) {
+        assert pa(["build", "app.main", "--native"])?.cmd is Command.Build { dev: true, no_fallback: true, .. }
+    } else {
+        assert try { let _ = pa(["build", "app.main", "--native"])?; false } catch { e => e is CliError.BadOperand { refusal: true, .. } }
+    }
+    for bad in ["--dev", "--release", "--emit-ir"] {
+        assert try { let _ = pa(["build", "app.main", "--native", bad.clone()])?; false } catch { e => e is CliError.BadOperand { refusal: true, .. } }
+    }
+    assert try { let _ = pa(["build", "--native", "--target", "x86_64-unknown-linux-gnu"])?; false } catch { e => e is CliError.BadOperand { .. } }
+}
+
 test "cli_parse: --color and --no-color follow last-flag-wins before and after verb, stop at --, and validate values" {
     assert cli_usage().contains("--color") && cli_usage().contains("--no-color")
     assert cli_help_all().contains("--color") && cli_help_all().contains("--no-color")

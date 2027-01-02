@@ -4,13 +4,15 @@
 
 **A Windows development fork of [Blood](https://github.com/anomalyco/blood)**
 
-[Compiler integration](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler) · [Build the SDK](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/README.md) · [Benchmarks](#what-we-measured) · [Roadmap](#work-in-progress)
+[Native Windows builds](tools/windows-kit/NATIVE.md) · [Direct CUDA](tools/windows-kit/native-cuda/README.md) · [Benchmarks](tools/windows-kit/BENCHMARKS.md) · [Roadmap](#work-in-progress)
 
 </div>
 
-> **You are on the `gpu/nvidia-direct` branch.** It adds [`gpu.nvidia`](pkg/gpu/nvidia), which runs small INT8 networks through NVIDIA’s CUDA driver. Start with [its page](pkg/gpu/nvidia/README.md), or see [the whole project](https://github.com/RabbitCodexx/rabbitblood).
+> **Windows x64 development branch.** `blood build --native` writes standalone Windows executables for a subset of Blood programs. The [native INT8 runner](tools/windows-kit/native-cuda/README.md) calls the installed NVIDIA CUDA driver directly. It needs no CUDA Toolkit, cuBLAS or Python. The [release stream API](tools/windows-kit/cuda/README.md) can serve results on CPU while the GPU starts and checks its predictions.
 
 > **All credit for the original Blood language goes to [Anomaly](https://github.com/anomalyco) and [the Blood contributors](https://github.com/anomalyco/blood/graphs/contributors).** They created the language, self-hosting compiler, standard library, tools and original documentation. RabbitBlood is an independent fork maintained by [RabbitCodexx](https://github.com/RabbitCodexx). Blood is [MIT licensed](LICENSE), copyright © 2026 Anomaly. Visit [blood-lang.org](https://blood-lang.org) for the official project.
+
+RabbitBlood’s own changes use the same [MIT License](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md) for inherited components and the terms that stay with them.
 
 ## Why RabbitBlood exists
 
@@ -18,7 +20,8 @@ We want a Windows developer to open a Blood project, edit it, get accurate feedb
 
 ## Choose a branch
 
-- **`main`** is the public starting point. It keeps the original Blood source tree. [`dev`](https://github.com/RabbitCodexx/rabbitblood/tree/dev) preserves the snapshot used to start this branch.
+- **`windows/direct-cuda-native`** is the Windows x64 development branch based on Blood 0.0.29. See [build instructions and current limits](tools/windows-kit/NATIVE.md).
+- **`main`** is the public starting point. It keeps the original Blood source tree. [`dev`](https://github.com/RabbitCodexx/rabbitblood/tree/dev) preserves its starting snapshot.
 - **[`integration/compiler`](https://github.com/RabbitCodexx/rabbitblood/tree/integration/compiler)** combines the Windows compiler work and tested fixes for review. [`windows/native-sdk`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-sdk) retains the SDK 17 compiler history.
 - **[`windows/native-kit`](https://github.com/RabbitCodexx/rabbitblood/tree/windows/native-kit)** contains the packaging tools and examples. The [SDK guide](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/SDK.md) covers installation and usage. Building the installer from source requires a Windows toolchain.
 
@@ -32,6 +35,10 @@ We want a Windows developer to open a Blood project, edit it, get accurate feedb
 | ARM64 | A [cross-build tool](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/portable.py) produces Windows DLLs and Android shared libraries with a C header for [self-contained floating-point functions](https://github.com/RabbitCodexx/rabbitblood/blob/windows/native-kit/sources/compute.blood). |
 
 ## What we measured
+
+On an RTX 4070 SUPER, prelinking the same kernels for the local GPU reduced median time to the first 1,000-image batch from 117.74 ms to 72.07 ms on MNIST. The native and release runners matched all 200,000 integer scores across MNIST and Fashion-MNIST. These results cover two small dense classifiers. The [Windows benchmark record](tools/windows-kit/BENCHMARKS.md) separates compiler effects, driver startup, CPU performance and steady-state GPU throughput.
+
+### Earlier SDK measurements
 
 On one Windows x64 machine, the median time to see an updated document symbol after a mixed edit fell **62%**, from 279 ms in SDK 16 to 106 ms in SDK 17. The compiler now looks up methods for known receiver types before searching the wider library. Ambiguous calls still use the full resolver.
 

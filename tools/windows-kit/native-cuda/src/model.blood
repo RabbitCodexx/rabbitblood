@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT
+/// Model bounds, frame I/O and signed score output for the native CUDA runner.
+namespace rabbit.infer
+
+priv struct Model {
+    priv rows: u64
+    priv frames: u64
+    priv depth: u64
+    priv dims: [u64; 9]
+    priv shifts: [u64; 7]
+}
+
+priv fn read_all(input: u64, mut bytes: [u8]) -> bool needs { Driver } {
+    let pos = 0u64
+    while pos < bytes.len() {
+        let got = 0u32
+        if Driver.input(input, mut bytes[pos..], mut got, 0) == 0 || got == 0 || got.to_u64() > bytes.len() - pos { return false }
+        pos += got.to_u64()
+    }
+    true
+}
+
+priv fn write_all(output: u64, bytes: [u8]) -> bool needs { Driver } {
+    let pos = 0u64
+    while pos < bytes.len() {
+        let sent = 0u32
+        if Driver.output(output, bytes[pos..], mut sent, 0) == 0 || sent == 0 || sent.to_u64() > bytes.len() - pos { return false }
+        pos += sent.to_u64()
+    }
+    true
+}
+
+priv fn valid(m: Model) -> bool {
+    if m.rows == 0 || m.rows > 1048560 || m.depth == 0 || m.depth > 8 || m.frames == 0 || m.frames > 1000000 { return false }
+    let weights = 0u64
+    let channels = 0u64
+    for i in 0..m.depth {
+        let k = m.dims[i]
+        let n = m.dims[i + 1]
+        if k == 0 || k > 131071 || n == 0 || n > 1048560 || (i + 1 < m.depth && m.shifts[i] > 30) { return false }
+        weights += k * n
+        channels += n
+        if weights > 16777216 || channels > 1048560 || m.rows * weights > 536870912
+            || m.rows * n > 16777216 || m.rows * k > 16777216 { return false }
+    }
+    for i in (m.depth + 1)..9u64 { if m.dims[i] != 0 { return false } }
+    for i in (m.depth - 1)..7u64 { if m.shifts[i] != 0 { return false } }
+    true
+}
+
+priv fn pad(n: u64) -> u64 { (n + 3) / 4 * 4 }
+priv fn aligned(n: u64) -> u64 { (n + 255) / 256 * 256 }
+
+priv fn size_of_slot(m: Model, parity: u64) -> u64 {
+    let size = 0u64
+    for i in 0..(m.depth + 1) {
+        if i % 2 == parity {
+            let row = if i == m.depth { m.dims[i] * 4 } else { pad(m.dims[i]) }
+            if m.rows * row > size { size = m.rows * row }
+        }
+    }
+    aligned(size)
+}
+
+priv fn chunk(n: u64, available: u64) -> u64 { if n < available { n } else { available } }
+
+/// Each frame is chunked on word boundaries, but a row can straddle
+/// multiple chunks. Only inspect padding in the last word of each row.
+priv fn valid_input(bytes: [u8], pos: u64, k: u64) -> bool {
+    if k % 4 == 0 { return true }
+    let stride = pad(k)
+    let at = k - pos % stride
+    while at < bytes.len() {
+        for i in 0..(stride - k) { if bytes[at + i] != 0 { return false } }
+        at += stride
+    }
+    true
+}
+
+/// Packed weights are word-major and zero padded. Validate every tail
+/// and every bias with the same i32 bound as the resident CUDA bridge.
+priv fn upload_block(api: Ops, input: u64, dst: u64, size: u64, k: u64, n: u64, bias: bool, mut buf: [u8]) -> bool
+    needs { std.Unsafe, Driver }
+{
+    let pos = 0u64
+    while pos < size {
+        let len = chunk(size - pos, buf.len())
+        if !read_all(input, mut buf[0..len]) { return false }
+        if bias {
+            let limit = 2147483647i32 - k.to_i32() * 16384
+            for i in 0..(len / 4) {
+                let value = std.bytes.load_u32_le(buf, 4 * i).to_i32()
+                if value < -limit || value > limit { return false }
+            }
+        } else if k % 4 != 0 && pos + len > k / 4 * n * 4 {
+            for i in 0..len {
+                if pos + i >= k / 4 * n * 4 && i % 4 >= k % 4 && buf[i] != 0 { return false }
+            }
+        }
+        if Driver.upload(api.upload, dst + pos, buf[0..len]) != 0 { return false }
+        pos += len
+    }
+    true
+}
+
+priv fn tensor_layer(m: Model, i: u64) -> bool {
+    let n = m.dims[i + 1]
+    m.rows >= 32 && n >= 32 && m.rows * n * m.dims[i] >= 16777216
+}
+
+priv fn wants_tensor(m: Model) -> bool {
+    for i in 0..m.depth { if tensor_layer(m, i) { return true } }
+    false
+}
+
+priv fn dispatch(api: Ops, m: Model, i: u64, src: u64, dst: u64, weights: u64) -> bool needs { std.Unsafe, Driver } {
+    let k = m.dims[i]
+    let n = m.dims[i + 1]
+    let last = i + 1 == m.depth
+    let shift = if last { 0u64 } else { m.shifts[i] }
+    let values = [src, weights, weights + pad(k) * n, dst, m.rows, pad(k) / 4, n, shift, if last { 1u64 } else { 0u64 }]
+    // The nine argument slots are in a 72-byte host allocation, valid
+    // through dispatch. CUDA reads only the low four bytes for u32 fields.
+    let pointers = [0u64; 9]
+    for j in 0u64..9u64 {
+        let ptr = api.args + j * 8
+        std.ffi.MutPtr.from_raw<u64>(ptr).write(values[j])
+        pointers[j] = ptr
+    }
+    if api.mma != 0 && tensor_layer(m, i) {
+        return Driver.launch(api.launch, api.mma, ((n + 63) / 64).to_u32(), ((m.rows + 127) / 128).to_u32(), 1, 256, 1, 1, 0, 0, pointers, 0) == 0
+    }
+    Driver.launch(api.launch, api.dense, ((n + 31) / 32).to_u32(), ((m.rows + 31) / 32).to_u32(), 1, 32, 8, 1, 0, 0, pointers, 0) == 0
+}
+
+priv fn infer(api: Ops, input: u64, m: Model) -> u8 needs { std.Unsafe, Driver } {
+    let split = size_of_slot(m, 0)
+    let total = split + size_of_slot(m, 1)
+    let offsets = [0u64; 8]
+    for i in 0..m.depth {
+        offsets[i] = total
+        total += aligned((pad(m.dims[i]) + 4) * m.dims[i + 1])
+    }
+    let base = 0u64
+    if Driver.alloc(api.alloc, mut base, total) != 0 || base == 0 { return 20 }
+    defer { let _ = Driver.unary(api.free, base) }
+    let buf = [0u8; 131072]
+    for i in 0..m.depth {
+        let k = m.dims[i]
+        let n = m.dims[i + 1]
+        let size = pad(k) * n
+        let at = base + offsets[i]
+        if !upload_block(api, input, at, size, k, n, false, mut buf) { return 21 }
+        if !upload_block(api, input, at + size, n * 4, k, n, true, mut buf) { return 22 }
+    }
+    let output = Driver.handle(4294967285)
+    let in_size = m.rows * pad(m.dims[0])
+    let out_size = m.rows * m.dims[m.depth] * 4
+    for _ in 0..m.frames {
+        let pos = 0u64
+        while pos < in_size {
+            let len = chunk(in_size - pos, buf.len())
+            if !read_all(input, mut buf[0..len]) || !valid_input(buf[0..len], pos, m.dims[0])
+                || Driver.upload(api.upload, base + pos, buf[0..len]) != 0 { return 23 }
+            pos += len
+        }
+        let src = base
+        for i in 0..m.depth {
+            let dst = if i % 2 == 0 { base + split } else { base }
+            if !dispatch(api, m, i, src, dst, base + offsets[i]) { return 24 }
+            src = dst
+        }
+        pos = 0
+        while pos < out_size {
+            let len = chunk(out_size - pos, buf.len())
+            if Driver.download(api.download, mut buf[0..len], src + pos, len) != 0 { return 25 }
+            if !write_all(output, buf[0..len]) { return 26 }
+            pos += len
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, Driver } {
+        let input = Driver.handle(4294967286)
+        let header = [0u8; 80]
+        if !read_all(input, mut header) || std.bytes.load_u32_le(header, 0) != 0x314e4252 { return 2 }
+        let dims = [0u64; 9]
+        let shifts = [0u64; 7]
+        for i in 0u64..9u64 { dims[i] = std.bytes.load_u32_le(header, 16 + i * 4).to_u64() }
+        for i in 0u64..7u64 { shifts[i] = std.bytes.load_u32_le(header, 52 + i * 4).to_u64() }
+        let model = Model {
+            rows: std.bytes.load_u32_le(header, 4).to_u64(),
+            frames: std.bytes.load_u32_le(header, 8).to_u64(),
+            depth: std.bytes.load_u32_le(header, 12).to_u64(), dims, shifts,
+        }
+        if !valid(model) { return 3 }
+        run(input, model)
+    }
+}

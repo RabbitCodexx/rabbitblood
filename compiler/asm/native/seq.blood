@@ -197,7 +197,7 @@ fn NativeCode.wipe(mut c: NativeCode, b: NativeBody, place: BirPlace) fails { Na
 /// reached via 26-bit `bl` so large alignments never sit inside 19-bit
 /// conditional-branch span and `rodata` stays empty for dev objects.
 priv fn NativeCode.sentinel(mut c: NativeCode, b: NativeBody, align: u64) fails { NativeGap } {
-    if c.x86() && b.dev && align <= BUF_DATA_ALIGN { c.address(.Acc, "__blood_buf_empty"); return }
+    if c.x86() && !(c.on is .X86_64Windows) && b.dev && align <= BUF_DATA_ALIGN { c.address(.Acc, "__blood_buf_empty"); return }
     if align > 1048576 { fail NativeGap.Extent(align) }
     if !c.x86() && align > 4 {
         if c.arm64_sentinel_bytes == 0 { c.arm64_sentinel = c.label() }
@@ -337,6 +337,20 @@ fn NativeCode.str_slice(mut c: NativeCode, b: NativeBody, dst: u32, src: u32, st
             if !b.dev { fail NativeGap.Op(.StrSlice) }
             b.require_buf()?
             let borrowed = b.f.counted is .Some(o) && o.regs[dst.to_u64()].borrowed
+            if c.on is .X86_64Windows {
+                let bad = c.failure(b, .Kind(.Utf8Boundary))
+                c.boundary(.A2, bad)
+                c.boundary(.A4, bad)
+                c.subrange(1)
+                if borrowed { c.borrowed(.Fp, b.reg(dst)) }
+                else {
+                    c.reg_addr(b, .A0, dst)
+                    c.mov(.A1, .Acc)
+                    c.mov(.A2, .A3)
+                    c.win_string_copy()
+                }
+                return
+            }
             c.text_arg(b, src, .A1, 0)?
             c.reg_addr(b, .A0, dst)
             c.mov(.A3, .A4)
@@ -369,7 +383,8 @@ fn NativeCode.copy_text(mut c: NativeCode, b: NativeBody, dst: u32, inline_empty
     c.reg_addr(b, .A0, dst)
     c.mov(.A1, .Acc)
     c.mov(.A2, .A3)
-    c.helper(b.sites, .A3, "str_copy_bytes")
+    if c.on is .X86_64Windows { c.win_string_copy() }
+    else { c.helper(b.sites, .A3, "str_copy_bytes") }
     c.bind(done)
 }
 fn NativeCode.str_view(mut c: NativeCode, b: NativeBody, dst: u32, place: BirPlace, start: u32, end: u32, bounds: Bounds) fails { NativeGap } {
@@ -515,7 +530,11 @@ priv enum NativeGrow { Push, Reserve, Bytes }
 /// A grow helper returns either a pair (data, cap), or a triple with the
 /// new initialized length. Stage into scratch first: it can move the data
 /// but the address of the handle stays valid.
-priv fn NativeCode.grow_call(mut c: NativeCode, b: NativeBody, l: TypeLayout, mode: NativeGrow) {
+priv fn NativeCode.grow_call(mut c: NativeCode, b: NativeBody, ty: u32, l: TypeLayout, mode: NativeGrow) {
+    if c.on is .X86_64Windows && l.size > 0 && win_element(b.m, ty) == l.size {
+        win_grow(mut c, b.frame.saved, l.size, mode)
+        return
+    }
     let bytes = mode is .Bytes
     let reserve = !(mode is .Push)
     let at = b.frame.saved
@@ -564,7 +583,7 @@ fn NativeCode.buf_push(mut c: NativeCode, b: NativeBody, p: BirPlace, elem: u32)
     let room = c.label()
     c.cmp(.A2, .A3)
     c.branch(.Lo, room)
-    c.grow_call(b, l, .Push)
+    c.grow_call(b, ty, l, .Push)
     c.bind(room)
     if l.size != 0 {
         c.ld(.A0, .Ptr, 0)
@@ -646,7 +665,7 @@ fn NativeCode.buf_grow(mut c: NativeCode, b: NativeBody, p: BirPlace, used: u32,
     c.cmp(.A5, .Tmp)
     c.take_if(.Lo, .A5, .Tmp)
     c.bind(ready)
-    c.grow_call(b, l, if bytes { .Bytes } else { .Reserve })
+    c.grow_call(b, ty, l, if bytes { .Bytes } else { .Reserve })
     c.bind(done)
 }
 

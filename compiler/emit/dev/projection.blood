@@ -68,13 +68,17 @@ priv fn dev_closure_labels_with(prog: blood.query.ClosedBundle, layer1: Option<L
     let blames = emit_entry_blames(prog, labels)?
     let check = DevClosure { owner: Map.with_capacity(prog.units.len()) }
     let label_vals = labels.values_view()
+    let pe = compiler.target_from_triple(prog.target) is .Some(.X86_64Windows)
     for i in 0..prog.units.len() {
         let u = prog.units[i]
         let id = u.id
         check.owner.insert(id, blames[i].text.clone())
         if !roots.contains(id) && labels.index_of_opt(id) is .Some(li) && (label_vals[li].starts_with("std.") || label_vals[li].starts_with("priv.std_")) {
             match layer1 {
-                .None => { let _ = check.optimized.insert(id) }
+                .None => if pe {
+                    // There is no prelinked standard library in the PE path.
+                    let _ = check.std_missed.insert(id)
+                } else { let _ = check.optimized.insert(id) }
                 .Some(l1) => {
                     let sym = emit_unit_syms(id, labels)?.fn_sym
                     let raw = compiler.sym_ident(compiler.unit_sym_text(sym))
@@ -428,7 +432,8 @@ priv fn dev_lower_input(move raw_uin: compiler.UnitInput, owner: str, process: b
 
 priv fn dev_lower_input_with(move raw_uin: compiler.UnitInput, owner: str, process: bool, verify: DevVerify, mut pool: GluePool, mut seen: Set<str>, leaf_owners: Vec<str> = []) -> Result<(compiler.ObjImage, u8, Vec<str>), DevGap> fails { EmitFault } {
     let target = compiler.target_from_triple(raw_uin.target)
-    if !(target is .Some(.Aarch64MacOs) && raw_uin.rt_mode is .Program || target is .Some(.X86_64Linux) && raw_uin.rt_mode is .Resident) || !(compiler.unit_locate_mode(raw_uin) is .Off) {
+    let x64 = target is .Some(.X86_64Linux) || target is .Some(.X86_64Windows)
+    if !(target is .Some(.Aarch64MacOs) && raw_uin.rt_mode is .Program || x64 && raw_uin.rt_mode is .Resident) || !(compiler.unit_locate_mode(raw_uin) is .Off) {
         return .Err(DevGap { reason: "incompatible development target" })
     }
     if raw_uin.function.counted is .None { fail EmitFault.BodyGap { item: owner.clone(), reason: "missing solved ownership" } }
@@ -1111,16 +1116,19 @@ priv fn dev_try_standalone_prepared(prep: DevPreparedSelection, selection: DevSe
     let ctx = emit_direct_worker_ctx_take(mut inp.table)?
     let lower = std.rt.monotonic_ns()
     let (units, _) = dev_partition_core(prep.checked, ctx, mut inp, selection.sources, .None, false)?
+    if compiler.target_from_triple(prep.prog.target) is .Some(.X86_64Windows) { pe_reachable(prep.prog, mut units) }
     let native = std.rt.monotonic_ns()
     let extra = "workers=${units.workers} std=${units.std_units} companion=${units.companion_units} gaps=${dev_gaps(units)}"
     if units.objects.len() == 0 { fail blood.dev.Fallback { reason: "no direct functions: $extra" } }
     let consts = match x64_standalone_check(prep.prog, inp, units, prep.checked.simple_main) {
         .Ok(blobs) => blobs
-        .Err(why) => return .Declined { reason: "standalone x64: $why", reused: .Some((ctx, inp, units, lower, native)) }
+        .Err(why) => { return .Declined { reason: "standalone x64: $why", reused: .Some((ctx, inp, units, lower, native)) } }
     }
     // Standalone builds emit no provider `.so` and stage `.unit`/`.const` blobs under `inp.objs_dir`
     // so they never write into a shared provider cache or tie receipts to `host_cache`.
-    let root = blood.dev_x64.cache_root("${inp.objs_dir}/$DEV_X64_LEAF/$DEV_X64_PROVIDER_LEAF")?
+    let root = if compiler.target_from_triple(prep.prog.target) is .Some(.X86_64Windows) {
+        inp.objs_dir.clone()
+    } else { blood.dev_x64.cache_root("${inp.objs_dir}/$DEV_X64_LEAF/$DEV_X64_PROVIDER_LEAF")? }
     let sdir = base_dir.clone()
     let direct = dev_bind_symbols(mut sdir, units.direct, units.inlined_deps)
     if direct.items_view().len != units.objects.len() { fail EmitFault.BodyGap { item: "dev", reason: "missing direct member" } }

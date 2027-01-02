@@ -1,0 +1,121 @@
+/// Cross-host structural tests for the Windows x64 closed-image writer.
+namespace blood.dev_x64;
+
+priv fn pe_test_unit() -> blood.dev.DevUnit {
+    blood.dev.DevUnit {
+        entry: elf_test_entry(0),
+        code: [0x55u8, 0x48, 0x89, 0xe5, 0xb8, 42, 0, 0, 0, 0x5d, 0xc3],
+    }
+}
+
+test "PE32+ console headers are deterministic, aligned, non-WX and relocatable" {
+    let a = standalone_pe_with_consts([pe_test_unit()], [], 0)?
+    let b = standalone_pe_with_consts([pe_test_unit()], [], 0)?
+    assert a == b
+    let raw = a.view_of()
+    assert std.bytes.load_u16_le(raw, 0) == 0x5a4d
+    let nt = std.bytes.load_u32_le(raw, 0x3c).to_u64()
+    assert std.bytes.load_u32_le(raw, nt) == 0x4550
+    assert std.bytes.load_u16_le(raw, nt + 4) == 0x8664
+    assert std.bytes.load_u16_le(raw, nt + 6) == 5
+    assert std.bytes.load_u32_le(raw, nt + 8) == 0
+    let opt = nt + 24
+    assert std.bytes.load_u16_le(raw, opt) == 0x20b
+    assert std.bytes.load_u16_le(raw, opt + 68) == 3
+    assert (std.bytes.load_u16_le(raw, opt + 70) & 0x160) == 0x160
+    let entry = std.bytes.load_u32_le(raw, opt + 16)
+    let next = std.bytes.load_u32_le(raw, opt + 60).to_u64()
+    let rva = 0u32
+    for i in 0u64..5u64 {
+        let s = opt + 240 + 40 * i
+        let addr = std.bytes.load_u32_le(raw, s + 12)
+        let size = std.bytes.load_u32_le(raw, s + 16).to_u64()
+        let ptr = std.bytes.load_u32_le(raw, s + 20).to_u64()
+        let flags = std.bytes.load_u32_le(raw, s + 36)
+        assert ptr == next && ptr % 512 == 0 && size % 512 == 0 && size > 0
+        assert addr > rva && addr % 4096 == 0
+        assert (flags & 0x80000000) == 0
+        assert ((flags & 0x20000000) != 0) == (addr == entry)
+        next += size
+        rva = addr
+    }
+    assert next == raw.len()
+    assert std.bytes.load_u32_le(raw, opt + 112 + 8 * 3 + 4) == 24
+    assert std.bytes.load_u32_le(raw, opt + 112 + 8 * 5 + 4) == 12
+}
+
+test "PE base relocations cover absolute data, constants and GOT slots only" {
+    let u = pe_test_unit()
+    u.rodata = [0u8, 0, 0, 0, 0, 0, 0, 0]
+    u.relocs = [
+        blood.dev.Reloc { at: 0, segment: .Rodata, kind: .Abs64, target: .Function(u.entry) },
+        blood.dev.Reloc { at: 5, kind: .Slot32, target: .Function(u.entry), addend: -4 },
+    ]
+    let c = StandaloneConst { name: "ptr", align: 8, bytes: u.rodata.clone(), relocs: [StandaloneConstReloc { at: 0, target: .Function(u.entry) }] }
+    let image = standalone_pe_with_consts([u], [c], 0)?
+    let raw = image.view_of()
+    let off = std.bytes.load_u32_le(raw, 0x98 + 240 + 40 * 4 + 20).to_u64()
+    assert std.bytes.load_u32_le(raw, off) == 4096
+    assert std.bytes.load_u32_le(raw, off + 4) == 16
+    assert std.bytes.load_u16_le(raw, off + 8) == 0xa000
+    assert std.bytes.load_u16_le(raw, off + 10) == 0xa008
+    assert std.bytes.load_u16_le(raw, off + 12) == 0xa010
+    assert std.bytes.load_u16_le(raw, off + 14) == 0
+}
+
+test "PE excludes leaf closures from unwind ranges and rejects malformed targets" {
+    let u = pe_test_unit()
+    let end = u.code.len()
+    u.code.push_bytes(b"\xf3\x0f\x1e\xfa\xc3")
+    u.relocs = [blood.dev.Reloc { at: 5, kind: .Rel32, target: .Local { segment: .Code, offset: end }, addend: -4 }]
+    let image = standalone_pe_with_consts([u.clone()], [], 0)?
+    let raw = image.view_of()
+    let pdata = std.bytes.load_u32_le(raw, 0x98 + 240 + 40 * 3 + 20).to_u64()
+    let begin = std.bytes.load_u32_le(raw, pdata + 12)
+    assert std.bytes.load_u32_le(raw, pdata + 16) == begin + end.to_u32()
+    u.code[end] = 0x90
+    assert (try standalone_pe_with_consts([u.clone()], [], 0)) is .Err
+    u.relocs[0].target = .Local { segment: .Code, offset: u.code.len() }
+    assert (try standalone_pe_with_consts([u], [], 0)) is .Err
+}
+
+test "PE declines bad frames, foreign imports, writable data and overlapping fixups" {
+    let u = pe_test_unit()
+    assert (try standalone_pe_with_consts([u.clone()], [], 1)) is .Err
+    u.code[0] = 0xc3
+    assert (try standalone_pe_with_consts([u.clone()], [], 0)) is .Err
+    u.code[0] = 0x55
+    u.data = [1u8]
+    assert (try standalone_pe_with_consts([u.clone()], [], 0)) is .Err
+    u.data = []
+    u.relocs = [blood.dev.Reloc { at: 5, kind: .Call32, target: .Import { provider: .System, name: "write" }, addend: -4 }]
+    assert (try standalone_pe_with_consts([u.clone()], [], 0)) is .Err
+    let r = blood.dev.Reloc { at: 5, kind: .Rel32, target: .Function(u.entry), addend: -4 }
+    u.relocs = [r.clone(), r]
+    assert (try standalone_pe_with_consts([u], [], 0)) is .Err
+}
+
+test "PE imports and thread storage are requested explicitly and never leak into ELF" {
+    let u = pe_test_unit()
+    u.relocs = [blood.dev.Reloc { at: 5, kind: .Slot32, target: .Import { provider: .Runtime, name: compiler.PE_TLS_INDEX }, addend: -4 }]
+    let img = standalone_pe_with_consts([u.clone()], [], 0)?
+    let bytes = img.view_of()
+    assert std.bytes.load_u16_le(bytes, 0x86) == 6
+    let tls = std.bytes.load_u32_le(bytes, 0x98 + 112 + 8 * 9)
+    let off = 0x98u64 + 240 + 3 * 40
+    assert std.bytes.load_u32_le(bytes, off + 12) == tls
+    assert std.bytes.load_u32_le(bytes, off + 36) == 0xc0000040
+    let ptr = std.bytes.load_u32_le(bytes, off + 20).to_u64()
+    let start = std.bytes.load_u64_le(bytes, ptr)
+    assert std.bytes.load_u64_le(bytes, ptr + 8) == start + std.rt.TLS_BYTES
+    assert std.bytes.load_u64_le(bytes, ptr + 16) == STANDALONE_BASE_VADDR + tls.to_u64() + PE_TLS_INDEX_OFFSET
+    assert std.bytes.load_u32_le(bytes, 0x98 + 112 + 8 * 5 + 4) == 16
+    assert (try standalone_elf_with_consts([u.clone()], [], 0)) is .Err
+    u.relocs[0].target = .Import { provider: .System, name: "WriteFile" }
+    let pe = standalone_pe_with_consts([u.clone()], [], 0)?
+    assert std.bytes.load_u32_le(pe.view_of(), 0x98 + 112 + 8 * 9) == 0
+    assert std.bytes.load_u32_le(pe.view_of(), 0x98 + 112 + 8 * 12 + 4) == 24
+    assert (try standalone_elf_with_consts([u.clone()], [], 0)) is .Err
+    u.relocs[0].kind = .Call32
+    assert (try standalone_pe_with_consts([u], [], 0)) is .Err
+}

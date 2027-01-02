@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+/// Adapters for synchronous, stack-backed closures on Windows x64.
+/// The private ABI passes a pointer to an array of captured addresses
+/// after the explicit parameters. Preserve all written arguments and the
+/// return convention. Spills need their own frame and unwind record.
+namespace compiler
+
+priv struct WinAdapter {
+    priv target: str
+    priv env: NativeLoc
+    priv incoming: u64
+    priv frame: u64
+    /// Zero width forwards a reference. Other entries load a scalar.
+    priv fields: Vec<(NativeLoc, u64)>
+}
+
+priv fn win_init_fn(mut c: NativeCode, b: NativeBody, dst: u32, code: u32, move name: str) fails { NativeGap } {
+    let row = fn_row(c.memo.functions, code) ?? fail NativeGap.Call(.MissingCallee)
+    let callee = b.m.functions[row].function
+    let (params, ret) = match b.m.types[b.ty(dst).to_u64()] {
+        .Fn { params, ret } | .Closure { params, ret, .. } => (params.clone(), ret)
+        _ => fail NativeGap.Call(.NotAClosure)
+    }
+    let actual = callee_abi(b.m, mut c.memo, code, callee)
+    let stored = for_fn_type(b.m, mut c.memo, params, ret)
+    let count = params.len()
+    if actual.caller_site || stored.caller_site || callee.export_name is .Some || actual.ret != stored.ret
+        || actual.params.len() < count || stored.params.len() != count {
+        fail NativeGap.Call(.MissingClosureAdapter)
+    }
+    for i in 0..count {
+        if actual.params[i] != stored.params[i] { fail NativeGap.Call(.MissingClosureAdapter) }
+    }
+    if actual.params.len() == count { c.address(.Acc, move name); return }
+    let env = b.frame.env.get_view(dst) ?? fail NativeGap.Call(.MissingClosureAdapter)
+    if env.packet || env.fields.len() != actual.params.len() - count { fail NativeGap.Call(.MissingClosureAdapter) }
+    let sig = c.signature(b.m, stored, [p.ty for p in params], ret, .Closure)?
+    let source = sig.env ?? fail NativeGap.Call(.MissingClosureAdapter)
+    let body = c.fn_sig(b.m, callee)?
+    let incoming = match source {
+        .Stack(at) => at
+        .Gp => sig.stack
+        .Fp => fail NativeGap.Call(.MissingClosureAdapter)
+    }
+    // Keep the adapter and offsets bounded. The normal prologue probes
+    // the stack before the first spill, preserving argument registers.
+    if sig.overflow || body.overflow || body.stack > 65536 || incoming > body.stack || env.fields.len() > 8192 {
+        fail NativeGap.Call(.MissingClosureAdapter)
+    }
+    let fields = Vec.new<(NativeLoc, u64)>()
+    for i in 0..env.fields.len() {
+        let field = env.fields[i]
+        let arg = body.args[count + i]
+        if !field.ptr || field.off != (i * 8).to_i32() || arg.lanes.len() != 1 || field.ty != arg.ty {
+            fail NativeGap.Call(.MissingClosureAdapter)
+        }
+        let width = match actual.params[count + i] {
+            .Scalar => {
+                let n = arg.shape.size
+                if n != 1 && n != 2 && n != 4 && n != 8 { fail NativeGap.Call(.MissingClosureAdapter) }
+                n
+            }
+            .RefPtr if arg.indirect => 0u64
+            _ => fail NativeGap.Call(.MissingClosureAdapter)
+        }
+        fields.push((arg.lanes[0], width))
+    }
+    lea_sym(mut c.x, .Rax, "x64adapter${c.win_adapters.len()}")
+    c.win_adapters.push(WinAdapter { target: move name, env: source, incoming, frame: native_align(body.stack, 16), fields })
+}
+
+priv fn win_emit_adapters(mut c: NativeCode) {
+    for i in 0..c.win_adapters.len() {
+        let a = c.win_adapters[i]
+        c.pool_entries.push(ObjSymDef { name: "x64adapter$i", kind: .Local, section: .Text, at: c.x.bytes.len() })
+        if a.frame == 0 { c.x.bytes.push_bytes(b"\xf3\x0f\x1e\xfa") } // ENDBR64
+        else {
+            prologue_sysv(mut c.x, a.frame)
+            for j in 0..(a.incoming / 8) {
+                let off = (8 * j).to_i32()
+                mov_r_mem(mut c.x, .Rax, mem_operand(.Rbp, 16 + off))
+                mov_mem_r(mut c.x, mem_operand(.Rsp, off), .Rax)
+            }
+        }
+        if a.env is .Gp(r) { mov_rr(mut c.x, .R11, x64_arg_gpr(r)) }
+        else if a.env is .Stack(off) {
+            if a.frame != 0 { mov_r_mem(mut c.x, .R11, mem_operand(.Rbp, 16 + off.to_i32())) }
+            else { mov_r_mem(mut c.x, .R11, mem_operand(.Rsp, 8 + off.to_i32())) }
+        }
+        for j in 0..a.fields.len() {
+            let (lane, width) = a.fields[j]
+            mov_r_mem(mut c.x, .Rax, mem_operand(.R11, (8 * j).to_i32()))
+            if width != 0 { x64_load_sized(mut c.x, .Rax, .Rax, 0, width) }
+            match lane {
+                .Gp(r) => mov_rr(mut c.x, x64_arg_gpr(r), .Rax)
+                .Fp(r) => x64_movq_xmm(mut c.x, x64_arg_xmm(r), .Rax)
+                .Stack(off) => mov_mem_r(mut c.x, mem_operand(.Rsp, off.to_i32()), .Rax)
+            }
+        }
+        if a.frame == 0 {
+            c.x.bytes.push(0xe9)
+            put_sym32(mut c.x, a.target.clone(), .Plt32, -4)
+        } else {
+            call_sym(mut c.x, a.target.clone())
+            epilogue_sysv(mut c.x, true)
+        }
+    }
+}

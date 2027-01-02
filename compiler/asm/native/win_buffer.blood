@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT
+/// Scalar and string buffers use the process heap. A positive capacity owns
+/// the allocation. Static data stays immutable until the first write.
+namespace compiler
+
+priv fn win_element(m: BirModule, ty: u32) -> u64 {
+    match m.types[ty.to_u64()] {
+        .Bool => 1
+        .Scalar { scalar } if bit_width(scalar) <= 64 => bit_width(scalar) / 8
+        .Str => 24
+        _ => 0
+    }
+}
+
+/// A0 is the requested capacity. Return Acc = fresh zeroed bytes, A2 =
+/// actual capacity. For elements up to 24 bytes the cap check bounds both the
+/// multiplication and the trailing guard. Use the runtime's size classes.
+priv fn win_allocate(mut c: NativeCode, size: u64, rounded: bool) {
+    let failed = c.edge(.Kind(.ArenaOutOfMemory))
+    c.imm(.Tmp, std.rt.BUF_CAP_LIMIT)
+    c.cmp(.A0, .Tmp)
+    c.branch(.Hs, failed)
+    if rounded {
+        let found = c.label()
+        let ready = c.label()
+        for i in 0..std.rt.BUF_CACHE_CLASSES {
+            c.imm(.Tmp, (std.rt.alloc_size(i) - std.rt.BUF_GUARD_BYTES) / size)
+            c.cmp(.A0, .Tmp)
+            c.branch(.Ls, found)
+        }
+        c.jump(ready)
+        c.bind(found)
+        c.mov(.A0, .Tmp)
+        c.bind(ready)
+    }
+    c.reserve(16)
+    c.st(.Sp, 0, .A0)
+    c.win_api("GetProcessHeap")
+    c.mov(.A0, .Acc)
+    c.imm(.A1, 8)
+    c.ld(.A2, .Sp, 0)
+    c.scale(.A2, size)
+    c.addr(.A2, .A2, std.rt.BUF_GUARD_BYTES.to_i32())
+    c.win_api("HeapAlloc")
+    c.ld(.A2, .Sp, 0)
+    c.release(16)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, failed)
+}
+
+/// Free the block described by A0. A borrowed, static or empty handle
+/// never owns storage. String ownership also uses a signed capacity.
+priv fn win_free(mut c: NativeCode) {
+    let done = c.label()
+    c.ld(.Tmp, .A0, 16)
+    c.zero_flags(.Tmp)
+    c.branch(.Le, done)
+    c.reserve(16)
+    c.ld(.Tmp, .A0, 0)
+    c.st(.Sp, 0, .Tmp)
+    c.win_api("GetProcessHeap")
+    c.mov(.A0, .Acc)
+    c.imm(.A1, 0)
+    c.ld(.A2, .Sp, 0)
+    c.release(16)
+    c.win_api("HeapFree")
+    c.bind(done)
+}
+
+/// Visit exactly the initialized string headers. Only the native string
+/// case has stride 24. Keep the descriptor and loop state across heap calls.
+priv fn win_strings(mut c: NativeCode, verb: str) {
+    let again = c.label()
+    let done = c.label()
+    c.ld(.A1, .A0, 8)
+    c.zero_flags(.A1)
+    c.branch(.Eq, done)
+    c.reserve(32)
+    c.st(.Sp, 0, .A0)
+    c.ld(.A0, .A0, 0)
+    c.bind(again)
+    c.st(.Sp, 8, .A0)
+    c.st(.Sp, 16, .A1)
+    c.win_string(verb)
+    c.ld(.A0, .Sp, 8)
+    c.ld(.A1, .Sp, 16)
+    c.addr(.A0, .A0, 24)
+    c.addr(.A1, .A1, -1)
+    c.zero_flags(.A1)
+    c.branch(.Ne, again)
+    c.ld(.A0, .Sp, 0)
+    c.release(32)
+    c.bind(done)
+}
+
+/// Copy only initialized elements. The original handle still owns
+/// its storage. A retained static value needs no copy until a write.
+priv fn win_buffer(mut c: NativeCode, size: u64, verb: str) {
+    let done = c.label()
+    if verb == "drop" {
+        if size == 24 {
+            c.ld(.Tmp, .A0, 16)
+            c.zero_flags(.Tmp)
+            c.branch(.Eq, done)
+            win_strings(mut c, "drop")
+        }
+        win_free(mut c)
+        c.bind(done)
+        return
+    }
+    let clone = c.label()
+    if verb == "retain" {
+        c.ld(.Tmp, .A0, 16)
+        c.zero_flags(.Tmp)
+        c.branch(.Eq, done)
+        c.ld(.A1, .A0, 8)
+    } else {
+        // A static pop or truncation detaches only the surviving prefix.
+        c.st(.A0, 8, .A1)
+    }
+    c.zero_flags(.A1)
+    c.branch(.Ne, clone)
+    c.zero(.A0, 0, 24)
+    c.jump(done)
+    c.bind(clone)
+    c.reserve(16)
+    c.st(.Sp, 0, .A0)
+    c.mov(.A0, .A1)
+    win_allocate(mut c, size, true)
+    c.ld(.Ptr, .Sp, 0)
+    c.release(16)
+    c.ld(.A1, .Ptr, 0)
+    c.ld(.A3, .Ptr, 8)
+    c.st(.Ptr, 0, .Acc)
+    c.st(.Ptr, 16, .A2)
+    c.mov(.A0, .Acc)
+    c.scale(.A3, size)
+    c.win_copy()
+    if size == 24 { c.mov(.A0, .Ptr); win_strings(mut c, "retain") }
+    c.bind(done)
+}
+
+/// The old descriptor remains valid until after the allocation and copy.
+/// Bytes copy the explicit used prefix and expose the requested length.
+/// Item reserves keep the entire old length. Push grows geometrically.
+priv fn win_grow(mut c: NativeCode, at: i32, size: u64, mode: NativeGrow) {
+    if mode is .Push {
+        let more = c.label()
+        let enough = c.label()
+        c.imm(.Tmp, std.rt.BUF_CAP_LIMIT - 1)
+        c.cmp(.A2, .Tmp)
+        let failed = c.edge(.Kind(.ArenaOutOfMemory))
+        c.branch(.Hs, failed)
+        c.imm(.A0, 4)
+        c.bind(more)
+        c.cmp(.A0, .A2)
+        c.branch(.Hi, enough)
+        c.add(.A0, .A0)
+        c.jump(more)
+        c.bind(enough)
+        c.cmp(.A0, .Tmp)
+        c.take_if(.Hi, .A0, .Tmp)
+    } else { c.mov(.A0, .A5) }
+    if mode is .Bytes { c.st(.Fp, at + 24, .A4) }
+    win_allocate(mut c, size, true)
+    c.st(.Fp, at + 8, .Acc)
+    c.st(.Fp, at + 16, .A2)
+    c.ld(.Ptr, .Fp, at)
+    c.mov(.A0, .Acc)
+    c.ld(.A1, .Ptr, 0)
+    if mode is .Bytes { c.ld(.A3, .Fp, at + 24) }
+    else { c.ld(.A3, .Ptr, 8); c.scale(.A3, size) }
+    c.win_copy()
+    c.ld(.A0, .Fp, at)
+    win_free(mut c)
+    c.ld(.Ptr, .Fp, at)
+    c.ld(.Acc, .Fp, at + 8)
+    c.st(.Ptr, 0, .Acc)
+    if mode is .Bytes { c.ld(.Acc, .Fp, at + 32); c.st(.Ptr, 8, .Acc) }
+    c.ld(.Acc, .Fp, at + 16)
+    c.st(.Ptr, 16, .Acc)
+}
+
+/// A forward copy is safe unless the destination begins inside the
+/// source. In that case copy the tail first, leaving DF clear throughout.
+priv fn win_move_bytes(mut c: NativeCode) {
+    let forward = c.label()
+    let back = c.label()
+    let done = c.label()
+    c.mov(.Acc, .A0)
+    c.mov(.A3, .A2)
+    c.mov(.Tmp, .A0)
+    c.sub(.Tmp, .A1)
+    c.branch(.Eq, done)
+    c.cmp(.Tmp, .A2)
+    c.branch(.Hs, forward)
+    c.add(.A0, .A2)
+    c.add(.A1, .A2)
+    c.bind(back)
+    c.addr(.A1, .A1, -1)
+    c.addr(.A0, .A0, -1)
+    c.read(.Tmp, .A1, 0, 1)
+    c.write(.A0, 0, .Tmp, 1)
+    c.addr(.A3, .A3, -1)
+    c.zero_flags(.A3)
+    c.branch(.Ne, back)
+    c.jump(done)
+    c.bind(forward)
+    c.win_copy()
+    c.bind(done)
+}
+
+/// Join two strings or append a slice. Keep both inputs live until every
+/// byte is copied. Inline strings can point inside the overwritten header.
+priv fn win_join(mut c: NativeCode, append: bool) {
+    let large = c.label()
+    let copy = c.label()
+    let done = c.label()
+    let failed = c.edge(.Kind(.ArenaOutOfMemory))
+    c.reserve(80)
+    c.st(.Sp, 0, .A0)
+    if append {
+        c.st(.Sp, 24, .A2)
+        c.st(.Sp, 32, .A3)
+    } else {
+        c.mov(.Ptr, .A2)
+        c.parts(true)
+        c.pair(.Sp, 24)
+    }
+    c.mov(.Ptr, .A1)
+    c.parts(true)
+    c.pair(.Sp, 8)
+    c.ld(.A2, .Sp, 32)
+    if append { c.zero_flags(.A2); c.branch(.Eq, done) }
+    c.add(.A3, .A2)
+    c.branch(.Carry, failed)
+    c.st(.Sp, 40, .A3)
+    if append {
+        // A positive capacity describes a unique heap string. Preserve
+        // its allocation even when the right hand side aliases the left.
+        let fresh = c.label()
+        c.ld(.Tmp, .A0, 16)
+        c.zero_flags(.Tmp)
+        c.branch(.Le, fresh)
+        c.cmp(.A3, .Tmp)
+        c.branch(.Hi, fresh)
+        c.ld(.A0, .Sp, 8)
+        c.ld(.Tmp, .Sp, 16)
+        c.add(.A0, .Tmp)
+        c.ld(.A1, .Sp, 24)
+        win_move_bytes(mut c)
+        c.ld(.A0, .Sp, 0)
+        c.ld(.A3, .Sp, 40)
+        c.st(.A0, 8, .A3)
+        c.jump(done)
+        c.bind(fresh)
+    }
+    c.imm(.Tmp, SSO_MAX_LEN)
+    c.cmp(.A3, .Tmp)
+    c.branch(.Hi, large)
+    c.zero(.Sp, 48, 24)
+    c.addr(.A0, .Sp, 48)
+    c.zero_flags(.A3)
+    c.branch(.Eq, copy)
+    c.addr(.Tmp, .A3, SSO_TAG_BASE.to_i32())
+    c.write(.Sp, 71, .Tmp, 1)
+    c.jump(copy)
+    c.bind(large)
+    c.mov(.A0, .A3)
+    if append {
+        let exact = c.label()
+        c.ld(.A1, .Sp, 16)
+        c.imm(.Tmp, std.rt.BUF_CAP_LIMIT / 2)
+        c.cmp(.A1, .Tmp)
+        c.branch(.Hs, exact)
+        c.add(.A1, .A1)
+        c.cmp(.A0, .A1)
+        c.take_if(.Lo, .A0, .A1)
+        c.bind(exact)
+    }
+    win_allocate(mut c, 1, false)
+    c.ld(.A3, .Sp, 40)
+    c.pair(.Sp, 48)
+    c.st(.Sp, 64, .A2)
+    c.mov(.A0, .Acc)
+    c.bind(copy)
+    c.ld(.A1, .Sp, 8)
+    c.ld(.A3, .Sp, 16)
+    c.win_copy()
+    c.ld(.A1, .Sp, 24)
+    c.ld(.A3, .Sp, 32)
+    c.win_copy()
+    if append { c.ld(.A0, .Sp, 0); win_free(mut c) }
+    c.ld(.A0, .Sp, 0)
+    c.copy_bytes(.A0, 0, .Sp, 48, 24)
+    c.bind(done)
+    c.release(80)
+}

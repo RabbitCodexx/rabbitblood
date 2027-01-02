@@ -49,6 +49,13 @@ static const char sm89[] = {
 #embed <sm89.ptx>
     , 0
 };
+#ifdef RB_CUDA_LOCAL
+// Written by src/prelink.blood into a build directory. Never read a GPU
+// program from the application's working directory or a shared user cache.
+static _Alignas(16) const unsigned char local_image[] = {
+#embed <rabbit-local.cubin>
+};
+#endif
 #define RB_NVIDIA_STANDALONE
 // Do not resolve any of these against the legacy multi-backend package.
 #define rb_nvidia_prime rb_cuda_prime
