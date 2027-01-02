@@ -720,6 +720,17 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
             collect_unit_c_decls_isa(m, target, input.simd_isa, target_has_dotprod(target, input.target_attrs), input.target_attrs, eff_unwind, parts.ops, mut e.memo, input.monotonic_contracts)?
         }
     } else { base_unit_c_decls_for(target) }
+    // These runtime hooks can also enter via an extern service. They use
+    // the same import cells as the corresponding RT_SIGS declarations.
+    if input.rt_mode is .Shared && target is .X86_64Windows {
+        for i in 0..c_decls.len() {
+            if c_decls[i].key == "@blood_rt_run_job" || c_decls[i].key == "@__blood_rt_thread_init" {
+                let tail = c_decls[i].text.strip_prefix("declare ") ?? continue
+                let decl = "declare dllimport $tail"
+                c_decls[i].text = move decl
+            }
+        }
+    }
     // Every trap a `signal_safe` body or entry raises is [[SIGNAL_TRAP_IR]].
     if input.function.signal_safe { c_decls.push(c_decl("llvm.trap", DECL_TRAP)); sort_and_dedup(mut c_decls)? }
     push_unit_callee_decl_rows(mut c_decls, m, mut e.memo, parts.refs.callees, input.function.def, parts.leaf_defs)?

@@ -43,13 +43,21 @@ Expect `ok` and exit code 0. The [probe](values/main.blood) checks floating-poin
 | --- | --- |
 | [Build selection](../../compiler/drive/build/image.blood) | Check the host, target and build options before selecting a native image. |
 | [Reachability](../../compiler/emit/dev/x64.blood) | Follow code and address references from the entry function. Reject unresolved imports or missing runtime definitions. |
-| [ABI](../../compiler/asm/native/abi.blood) and [Windows adapters](../../compiler/asm/native/win64.blood) | Lower verified functions, probe stack growth and translate supported integer and pointer calls to Win64. |
-| [Closures](../../compiler/asm/native/win_closure.blood) | Validate parameters and results. Pass stack captures in registers or through a separate frame for spilled arguments. |
-| [Storage](../../compiler/asm/native/win_buffer.blood) and [record fields](../../compiler/asm/native/win_fields.blood) | Handle strings, supported buffers and flat owning fields. Use the process heap and copy initialized data only. |
+| [ABI](../../compiler/asm/native/abi.blood) and [Windows adapters](../../compiler/asm/native/windows/abi.blood) | Lower verified functions, probe stack growth and translate supported integer and pointer calls to Win64. |
+| [Closures](../../compiler/asm/native/windows/closure.blood) | Validate parameters and results. Pass stack captures in registers or through a separate frame for spilled arguments. |
+| [Storage](../../compiler/asm/native/windows/buffer.blood) and [record fields](../../compiler/asm/native/windows/fields.blood) | Handle strings, supported buffers and flat owning fields. Use the process heap and copy initialized data only. |
 | [Constant arrays](../../compiler/asm/native/place.blood) | Pool long byte literals only when the immediately preceding constant definitions prove every byte. Keep the result writable. |
 | [Image writer](../../compiler/dev_x64/pe.blood) | Emit deterministic PE32+ console executables, import slots, thread storage when required, ASLR relocations and x64 unwind tables. Keep writable memory separate from executable code. |
 | [Device linker](src/prelink.blood) and [runner](native-cuda/src) | Use the installed NVIDIA driver to prepare and execute signed INT8 networks without an SDK or a C bridge. |
 | [Adaptive inference](cuda/src/stream.blood) | Serve CPU results during startup and validate scores and timing before switching to a GPU in release builds. |
+
+## Build and release integration
+
+The [build driver](../../compiler/drive/session/execute.blood) validates Windows output and header names before product reuse or compilation. Use ordinary filenames. A device name such as `NUL.exe` remains reserved with an extension. The [linker](../../compiler/drive_core/link_policy.blood) uses extended Windows paths for unambiguous long ThinLTO cache directories. If conversion would change the directory name it omits the optional cache.
+
+When `--emit-header` publishes a library and C header together, the [publisher](../../compiler/drive_core/toolchain/link_publish.blood) checks both existing files for the Windows read-only attribute. If Windows denies creation of a hard link for the backup, it checks that the library is writable before renaming it aside. A late header failure triggers restoration of the previous library. With that fallback, readers can briefly see a missing file. Check the build exit code before loading the DLL.
+
+To build a Windows DLL, see the [release kit](README.md#load-a-plugin). The [runtime interface](../../compiler/llvm/runtime/windows_plugin.blood) supplies host addresses to a hot-reload plugin. DLL builds still use LLVM. The strict executable path above has no DLL link step.
 
 ## Limits and verification
 

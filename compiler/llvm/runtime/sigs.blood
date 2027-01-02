@@ -660,8 +660,10 @@ pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
 /// marks host-owned symbols undefined-dynamic-lookup; open-source `ld64` and `ld64.lld` reject
 /// `TLVP_LOAD` / `TLV` relocations against dynamic-lookup symbols, whereas calls to exported
 /// accessor functions defined in the `HostExport` runtime link cleanly on every Mach-O linker.
+/// On Windows x64 the host table stores accessors because raw TLS addresses
+/// belong to the thread that retrieved them.
 pub fn rt_tls_uses_accessor(mode: RtMode, target: LlvmTarget) -> bool {
-    mode is .Shared && target_is_darwin(target)
+    mode is .Shared && (target_is_darwin(target) || target is .X86_64Windows)
 }
 
 /// The exported host-runtime TLS accessor symbol for a runtime thread-local global `sym`
@@ -673,8 +675,8 @@ pub fn rt_tls_accessor_sym(sym: str) -> str {
 }
 
 /// The LLVM IR declaration of `sym`'s host-runtime TLS accessor function.
-pub fn rt_tls_accessor_decl(sym: str) -> str {
-    "declare ptr ${rt_tls_accessor_sym(sym)}() nounwind"
+pub fn rt_tls_accessor_decl(sym: str, target: LlvmTarget = .Aarch64MacOs) -> str {
+    "declare ${rt_decl_link(.Shared, target)}ptr ${rt_tls_accessor_sym(sym)}() nounwind"
 }
 
 /// Whether `row` in `RT_SIGS` declares a thread-local runtime global.
@@ -726,7 +728,7 @@ pub fn rt_decl_emit_key(row: UnitRtDecl) -> str {
 }
 
 /// The LLVM IR call expression yielding the `ptr` to runtime thread-local `sym` at `mode`/`target`:
-/// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
+/// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O and Win64 plugins) or
 /// `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`.
 pub fn rt_tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
     if rt_tls_uses_accessor(mode, target) {
@@ -743,7 +745,7 @@ pub fn rt_export_tls_row(mode: RtMode, target: LlvmTarget, sym: str) -> Option<E
     let .Some(sig) = rt_sig(sym) else { return .None }
     let .Export { storage, .. } = sig.shape else { return .None }
     if storage is .Tls && rt_tls_uses_accessor(mode, target) {
-        .Some(decl_row(rt_tls_accessor_sym(sym), rt_tls_accessor_decl(sym)))
+        .Some(decl_row(rt_tls_accessor_sym(sym), rt_tls_accessor_decl(sym, target)))
     } else {
         match rt_export_global_decl_for(mode, target, sym) {
             .Some(line) => .Some(external_global_row(sym, line))
@@ -771,7 +773,7 @@ pub fn rt_global_decl_for(mode: RtMode, target: LlvmTarget, sym: str, ty: str, s
     // On ELF, a hidden declaration can leave a bare .hidden directive when LLVM
     // drops the last TLS access at -O0. GNU ld rejects that untyped symbol.
     // Keep the definition hidden and express local binding here with dso_local.
-    let vis = rt_visibility(mode)
+    let vis = if storage is .Tls { rt_visibility(mode) } else { rt_decl_link(mode, target) }
     let binding = if storage is .Tls && target_profile(target).obj_format is .Elf && vis == "hidden " {
         "dso_local "
     } else { vis }
@@ -850,7 +852,7 @@ priv fn runtime_decls_at(mode: RtMode, ptr: PtrWidth, target: LlvmTarget) -> Vec
             RtShape.Type { body } => (UnitRtKind.NamedType, "${row.sym} = type $body", [])
             .Global { ty, storage, align, .. } | .Export { ty, storage, align } => {
                 if storage is .Tls && rt_tls_uses_accessor(mode, target) {
-                    (UnitRtKind.RuntimeFn, rt_tls_accessor_decl(row.sym), [])
+                    (UnitRtKind.RuntimeFn, rt_tls_accessor_decl(row.sym, target), [])
                 } else {
                     let deps: Vec<str> = if ty.starts_with("%") { [ty.clone()] } else { [] }
                     (UnitRtKind.ExternalGlobal, rt_global_decl_for(mode, target, row.sym, ty, storage, align), deps)
@@ -860,7 +862,7 @@ priv fn runtime_decls_at(mode: RtMode, ptr: PtrWidth, target: LlvmTarget) -> Vec
                 // On Darwin an inline job inside `@blood_rt_run_job` can raise an Objective-C
                 // exception, so callers must not see `nounwind` and elide enclosing `invoke` pads.
                 let fn_attrs: str = if target_is_darwin(target) && row.sym == "@blood_rt_run_job" { "" } else { attrs }
-                (UnitRtKind.RuntimeFn, "declare ${rt_visibility(mode)}$ret ${row.sym}($params)${fn_attrs}", [])
+                (UnitRtKind.RuntimeFn, "declare ${rt_decl_link(mode, target)}$ret ${row.sym}($params)${fn_attrs}", [])
             }
         }
         out.push(UnitRtDecl { sym: row.sym.clone(), line, kind, type_deps })

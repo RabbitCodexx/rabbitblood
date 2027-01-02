@@ -221,6 +221,12 @@ priv fn link_header_aliases_sidecar(hdr_out: str, hdr_id: Option<std.sys.FileId>
     .None
 }
 
+/// Windows rename may clear the read-only attribute. Preserve it on an existing
+/// library or C header even when the caller can replace entries in its directory.
+priv fn link_windows_readonly(st: std.sys.CStat) -> bool {
+    (std.os.target() is .Windows) && (std.sys.stat_mode(st) & 146u16) == 0u16
+}
+
 /// Fail-closed `lstat` probe of a C header destination: allows only `ENOENT` (`.Ok(false)`) or a
 /// regular file (`.Ok(true)`) whose `FileId` does not alias `out_id` or any active sidecar.
 priv fn link_probe_header_dest(hdr_out: str, out_id: Option<std.sys.FileId>, sidecar_outs: [str]) -> std.Result<bool, LinkFault> needs { std.os.Libc } {
@@ -238,7 +244,7 @@ priv fn link_probe_header_dest(hdr_out: str, out_id: Option<std.sys.FileId>, sid
     if link_header_aliases_sidecar(hdr_out, hdr_id, sidecar_outs) is .Some(fault) {
         return .Err(fault)
     }
-    if !(meta.kind is .File) {
+    if !(meta.kind is .File) || link_windows_readonly(st) {
         return .Err(link_header_fault(hdr_out, "could not write C header $hdr_out"))
     }
     .Ok(true)
@@ -291,7 +297,13 @@ priv fn link_replace_existing_primary(out_path: str, staged_tmp: str, out_kind: 
             || link_err == std.os.EPERM
             || ((std.os.target() is .MacOs) && link_err == std.rt.TH_EOPNOTSUPP)
             || ((std.os.target() is .Linux | .MacOs) && link_err == std.os.EMLINK)
-        if !link_unsup { fail std.os.Errno { code: link_err } }
+        if !link_unsup {
+            // Windows can allow replacement in a directory that denies hard links.
+            // Verify the existing file is writable before using the rename backup.
+            if !(std.os.target() is .Windows) || link_err != std.os.EACCES { fail std.os.Errno { code: link_err } }
+            let fd = std.os.open(out_path, std.os.O_WRONLY | std.os.o_nofollow(), 0u32)?
+            std.os.close_quiet(move fd)
+        }
     }
     std.os.rename(out_path, bak)?
     try { std.os.rename(staged_tmp, out_path)? } catch {
@@ -331,6 +343,7 @@ priv fn link_publish_primary_and_header(out_path: str, staged_tmp: str, hdr: Sta
     let out_meta: Option<std.sys.Stat> = if out_probe == 0 {
         let meta = std.sys.stat_meta(out_st)
         if meta.kind is .Dir { fail std.os.Errno { code: std.os.EISDIR } }
+        if link_windows_readonly(out_st) { fail std.os.Errno { code: std.os.EACCES } }
         .Some(meta)
     } else if out_probe == std.os.ENOENT {
         .None

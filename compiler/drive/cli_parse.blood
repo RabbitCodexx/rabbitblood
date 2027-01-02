@@ -1586,7 +1586,7 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
             "Exit codes: 0 when clean or advice-only (or --fix would leave no warnings, including --dry-run), 1 on warnings, --dead findings, check failures, workspace or --read-only-store head/drift refusals, ambiguous private targets, or --fix errors, 2 on invalid config, CLI usage, default-store no_project/no_store, missing targets, or store, I/O, and query-fault errors.",
         ]
         "build" => [
-            "On ELF and Mach-O, --export-rt builds a host executable that exports the runtime for loading --emit dylib hot-reload images built by the same Blood version. It cannot combine with --emit.",
+            "On ELF, Mach-O and Windows x64, --export-rt builds a host executable that exports the runtime for loading --emit dylib hot-reload images built by the same Blood version. It cannot combine with --emit.",
             "--emit ir requires -o OUT and writes a sharded LLVM IR directory, not a single file.",
             "On wasm32 targets, --wasm-stack-size BYTES sets the link-time shadow stack (default ${blood.drive_core.WASM_DEFAULT_STACK_SIZE}, 1 MiB; non-zero multiple of ${blood.drive_core.WASM_STACK_ALIGN}, max ${blood.drive_core.WASM32_MAX_STACK_SIZE}). Function frames up to 16 MiB compile and need a large enough stack; functions with swap temporaries or widened C pointer arguments must still stay under the fixed 1 MiB emitter limit regardless of this flag.",
             {

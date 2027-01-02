@@ -114,6 +114,24 @@ test "drive test_runner: a wasm release diet strips the name section and a wasi 
     assert !argv.contains("--export-dynamic")
 }
 
+test "Windows LLD cache paths handle MAX_PATH without changing the name of a directory" {
+    let tail = std.text.repeat("sub/", 63u64)
+    let short = "C:/${tail}test"
+    assert short.len() == 259
+    assert windows_link_cache_dir(short) == .Some(short.clone())
+    let long = "${short}1"
+    let clean = long.replace("/", "\\")
+    let extended = "\\\\?\\$clean"
+    assert windows_link_cache_dir(long) == .Some(extended.clone())
+    assert windows_link_cache_dir(extended) == .Some(extended.clone())
+    let unc = "//server/share/${tail}test"
+    let part = tail.replace("/", "\\")
+    assert windows_link_cache_dir(unc) == .Some("\\\\?\\UNC\\server\\share\\${part}test")
+    for name in ["./${tail}ambiguous", "C:/../$long", "C:/NUL/${tail}test", "D:/bad./${tail}test", "D:/data:stream/${tail}test", "C:/bad /${tail}test"] {
+        assert windows_link_cache_dir(name) is .None
+    }
+}
+
 /// WebAssembly Release links keep the ThinLTO cache for default and explicit thin LTO, and omit
 /// it on full LTO (one merged module) and Dev.
 test "wasm release links keep the ThinLTO cache on thin or default LTO and omit it on full LTO or Dev" {

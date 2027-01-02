@@ -704,17 +704,52 @@ test "direct bucket emission keeps the lean export wrapper without unused TLS fr
     assert !reference.ir.contains("%xframe") && !reference.ir.contains("call void @__blood_export_enter(")
 }
 
+test "Windows x64 plugins import host storage and call thread-local accessors" {
+    let target = LlvmTarget.X86_64Windows
+    let triple = "x86_64-pc-windows-msvc"
+    let table = win_runtime_table()
+    let seen = Set.new<str>()
+    let host = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: .HostExport })?
+    let plugin = unit_shared_windows_library_metadata(triple, target, [])
+    assert host.contains("@${table.name} = dllexport constant")
+    assert plugin.contains("c\"${table.name}\\00\"")
+    assert plugin.contains("section \".CRT$$XIB\"")
+    for name in table.slots {
+        assert seen.insert_str_view(name)
+        assert plugin.contains("${win_runtime_import(name)} = global ptr null")
+    }
+    for name in rt_shared_tls_syms() {
+        let accessor = rt_tls_accessor_sym(name)
+        assert seen.contains(accessor)
+        assert !seen.contains(name)
+        assert host.contains("define ptr $accessor()")
+    }
+    let root = rt_cell_row(.Shared, target, .Root)
+    assert root.text.contains("external dllimport global")
+    for row in runtime_decls_for_target(.Shared, target) {
+        if row.kind is .NamedType { continue }
+        assert row.line.contains("dllimport ")
+        assert !row.line.contains("thread_local")
+    }
+    for mode in [RtMode.Program, .Library, .Resident, .HostExport] {
+        assert !rt_tls_uses_accessor(mode, target)
+        for row in runtime_decls_for_target(mode, target) { assert !row.line.contains("dllimport ") }
+    }
+    assert !unit_shared_windows_library_metadata("aarch64-pc-windows-msvc", .Aarch64Windows, []).contains("__blood_win64_runtime")
+}
+
 /// Issue #1519: Mach-O `--emit dylib` (`RtMode.Shared`) links with `-dynamiclib -Wl,-undefined,dynamic_lookup`.
 /// Open-source `ld64` and `ld64.lld` reject Mach-O `TLVP_LOAD` / `TLV` relocations against dynamic-lookup
 /// symbols, so Darwin `RtMode.Shared` routes every host-owned runtime TLS reference through exported
 /// `@__blood_tls_addr_*()` accessors defined in the Darwin `RtMode.HostExport` runtime while leaving
-/// `Program`, `Library` (`--emit cdylib`), and non-Mach-O targets unchanged.
+/// `Program` and `Library` (`--emit cdylib`) unchanged. The Win64 plugin
+/// interface above shares this accessor convention.
 test "Mach-O RtMode.Shared routes host runtime TLS through exported accessors with zero external TLV relocations on arm64 and x86_64" {
     let darwin_targets: Vec<(str, LlvmTarget)> = [
         ("aarch64-apple-darwin", .Aarch64MacOs),
         ("x86_64-apple-darwin", .X86_64MacOs),
     ]
-    for target in [LlvmTarget.X86_64Linux, .Aarch64Linux, .X86_64Windows, .Wasm32Unknown] {
+    for target in [LlvmTarget.X86_64Linux, .Aarch64Linux, .Aarch64Windows, .Wasm32Unknown] {
         for mode in [RtMode.Program, .HostExport, .Library, .Shared, .Resident] {
             assert !rt_tls_uses_accessor(mode, target)
         }

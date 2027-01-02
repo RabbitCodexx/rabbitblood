@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT
+/// Win64 --export-rt hosts and their --emit dylib plugins use one shared
+/// Blood runtime. A plugin can be built before the host has a filename.
+namespace compiler
+
+priv struct WinRuntimeTable { name: str, slots: Vec<str> }
+
+/// Resolve one versioned export from the executable. The suffix detects
+/// changes in slot order, LLVM declarations or singleton layout. Bump the
+/// version on semantic ABI changes that leave those declarations unchanged.
+/// Only load trusted plugins built with the same compiler as the host.
+priv fn win_runtime_table() -> WinRuntimeTable {
+    let slots = Vec.new<str>()
+    let abi = "win64-v1\n"
+    for row in runtime_decls_for_target(.HostExport, .X86_64Windows) {
+        abi.push(row.line)
+        abi.push("\n")
+        if row.kind is .NamedType { continue }
+        slots.push(if rt_tls_sym(row.sym) { rt_tls_accessor_sym(row.sym) } else { row.sym.clone() })
+    }
+    for s in [RtSingleton.Root, .Tls, .Tid] {
+        let row = rt_singleton(s)
+        abi.push("${row.sym} ${row.bytes} ${row.align}\n")
+        slots.push(if row.tls { rt_tls_accessor_sym(row.sym) } else { row.sym.clone() })
+    }
+    slots.push("@__blood_arena_thread_attach")
+    for name in slots { abi.push("$name\n") }
+    let key = std.text.fmt_hex_u64(std.hash.fnv1a(abi), 16)
+    WinRuntimeTable { name: "__blood_win64_runtime_v1_$key", slots: move slots }
+}
+
+priv fn win_runtime_import(sym: str) -> str { "@__imp_${sym[1..]}" }
+
+/// Host storage is never copied into a plugin. A thread-local slot holds
+/// an accessor so each calling thread receives its own host-owned address.
+fn push_win_runtime_host(mut out: str) {
+    let table = win_runtime_table()
+    let values: Vec<str> = ["ptr $s" for s in table.slots]
+    let joined = std.text.join(values, ", ")
+    out.push("\n@${table.name} = dllexport constant [${values.len()} x ptr] [$joined], align 8\n")
+}
+
+/// Populate the COFF import cells before user initializers run. The C
+/// initializer returns nonzero if a host is absent or incompatible, so the
+/// loader rejects the DLL. No DLL search, additional load, or heap allocation.
+fn push_win_runtime_plugin(mut out: str) {
+    let table = win_runtime_table()
+    let n = table.slots.len()
+    let refs = Vec.new<str>()
+    for name in table.slots {
+        let slot = win_runtime_import(name)
+        out.push("$slot = global ptr null, align 8\n")
+        refs.push("ptr $slot")
+    }
+    let joined = std.text.join(refs, ", ")
+    out.push("@.rb.slots = private constant [$n x ptr] [$joined], align 8\n")
+    out.push("@.rb.key = private constant [${table.name.len() + 1} x i8] c\"${table.name}\\00\"\n")
+    out.push("@.rb.init = internal constant ptr @.rb.bind, section \".CRT$$XIB\", align 8\n")
+    out.push("@llvm.used = appending global [1 x ptr] [ptr @.rb.init], section \"llvm.metadata\"\n")
+    out.push("declare dllimport ptr @GetModuleHandleW(ptr)\ndeclare dllimport ptr @GetProcAddress(ptr, ptr)\n")
+    out.push("define internal i32 @.rb.bind() nounwind #0 {\nentry:\n")
+    out.push("  %host = call ptr @GetModuleHandleW(ptr null)\n  %bad = icmp eq ptr %host, null\n  br i1 %bad, label %fail, label %lookup\n")
+    out.push("lookup:\n  %table = call ptr @GetProcAddress(ptr %host, ptr @.rb.key)\n  %missing = icmp eq ptr %table, null\n  br i1 %missing, label %fail, label %bind\n")
+    out.push("bind:\n  %i = phi i64 [0, %lookup], [%next, %bind]\n  %src = getelementptr inbounds ptr, ptr %table, i64 %i\n")
+    out.push("  %value = load ptr, ptr %src, align 8\n  %ref = getelementptr inbounds ptr, ptr @.rb.slots, i64 %i\n  %dest = load ptr, ptr %ref, align 8\n  store ptr %value, ptr %dest, align 8\n")
+    out.push("  %next = add nuw i64 %i, 1\n  %done = icmp eq i64 %next, $n\n  br i1 %done, label %ok, label %bind\nok:\n  ret i32 0\nfail:\n  ret i32 1\n}\n")
+}
+
+fn rt_decl_link(mode: RtMode, target: LlvmTarget) -> str {
+    if mode is .Shared && target is .X86_64Windows { "dllimport " } else { rt_visibility(mode) }
+}

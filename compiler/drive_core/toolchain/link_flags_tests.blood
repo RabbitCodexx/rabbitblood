@@ -553,6 +553,62 @@ test "drive link flags: link_file_stamp_of fails closed without FileId and encod
     }
 }
 
+priv fn link_set_test_mode(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+    defer { std.os.close_quiet(move fd) }
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+test "link_publish_staged restores an existing Windows library on late header failure" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-win-rollback")?
+        defer { std.os.remove_all(dir) ?? () }
+        let out = "$dir/app.dll"
+        defer { link_unlink_publish_lock(out) }
+        let stage = "$dir/staged.tmp"
+        let header = "$dir/app.h"
+        let tmp = "$dir/staged.h"
+        write_rsp(out, "old library")?
+        write_rsp(header, "old header")?
+        write_rsp(stage, "new library")?
+        let sidecars = PublishSidecars { header: .Some(StagedSidecar { tmp: tmp.clone(), out: header.clone() }) }
+        let refused = try {
+            link_publish_staged(out, stage, sidecars)?
+            false
+        } catch {
+            LinkFault.Cc { stderr, .. } => stderr.contains("could not write C header")
+            _ => ?
+        }
+        assert refused
+        assert link_publication_text(out)? == "old library"
+        assert link_publication_text(header)? == "old header"
+        for path in [out.clone(), header.clone()] {
+            link_set_test_mode(path, 292u32)?
+            write_rsp(stage, "new library")?
+            write_rsp(tmp, "new header")?
+            let denied = try {
+                link_publish_staged(out, stage, sidecars)?
+                false
+            } catch {
+                LinkFault.Cc { stderr, .. } => stderr.contains("could not write C header")
+                std.os.Errno { code } => code == std.os.EACCES
+                _ => ?
+            }
+            assert denied
+            assert link_publication_text(out)? == "old library"
+            assert link_publication_text(header)? == "old header"
+            assert (std.sys.stat_mode(std.os.lstat(path)?) & 146u16) == 0u16
+            link_set_test_mode(path, 420u32)?
+        }
+        write_rsp(stage, "new library")?
+        write_rsp(tmp, "new header")?
+        link_publish_staged(out, stage, sidecars)?
+        assert link_publication_text(out)? == "new library"
+        assert link_publication_text(header)? == "new header"
+    }
+}
+
 test "link_publish_staged commits or rolls back staged header under lock without orphan sidecars" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc } {

@@ -127,7 +127,7 @@ priv fn startup(at: Paths) -> Option<()> needs { std.sys.Process, std.sys.Stdio 
     run(at.bin, "clang", [target, "-c", "${at.src}/chkstk.s", "-o", "${at.tmp}/chkstk.obj"])?
     let archives: [(str, Vec<str>); 5] = [
         ("msvcrt", ["${at.tmp}/common.obj", "${at.tmp}/exe.obj", "${at.tmp}/dll.obj"]),
-        ("vcruntime", ["${at.tmp}/chkstk.obj"]),
+        ("vcruntime", ["${at.tmp}/chkstk.obj", "${at.tmp}/jump.lib"]),
         ("legacy_stdio_definitions", ["${at.tmp}/stdio.obj"]),
         ("uuid", ["${at.tmp}/shell_ids.obj"]),
         ("dxguid", ["${at.tmp}/graphics_ids.obj"]),
@@ -155,7 +155,6 @@ priv fn build(at: Paths, kit: str, ptx: str, local: bool) -> Option<()>
     notices("${at.src}/../../..", kit)?
     std.sys.Fs.make_dir_all(at.lib) ?? return .None
     std.sys.Fs.make_dir_all(at.tmp) ?? return .None
-    startup(at)?
     let cuda = ptx != ""
     for item in imports() {
         // The compute-only kit never links a Direct3D fallback.
@@ -169,7 +168,20 @@ priv fn build(at: Paths, kit: str, ptx: str, local: bool) -> Option<()>
         if item.lib == "ucrt" {
             import_library(at, "oldnames", definition(item.dll, old_name_aliases(names)))?
         }
+        if item.lib == "ntdll" {
+            // The Win64 embedding ABI uses _setjmp(buffer, frame). UCRT
+            // supplies longjmp. Import only the missing entry so other
+            // runtime names cannot bind to a different implementation.
+            if !names.contains("_setjmp") {
+                std.sys.Stdio.eprintln("windows-kit: ntdll.dll has no _setjmp export")
+                return .None
+            }
+            let scratch = at.clone()
+            scratch.lib = at.tmp.clone()
+            import_library(scratch, "jump", definition(item.dll, ["_setjmp"]))?
+        }
     }
+    startup(at)?
     if cuda { cuda_archive(at, ptx, local)? }
     let waits: Vec<str> = ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"]
     import_library(at, "synchronization", definition("api-ms-win-core-synch-l1-2-0.dll", waits))?

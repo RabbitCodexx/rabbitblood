@@ -147,6 +147,7 @@ pub fn unit_library_metadata(target: str, llvm_target: LlvmTarget, blames: Vec<E
 /// compiler-rt builtins.
 pub fn unit_shared_windows_library_metadata(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>) -> str {
     let out = unit_library_metadata_linkage(target, llvm_target, blames, "hidden")
+    if llvm_target is .X86_64Windows { push_win_runtime_plugin(mut out) }
     push_windows_f16_libcalls(mut out)
     push_windows_i128_div_libcalls(mut out, llvm_target)
     out.push("\n${unit_attrs_for(UnitUnwind.Tables, llvm_target, TargetCpuAttrs {})}")

@@ -341,11 +341,10 @@ priv fn push_wasi_stdio(mut out: str) {
     ])
 }
 
-/// Exported TLS address accessors emitted into a Darwin `RtMode.HostExport` runtime so Mach-O
-/// `--emit dylib` (`RtMode.Shared`) images read host-owned thread-locals through ordinary
-/// function calls instead of external `TLVP_LOAD` / `TLV` relocations (rejected by `ld64` and
-/// `ld64.lld` against `-undefined dynamic_lookup`).
-priv fn push_darwin_shared_tls_accessors(mut out: str) {
+/// Host accessors return the current thread's storage on every call. Mach-O
+/// needs them because external TLV relocations cannot use dynamic lookup.
+/// Windows x64 publishes these functions through its shared runtime table.
+priv fn push_shared_tls_accessors(mut out: str) {
     ensure_rt_decl(mut out, "@llvm.threadlocal.address.p0", DECL_TLS_ADDR)
     for sym in rt_shared_tls_syms() {
         let acc = rt_tls_accessor_sym(sym)
@@ -487,8 +486,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
             push_windows_f16_libcalls(mut out)
             push_windows_i128_div_libcalls(mut out, target)
         }
-        if mode is .HostExport && target_is_darwin(target) {
-            push_darwin_shared_tls_accessors(mut out)
+        if mode is .HostExport && rt_tls_uses_accessor(.Shared, target) {
+            push_shared_tls_accessors(mut out)
+            if target is .X86_64Windows { push_win_runtime_host(mut out) }
         }
         push_objc_try_thunk(mut out, target, rt.apple_objc, mode)
         push_elf_pie_module_flags(mut out, target, mode)

@@ -59,7 +59,7 @@ priv fn state_cell_get(mut out: str, mut fe: FnEmitter, cell: StateCell, dst: u3
 /// Calls `@__blood_arena_thread_attach()` when `v` is non-zero, registering the foreign-thread
 /// teardown hook (`@__blood_arena_thread_dtor`) for this thread under [[thread_exit_attach]].
 priv fn emit_thread_attach_if_nz(mut out: str, mut fe: FnEmitter, rt_mode: RtMode, n: u64, v: str) {
-    let link = rt_visibility(rt_mode)
+    let link = rt_decl_link(rt_mode, fe.target)
     fe.traps.sites.push(decl_row("@__blood_arena_thread_attach", "declare ${link}void @__blood_arena_thread_attach() nounwind"))
     emit_ir1(mut out, fe, "  %ata_nz_~n = icmp ne i64 ~0, 0\n  br i1 %ata_nz_~n, label %ata_do_~n, label %ata_done_~n\nata_do_~:  call void @__blood_arena_thread_attach()\n  br label %ata_done_~n\nata_done_~:", n, v)
 }

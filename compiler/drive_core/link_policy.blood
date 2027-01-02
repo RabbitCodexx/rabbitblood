@@ -605,6 +605,30 @@ pub fn link_tls_args_for(plan: LinkPlan, lld: LinkLld, knobs: LinkKnobs) -> Vec<
     [TLS_GNU2_FLAG.clone()]
 }
 
+/// LLD probes free disk space before pruning its cache. An ordinary Win32
+/// cache path at MAX_PATH can abort the linker. Extend only unambiguous,
+/// fully qualified paths. Otherwise omit this optional cache. The UTF-8
+/// length is an upper bound on the Windows UTF-16 length.
+priv fn windows_link_cache_dir(dir: str) -> Option<str> {
+    if dir.len() < 260 { return .Some(dir.clone()) }
+    let wp = std.path.parse_win_prefix(dir)
+    if !std.path.win_prefix_is_complete(dir, wp) { return .None }
+    if wp.kind is .VerbatimDrive | .VerbatimUnc { return .Some(dir.clone()) }
+    if !(wp.kind is .DriveAbs | .Unc) { return .None }
+    let path = dir.replace("/", "\\")
+    let start = if wp.kind is .DriveAbs { 3u64 } else { 2u64 }
+    for part in path[start..].clone().split("\\") {
+        if part == "" || part.ends_with(".") || part.ends_with(" ") || win_reserved_device(part) is .Some {
+            return .None
+        }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < ' ' || c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*' { return .None }
+        }
+    }
+    if wp.kind is .DriveAbs { .Some("\\\\?\\$path") } else { .Some("\\\\?\\UNC\\${path[2..]}") }
+}
+
 /// The ThinLTO backend cache `plan` links with under `lld` and `knobs`: `plan.thinlto_cache_dir`,
 /// or its `-tlsdesc` sibling when the backend codegens with [[TLS_GNU2_FLAG]]
 /// ([[link_tls_args_for]]). LLVM's cache key omits lld's `-enable-tlsdesc`, so without the
@@ -617,6 +641,7 @@ pub fn link_thinlto_cache_dir(plan: LinkPlan, lld: LinkLld, knobs: LinkKnobs) ->
     let uses_cache = if plan.target.is_wasm() { !(knobs.lto is .Full) } else { knobs.lto is .Thin }
     if !uses_cache { return .None }
     let .Some(dir) = plan.thinlto_cache_dir else { return .None }
+    if std.os.windows() && (plan.target.is_wasm() || plan.target.is_windows()) { return windows_link_cache_dir(dir) }
     if dir != "" && link_tls_args_for(plan, lld, knobs).len() > 0 { return .Some("$dir-tlsdesc") }
     .Some(dir.clone())
 }

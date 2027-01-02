@@ -692,6 +692,18 @@ priv fn qv2_output_is_dir_syntax(flavor: std.path.PathFlavor, out: str) -> bool 
     }
 }
 
+/// Use the same Windows component rules as package creation. In particular,
+/// NUL.exe and a device name in a parent directory are not ordinary files.
+priv fn windows_output_refusal(path: str) -> Option<str> {
+    if path == "" { return .None }
+    match try new_validate_path(path) {
+        .Ok => .None
+        .Err(.ReservedName { stem, .. }) => .Some("output path uses reserved Windows device name '$stem'")
+        .Err(.BadPath { why, .. }) => .Some("invalid Windows output path: ${qv2_sanitize_ctrl(why)}")
+        .Err => .Some("invalid Windows output path")
+    }
+}
+
 /// Refuse a non-IR build output path that names an existing directory (following symlinks) or
 /// syntactically names a directory, before build-product reuse or compilation runs.
 priv fn qv2_build_output_dir_refusal(out: str) -> Option<str> needs { std.sys.Fs } {

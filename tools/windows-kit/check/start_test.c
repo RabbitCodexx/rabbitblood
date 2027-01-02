@@ -7,6 +7,15 @@ __declspec(dllimport) u32 WaitForSingleObject(void *, u32); __declspec(dllimport
 __declspec(dllimport) void *LoadLibraryA(const char *); __declspec(dllimport) void *GetProcAddress(void *, const char *); __declspec(dllimport) int FreeLibrary(void *);
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); failures++; } else checks++; } while (0)
 static int failures, checks;
+// Same jump-buffer layout and frame argument as Blood's Win64 export wrapper.
+int _setjmp(void *, void *) __attribute__((returns_twice));
+void longjmp(void *, int) __attribute__((noreturn));
+static int exercise_jump(void) {
+    _Alignas(16) unsigned char buffer[256];
+    int code = _setjmp(buffer, __builtin_frame_address(0));
+    if (code == 0) longjmp(buffer, 19);
+    return code;
+}
 // order of initializers: every C one, then every C++ one, by section name
 static int order[4], n_order;
 static int c1(void) { order[n_order++] = 1; return 0; }
@@ -68,6 +77,7 @@ static void bye1(void) { printf("exit 1\n"); }
 int main(int argc, char **argv, char **env) {
     if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow(1);
     if (argc > 1 && !strcmp(argv[1], "code")) return 77;
+    CHECK(exercise_jump() == 19);
     CHECK(n_order == 4 && order[0] == 1 && order[1] == 2 && order[2] == 3 && order[3] == 4);
     CHECK(argc == 6); CHECK(!strcmp(argv[1], "a b")); CHECK(!strcmp(argv[2], "")); CHECK(!strcmp(argv[3], "q\"uote")); CHECK(!strcmp(argv[4], "*.c")); CHECK(!strcmp(argv[5], "back\\slash\\")); CHECK(argv[argc] == 0);
     int found = 0; for (char **e = env; *e; e++) found |= !strcmp(*e, "RB_START=yes"); CHECK(found); CHECK(getenv("RB_START") && !strcmp(getenv("RB_START"), "yes"));

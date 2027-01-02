@@ -4,9 +4,11 @@ For standalone x64 programs, start with the [native compiler](NATIVE.md).
 For a native executable that calls NVIDIA directly, see the [CUDA runner](native-cuda/README.md).
 The instructions here cover the separate LLVM release kit.
 
-Builds the `rabbit-toolchain` folder that lets `blood.exe` link Windows x64
-programs with no Microsoft file: no Visual Studio, no Windows SDK and no
-`vcruntime140.dll`. Everything in `lib/` is written or generated here.
+The `rabbit-toolchain` folder lets `blood.exe` link Windows x64 programs
+without Visual Studio, the Windows SDK or `vcruntime140.dll`. Everything
+in `lib/` is written or generated here. The applications use Windows system
+DLLs. The embedding runtime imports `_setjmp` from the installed `ntdll.dll`
+and `longjmp` from `ucrtbase.dll` for recovery at exported calls.
 
 | Part | Where it comes from |
 |---|---|
@@ -62,12 +64,37 @@ at build time. Build the PTX with the emitter from this branch. The local
 kit retains the portable path for different cards or driver rejection.
 Keep generated device programs in a trusted build directory.
 
+## Load a plugin
+
+For a Windows x64 host and a plugin that share a Blood runtime, build both
+with the same RabbitBlood compiler and the complete release kit. Replace
+the entry names and destinations with those of your workspace.
+
+```powershell
+blood build host.main --release --export-rt -o host.exe
+blood build plug.main --release --emit dylib -o plug.dll
+```
+
+The host loads the trusted plugin by absolute path. The plugin resolves one
+versioned runtime table from the executable during DLL initialization.
+Thread-local storage stays with the host. A missing table causes the load
+to fail. The table name identifies the interface layout. It does not
+authenticate code or guarantee compatibility across compiler versions.
+Stop all calls and release plugin-owned objects, callbacks and worker
+threads before unloading the DLL. Use `--emit cdylib` for a library with
+its own runtime, including a library used from Python or C.
+
 ## Check it
 
 `check/start_test.c` and `check/start_dll.c` test the startup code from inside:
 initializer order, arguments, environment, exit codes and functions, 32 threads
 with thread-local storage, stack probes of many sizes, stack overflow, and
-loading a DLL three times.
+loading a DLL three times. They also exercise the same jump-buffer layout
+and frame argument as the Windows embedding runtime.
+
+The compiler test in `compiler/drive/build/targets_tests.blood` builds
+and loads a real plugin in both development and release mode. Running
+this test requires Clang on the build machine for its small C host adapter.
 
 ## Limits
 

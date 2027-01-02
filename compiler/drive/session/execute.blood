@@ -588,7 +588,14 @@ priv fn qv2_render_check_fault(
     k2_render_query_fault(fault, fmt)
 }
 
-priv fn qv2_run_with_warnings(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn qv2_run_with_warnings(raw_inv: CliInvocation, workspace: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    // Windows workspace discovery and native manifest lookup must agree on
+    // the directory named by a trailing dot component. Leave literal paths alone.
+    let root = if std.os.windows() && (workspace.ends_with("/.") || workspace.ends_with("\\.")) {
+        k2_win_effective_path(workspace) ?? workspace.clone()
+    } else {
+        workspace.clone()
+    }
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
     let can_retry = raw_inv.cmd is .Check { .. } && !raw_inv.read_only_store && db != ""
@@ -747,7 +754,11 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     if cmd is .Build { kind, out, emit_header, emit_ir, rt_prefix, .. } {
         let triple = qv2_target_triple(cmd)
         // Refuse an invalid output path or target before build-product reuse or compilation.
-        let refusal = if emit_ir {
+        let refusal = if std.os.windows() && windows_output_refusal(out) is .Some(reason) {
+            Option<str>.Some(reason)
+        } else if std.os.windows() && emit_header is .Some(header) && windows_output_refusal(header) is .Some(reason) {
+            Option<str>.Some(reason)
+        } else if emit_ir {
             blood.drive_core.apple_target_refusal(triple)
         } else if qv2_build_output_dir_refusal(out) is .Some(why) {
             Option<str>.Some(why)

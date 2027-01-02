@@ -42,7 +42,8 @@ pub fn rt_cell_global_for(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> s
     let head = "${row.sym} = "
     let tail = "global [${row.bytes} x i8]"
     if mode is RtMode.Shared || target_is_wasm(target) {
-        "${head}external ${tl}${tail}, align ${row.align}\n"
+        let imp = if mode is .Shared { rt_decl_link(mode, target) } else { "" }
+        "${head}external ${imp}${tl}${tail}, align ${row.align}\n"
     } else {
         "${head}external dso_local ${tl}${tail}, align ${row.align}\n"
     }
@@ -58,7 +59,7 @@ pub fn rt_cell_global(mode: RtMode, s: RtSingleton) -> str {
 pub fn rt_cell_row(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> EmitRow {
     let row = rt_singleton(s)
     if row.tls && rt_tls_uses_accessor(mode, target) {
-        decl_row(rt_tls_accessor_sym(row.sym), rt_tls_accessor_decl(row.sym))
+        decl_row(rt_tls_accessor_sym(row.sym), rt_tls_accessor_decl(row.sym, target))
     } else {
         global_row(row.sym, rt_cell_global_for(mode, target, s), false)
     }
